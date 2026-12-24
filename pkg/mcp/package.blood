@@ -1,0 +1,5 @@
+/// The server side of the Model Context Protocol. It reads and writes text, and moves no bytes itself.
+Package {
+    name: "mcp"
+    caps: []
+}

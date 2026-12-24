@@ -13,19 +13,44 @@ priv struct Text {
 /// The text below `root`: one line a block, white space as a browser collapses it, and nothing from
 /// scripts, styles and hidden elements. Style sheets are not read, so what only they hide is still here.
 pub fn visible_text(t: dom.DomTree, root: dom.NodeId) -> str {
+    let steps = std.u64.MAX
+    read_text(t, root, mut steps, false)
+}
+
+/// The text below `root` on one line, for a name. It reads only the start of a long text, leaves out what a
+/// select or a text field holds, and takes the `alt` of an image.
+priv fn name_below(t: dom.DomTree, root: dom.NodeId) -> str {
+    let steps: u64 = 4_000
+    one_line(read_text(t, root, mut steps, true))
+}
+
+/// `text` with every run of white space as one space, and none at the ends.
+priv fn one_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+/// Like [[visible_text]], for as many nodes and bytes of text as `steps` has left. It ends early when that
+/// reaches zero.
+priv fn read_text(t: dom.DomTree, root: dom.NodeId, mut steps: u64, for_name: bool) -> str {
     let text = Text {}
     // Each node comes up twice: before its children, and after them. A page can nest deeper than a call
     // stack goes, so the stack is a list.
     let todo: Vec<(dom.NodeId, bool)> = [(root, false)]
     while todo.len() > 0 {
         let .Ok((id, is_done)) = try todo.pop() else { break }
+        if steps == 0 { break }
+        steps -= 1
         let .Some(node) = t.node(id) else { continue }
+        // One child brings the next, so that a budget holds for elements with many of them.
+        if !is_done && id != root && node.next_sibling is .Some(next) { todo.push((next, false)) }
         if node.data is .Text(s) {
-            text.push(s)
+            let end = if s.len() <= steps { s.len() } else { s.floor_char_boundary(steps) }
+            text.push(s[..end])
+            steps -= std.num.min(steps, s.len())
             continue
         }
         let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
-        if !is_done && (is_unseen(name) || node.get_attribute("hidden") is .Some(_)) { continue }
+        if !is_done && is_left_out(node, name) { continue }
+        if for_name && !is_done && id != root && (name == "select" || name == "textarea") { continue }
+        if for_name && !is_done && name == "img" && node.get_attribute("alt") is .Some(alt) { text.push(first_chars(alt.to_owned(), 256)) }
         text.break_lines(breaks_around(name))
         if name == "pre" { text.pre = if is_done { text.pre - 1 } else { text.pre + 1 } }
         if is_done {
@@ -35,11 +60,7 @@ pub fn visible_text(t: dom.DomTree, root: dom.NodeId) -> str {
         }
         if name == "br" { text.out.push("\n"); text.space = false }
         todo.push((id, true))
-        let child = node.last_child
-        while child is .Some(c) {
-            todo.push((c, false))
-            child = match t.node(c) { .Some(n) => n.prev_sibling, .None => .None }
-        }
+        if node.first_child is .Some(child) { todo.push((child, false)) }
     }
     text.out
 }
@@ -78,6 +99,9 @@ priv fn Text.settle(mut t: Text) {
     t.breaks = 0
     t.space = false
 }
+
+/// Whether a reader sees neither the element nor what is in it.
+priv fn is_left_out(node: dom.Node, name: str) -> bool { is_unseen(name) || node.get_attribute("hidden") is .Some(_) }
 
 priv fn is_unseen(name: str) -> bool {
     match name {

@@ -76,6 +76,16 @@ test "explicit user agents win in either order and the last header wins over bot
     assert c.user_agent == "B"
 }
 
+test "mcp takes the options of requests, without headers and output" {
+    let .Mcp(o) = parse_command(["mcp", "--timeout", "5", "--browser-headers", "--proxy", "http://p", "--obey-robots", "--allow-private-network", "-v"])? else { assert false; return }
+    assert o.timeout_s == 5 && o.browser_headers && o.obey_robots && o.allow_private && o.verbose && o.proxy == .Some("http://p")
+    assert o.user_agent == net.StealthPlatform.host().user_agent()
+    assert parse_command(["mcp"])? is .Mcp(_)
+    assert refusal(["mcp", "example.com"]) == "mcp takes no URL. Its client asks for pages"
+    for flag in ["--header", "--dump", "--select", "--require", "--output", "-o"] { assert refusal(["mcp", flag.clone(), "x"]) == "$flag is not for mcp" }
+    assert refusal(["mcp", "--http"]) == "unknown option: --http"
+}
+
 test "help and version win over everything else" {
     assert parse_command([])? is .Help && parse_command(["fetch", "--nonsense", "--help"])? is .Help && parse_command(["-V"])? is .Version
 }

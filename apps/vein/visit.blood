@@ -26,6 +26,22 @@ pub struct Page {
 /// Why there is no page.
 pub struct VisitError { pub message: str }
 
+/// What one visit leaves behind for the next.
+pub struct Trail {
+    pub jar: net.CookieJar
+    /// The requests of the last visit, in order.
+    pub requests: Vec<Exchange> = []
+}
+
+/// A request and what came back.
+pub struct Exchange {
+    pub url: str
+    /// `.None` when no answer came.
+    pub status: Option<u16>
+    /// The size of the decoded body.
+    pub size: u64
+}
+
 /// Browsers follow this many redirects.
 priv const MAX_REDIRECTS: u64 = 20
 /// RFC 9309 asks for at least 500 KiB.
@@ -36,18 +52,17 @@ priv struct Visit {
     options: Options
     /// When the time for everything is over.
     deadline: u64
-    jar: net.CookieJar
     robots: net.RobotsCache
 }
 
-/// Fetches the page at `o.url`, wherever its redirects lead.
-pub fn visit(o: Options) -> Page
+/// Fetches the page at `o.url`, wherever its redirects lead. Cookies come from `trail` and stay there.
+pub fn visit(o: Options, mut trail: Trail) -> Page
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
     fails { VisitError, std.sys.IoError } {
+    trail.requests = []
     let v = Visit {
         options: o.clone()
         deadline: std.sys.Clock.now() + o.timeout_s * 1_000_000_000
-        jar: net.CookieJar.new()?
         robots: net.RobotsCache.new()?
     }
     let first = try std.url.parse(o.url)
@@ -64,13 +79,13 @@ pub fn visit(o: Options) -> Page
         .Err(e) => fail VisitError { message: e.message }
         .Ok(client) => {
             defer wire.Client.close(move client)
-            follow(client, mut v, url, MAX_REDIRECTS, true)?
+            follow(client, mut v, mut trail, url, MAX_REDIRECTS, true)?
         }
     }
 }
 
 /// Fetches `start` and follows up to `limit` redirects. `robots.txt` itself is not a `page`.
-priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64, is_page: bool) -> Page
+priv fn follow(client: wire.Client, mut v: Visit, mut trail: Trail, start: std.url.Url, limit: u64, is_page: bool) -> Page
     needs { wire.Services, wire.Resolver, std.sys.Stdio }
     fails { VisitError } {
     let url = start.clone()
@@ -78,8 +93,8 @@ priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64
     loop {
         if url.scheme != "http" && url.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${url.scheme}" } }
         refuse_private_host(v.options, url)?
-        if is_page && v.options.obey_robots { obey_robots(client, mut v, url)? }
-        let (page, target) = load(client, mut v, url, if is_page { 104_857_600 } else { MAX_ROBOTS })?
+        if is_page && v.options.obey_robots { obey_robots(client, mut v, mut trail, url)? }
+        let (page, target) = load(client, v, mut trail, url, if is_page { v.options.max_body } else { MAX_ROBOTS })?
         if v.options.verbose { std.sys.Stdio.eprintln("vein: ${page.status} ${url.text}") }
         let .Some(location) = target else { return page }
         if count == limit { fail VisitError { message: "more than $limit redirects" } }
@@ -91,7 +106,7 @@ priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64
 }
 
 /// One request. The second part is where a redirect points to.
-priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64) -> (Page, Option<str>)
+priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, max_body: u64) -> (Page, Option<str>)
     needs { wire.Services, wire.Resolver }
     fails { VisitError } {
     let request = wire.Request.new("GET", url)
@@ -99,7 +114,7 @@ priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64)
     if now >= v.deadline { fail VisitError { message: "no answer within ${v.options.timeout_s} seconds" } }
     request.timeout = .Some(std.time.Duration { ns: (v.deadline - now).to_i64() })
     request.max_body = max_body
-    let cookies = v.jar.get_cookie_header(url)
+    let cookies = trail.jar.get_cookie_header(url)
     let added = try {
         if v.options.browser_headers {
             browser_headers(mut request.headers, v.options.user_agent)?
@@ -114,14 +129,21 @@ priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64)
     if added is .Err(_) { fail VisitError { message: "a header has a character that cannot be sent" } }
     let sent = try client.send(request)
     match move sent {
-        .Err(e) => fail VisitError { message: "${url.host}: ${e.message}" }
+        .Err(e) => {
+            trail.requests.push(Exchange { url: url.text.clone(), status: .None, size: 0 })
+            fail VisitError { message: "${url.host}: ${e.message}" }
+        }
         .Ok(answer) => {
             defer wire.Response.close(move answer)
-            for value in answer.headers.values("set-cookie") { v.jar.set_cookie(std.text.from_utf8_lossy(value), url) }
+            for value in answer.headers.values("set-cookie") { trail.jar.set_cookie(std.text.from_utf8_lossy(value), url) }
             let page = Page { url: url.clone(), status: answer.status, content_type: answer.headers.get("content-type") }
             let is_redirect = match answer.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
-            if is_redirect && answer.headers.get("location") is .Some(to) { return (page, .Some(to)) }
+            if is_redirect && answer.headers.get("location") is .Some(to) {
+                trail.requests.push(Exchange { url: url.text.clone(), status: .Some(answer.status), size: 0 })
+                return (page, .Some(to))
+            }
             if (try answer.read_all(mut page.body)) is .Err(e) { page.broken = .Some(e.message.clone()) }
+            trail.requests.push(Exchange { url: url.text.clone(), status: .Some(answer.status), size: page.body.len() })
             (page, .None)
         }
     }
@@ -158,14 +180,14 @@ priv fn is_localhost(host: str) -> bool {
 }
 
 /// RFC 9309 2.3.1: no `robots.txt` allows everything, and a server that cannot answer allows nothing.
-priv fn obey_robots(client: wire.Client, mut v: Visit, url: std.url.Url)
+priv fn obey_robots(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url)
     needs { wire.Services, wire.Resolver, std.sys.Stdio }
     fails { VisitError } {
     let origin = "${url.scheme}://${url.host}:${url.port ?? 0}"
     if !v.robots.contains(origin) {
         let file = try url.resolve("/robots.txt")
         let .Ok(address) = file else { fail VisitError { message: "this is not a URL: ${url.text}" } }
-        let rules: str = match try follow(client, mut v, address, MAX_ROBOTS_REDIRECTS, false) {
+        let rules: str = match try follow(client, mut v, mut trail, address, MAX_ROBOTS_REDIRECTS, false) {
             .Ok(p) => if p.status >= 200 && p.status < 300 { std.text.from_utf8_lossy(p.body) } else if p.status >= 500 { ALLOW_NOTHING } else { "" }
             .Err(_) => ALLOW_NOTHING
         }

@@ -6,7 +6,7 @@
 
 Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresiz (headless) bir tarayıcıdır.
 HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
-2,3 MB'lık tek bir programa derlenir.
+2,6 MB'lık tek bir programa derlenir.
 
 **Vein henüz çok genç.** 0.2 sürümü bir sayfayı indirebilir ya da kaydedilmiş HTML'i standart girdiden
 okuyabilir. HTML, metin veya bağlantı listesi yazdırır; sonucu yazmadan önce bir CSS seçicisinin sayfada
@@ -57,7 +57,7 @@ Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kul
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`--dump`, `--select`, `--require` ve `--output` iki komutta da çalışır. Diğer seçenekler yalnızca `fetch`
+`--dump`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile çalışır. Diğer seçenekler yalnızca `fetch`
 içindir. Sayfaya gömülü JSON-LD verisini okumak için
 `--select 'script[type="application/ld+json"]' --dump content` kullanın.
 
@@ -80,6 +80,39 @@ Vein başarılı olduğunda 0, hata olduğunda veya sayfa eksik geldiğinde 1, k
 HTTP durum kodu tek başına başarıyı göstermez; örneğin bir giriş sayfası da 200 döndürebilir. Beklediğiniz
 içeriğin geldiğinden emin olmak için `--require` kullanın.
 
+## Yapay zekâ asistanıyla kullanım
+
+`vein mcp`, Claude gibi asistanların sayfa açıp okumasını sağlar. Bunun için
+[Model Context Protocol](https://modelcontextprotocol.io) kullanır ve programı asistan kendisi başlatır.
+0.2.0 sürümünde bu komut henüz yok, bu yüzden Vein'i kaynaktan derleyin. Claude Code için:
+
+```sh
+claude mcp add vein -- /path/to/vein mcp
+```
+
+Claude Desktop ve diğer çoğu istemcide yapılandırma dosyasına şunu ekleyin:
+
+```json
+{ "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
+```
+
+Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. 22 araç vardır:
+
+| Ne için | Araçlar (hepsi `browser_` ile başlar) |
+|---|---|
+| Sayfa açmak | `navigate`, `back`, `forward`, `reload` |
+| Sayfayı okumak | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Düğme ve alanları bulmak | `interactive_elements`, `detect_forms` |
+| Sekmeler | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
+| Sayfanın arkasına bakmak | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |
+
+Tıklama, yazma ve ekran görüntüsü henüz yok; bunlar JavaScript ve sayfa düzeni gerektirir.
+
+Asistanın neye izinli olduğuna sunucuyu eklerken siz karar verirsiniz: `--allow-private-network`, `--proxy`,
+`--browser-headers`, `--user-agent`, `--obey-robots`, `--timeout` ve `--verbose`, `fetch` komutundaki gibi
+çalışır. Hiçbir araç bunları değiştiremez ve dosya yazamaz. Bütün sekmeler aynı çerezleri kullanır; program
+kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, etkin sekmeyi de paylaşır.
+
 ## Bilmekte fayda var
 
 - **Varsayılan kullanıcı aracısı `Vein/0.2.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
@@ -101,6 +134,7 @@ içeriğin geldiğinden emin olmak için `--require` kullanın.
 | CSS seçicileri | Tamam; `:has()`, `:is()` ve `:nth-child()` dahil |
 | Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
 | Çerezler, `robots.txt`, yönlendirmeler | Tamam |
+| Yapay zekâ asistanları için MCP sunucusu | Sayfa okumak için tamam. Tıklama ve yazma JavaScript bekliyor |
 | TLS 1.2 ve 1.3 üzerinden HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
 | HTTP/2 | Protokol hazır, TLS'e henüz bağlanmadı |
 | JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
@@ -116,6 +150,7 @@ blood check                                   # türler ve izinler
 blood test pkg/html apps/vein                 # bazı paketlerin testleri
 blood test                                    # hepsi; pkg/v8 için V8 başlık dosyaları gerekir
 node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
+node apps/vein/check_mcp.mjs ./vein           # aynısı, vein mcp için
 ```
 
 [docs/DESIGN.md](docs/DESIGN.md) paketleri, uydukları kuralları ve bilinen sınırları anlatır. Kapağı

@@ -1,0 +1,214 @@
+/// What a server says to the messages of a client.
+///
+/// Clients speak one of two dialects. Since 2026-07-28 every request names its version and stands on its
+/// own. Before that, a client opened with `initialize` and named the version once. Both work here, also
+/// mixed in one process.
+namespace mcp
+
+/// The version whose requests need no handshake.
+pub const VERSION: str = "2026-07-28"
+/// The versions with a handshake, the newest first. 2025-03-26 is not here: it asks for batches.
+priv const HANDSHAKE_VERSIONS: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
+
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const UNSUPPORTED_VERSION: i64 = -32022
+
+/// The tools depend on the program only, so a client may keep the list for an hour.
+priv const FRESHNESS: str = "\"ttlMs\":3600000,\"cacheScope\":\"public\""
+
+pub struct Tool {
+    pub name: str
+    pub description: str
+    /// The JSON Schema of the arguments: one object, on one line.
+    pub schema: str
+    /// Whether calling it leaves everything as it was.
+    pub read_only: bool
+}
+
+pub struct Server {
+    priv name: str
+    priv version: str
+    priv instructions: str
+    priv tools: Vec<Tool>
+    /// Whether a client has opened with `initialize`.
+    priv has_handshake: bool = false
+}
+
+/// `instructions` tell the model how to use the tools together.
+pub fn Server.new(name: str, version: str, instructions: str, move tools: Vec<Tool>) -> Server {
+    Server { name: name.clone(), version: version.clone(), instructions: instructions.clone(), tools }
+}
+
+/// A tool to run. Its result goes to [[Server.answer]].
+pub struct Call {
+    pub name: str
+    /// The arguments as JSON text. It is always an object.
+    pub arguments: str
+    priv id: str
+    priv is_modern: bool
+}
+
+/// What to do about a message.
+pub enum Step {
+    /// Nothing. The client expects no answer.
+    Silent
+    /// Send this, on one line.
+    Reply(str)
+    Call(Call)
+}
+
+/// Reads one message.
+pub fn Server.receive(mut s: Server, line: [u8]) -> Step {
+    if !line.is_valid_utf8() { return refuse("", PARSE_ERROR, "the message is not UTF-8") }
+    let root = std.json.Cursor.new(line)
+    if !is_one_value(root) { return refuse("", PARSE_ERROR, "the message is not JSON") }
+    let read = try envelope(root)
+    let .Ok(e) = read else { return refuse("", INVALID_REQUEST, "a message is one JSON object with a method and a text or a number as its id") }
+    if e.is_answer { return .Silent }
+    let .Some(id) = e.id else { return .Silent }
+    match try s.request(id, e.method, root) {
+        .Ok(step) => step
+        .Err(_) => refuse(id, INVALID_PARAMS, "a parameter has the wrong type")
+    }
+}
+
+/// The answer to `call`: what the tool found, or why it failed.
+pub fn Server.answer(s: Server, call: Call, text: str, failed: bool) -> str {
+    let body = "\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}]"
+    if failed { body.push(",\"isError\":true") }
+    s.result(call.id, body, call.is_modern)
+}
+
+/// The answer to a message that was not worth reading.
+pub fn refusal(message: str) -> str { error("", INVALID_REQUEST, message, "") }
+
+priv fn is_one_value(root: std.json.Cursor) -> bool {
+    let rest = root
+    if (try rest.skip_value()) is .Err(_) { return false }
+    rest.at_end()
+}
+
+priv struct Envelope {
+    method: str = ""
+    /// The id as the client wrote it. A notification has none.
+    id: Option<str> = .None
+    is_answer: bool = false
+}
+
+@derive(Copy)
+priv struct Malformed {}
+
+priv fn envelope(root: std.json.Cursor) -> Envelope fails { Malformed } {
+    try {
+        if !(root.kind()? is .Object) { fail Malformed {} }
+        let .Some(method) = root.get_field("method")? else {
+            let is_answer = root.get_field("result")? is .Some(_) || root.get_field("error")? is .Some(_)
+            if is_answer { return Envelope { is_answer } }
+            fail Malformed {}
+        }
+        let e = Envelope { method: method.as_str()? }
+        if root.get_field("id")? is .Some(id) {
+            if !(id.kind()? is .Str | .Number) { fail Malformed {} }
+            e.id = .Some(std.text.from_utf8_lossy(id.raw()?))
+        }
+        e
+    } catch { _ => fail Malformed {} }
+}
+
+priv fn Server.request(mut s: Server, id: str, method: str, root: std.json.Cursor) -> Step fails { std.json.Bad } {
+    let params = root.opt_field("params")?
+    let meta: Option<std.json.Cursor> = match params { .Some(p) => p.opt_field("_meta")?, .None => .None }
+    let asked: Option<str> = match meta { .Some(m) => m.opt_str(VERSION_KEY)?, .None => .None }
+    let is_modern = asked is .Some(_)
+    if asked is .Some(version) && meta is .Some(m) {
+        if version != VERSION {
+            let data = "{\"supported\":[\"$VERSION\",${quoted(HANDSHAKE_VERSIONS[0])},${quoted(HANDSHAKE_VERSIONS[1])},${quoted(HANDSHAKE_VERSIONS[2])}],\"requested\":${quoted(version)}}"
+            let message: str = "Unsupported protocol version"
+            for known in HANDSHAKE_VERSIONS { if known == version { message.push(": $version starts with initialize and has none in _meta") } }
+            return .Reply(error(id, UNSUPPORTED_VERSION, message, data))
+        }
+        let capabilities = m.opt_field(CAPABILITIES_KEY)?
+        let has_them = match capabilities { .Some(c) => c.kind()? is .Object, .None => false }
+        if !has_them { return refuse(id, INVALID_PARAMS, "_meta needs an object $CAPABILITIES_KEY") }
+    } else if method == "initialize" {
+        s.has_handshake = true
+        let wanted: str = match params { .Some(p) => p.str_or("protocolVersion", "")?, .None => "" }
+        return .Reply(s.greeting(id, wanted))
+    } else if method == "ping" {
+        return .Reply(s.result(id, "", false))
+    } else if !s.has_handshake {
+        return refuse(id, INVALID_PARAMS, "a request needs $VERSION_KEY in _meta. The versions before $VERSION start with initialize")
+    }
+    match method {
+        "server/discover" if is_modern => {
+            let body = "\"supportedVersions\":[\"$VERSION\"],\"capabilities\":{\"tools\":{}},\"instructions\":${quoted(s.instructions)},$FRESHNESS"
+            .Reply(s.result(id, body, true))
+        }
+        "tools/list" => {
+            let body = "\"tools\":[${s.listed_tools()}]"
+            if is_modern { body.push(",$FRESHNESS") }
+            .Reply(s.result(id, body, is_modern))
+        }
+        "tools/call" => {
+            let .Some(p) = params else { return refuse(id, INVALID_PARAMS, "tools/call needs the name of a tool") }
+            let .Some(name) = p.opt_str("name")? else { return refuse(id, INVALID_PARAMS, "tools/call needs the name of a tool") }
+            if !s.has_tool(name) { return refuse(id, INVALID_PARAMS, "Unknown tool: $name") }
+            let arguments: str = "{}"
+            if p.opt_field("arguments")? is .Some(a) {
+                if !(a.kind()? is .Object) { return refuse(id, INVALID_PARAMS, "arguments must be an object") }
+                arguments = std.text.from_utf8_lossy(a.raw()?)
+            }
+            .Call(Call { name, arguments, id: id.clone(), is_modern })
+        }
+        _ => refuse(id, METHOD_NOT_FOUND, "Unknown method: $method")
+    }
+}
+
+priv fn Server.has_tool(s: Server, name: str) -> bool {
+    for tool in s.tools { if tool.name == name { return true } }
+    false
+}
+
+priv fn Server.listed_tools(s: Server) -> str {
+    let out: str = ""
+    for tool in s.tools {
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"name\":${quoted(tool.name)},\"description\":${quoted(tool.description)},\"inputSchema\":${tool.schema},\"annotations\":{\"readOnlyHint\":${tool.read_only}}}")
+    }
+    out
+}
+
+/// The answer to `initialize`: the version the client wants, or else the newest with a handshake.
+priv fn Server.greeting(s: Server, id: str, wanted: str) -> str {
+    let version: str = HANDSHAKE_VERSIONS[0].clone()
+    for known in HANDSHAKE_VERSIONS { if known == wanted { version = known.clone() } }
+    s.result(id, "\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${s.info()},\"instructions\":${quoted(s.instructions)}", false)
+}
+
+priv fn Server.info(s: Server) -> str { "{\"name\":${quoted(s.name)},\"version\":${quoted(s.version)}}" }
+
+/// A response around the members in `body`.
+priv fn Server.result(s: Server, id: str, body: str, is_modern: bool) -> str {
+    if !is_modern { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$body}}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",$body,\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${s.info()}}}}"
+}
+
+priv fn refuse(id: str, code: i64, message: str) -> Step { .Reply(error(id, code, message, "")) }
+
+/// An error response. It has no id when the message had none that could be read.
+priv fn error(id: str, code: i64, message: str, data: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\","
+    if id != "" { out.push("\"id\":$id,") }
+    out.push("\"error\":{\"code\":$code,\"message\":${quoted(message)}")
+    if data != "" { out.push(",\"data\":$data") }
+    out.push("}}")
+    out
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }

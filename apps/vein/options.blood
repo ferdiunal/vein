@@ -10,8 +10,11 @@ vein - written in Blood, flows like a vein
 
 Usage: vein fetch URL [options]
        vein parse URL [options] < page.html
+       vein mcp [options]
 
 parse reads up to 100 MiB of HTML from standard input. It uses the URL for links and makes no requests.
+mcp lets an AI client open and read pages. The client starts it and talks to it over standard input and
+output (Model Context Protocol).
 
   --dump html|text|content|links
                             Parsed HTML (default), visible text, all text including scripts, or links
@@ -21,8 +24,10 @@ parse reads up to 100 MiB of HTML from standard input. It uses the URL for links
   --help, --version
 
 fetch only:
-  --timeout SECONDS         For everything together. Default: 30
   --header "Name: value"    Send one more header. Can be repeated
+
+fetch and mcp:
+  --timeout SECONDS         For everything a page takes together. Default: 30
   --browser-headers         Send Chrome's user agent and navigation headers for this system
   --user-agent TEXT         Say something else than Vein/0.2.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
@@ -52,9 +57,11 @@ pub struct Options {
     pub obey_robots: bool = false
     pub allow_private: bool = false
     pub verbose: bool = false
+    /// How many bytes of a page count. No option of the command line changes it.
+    pub max_body: u64 = 104_857_600
 }
 
-pub enum Command { Fetch(Options), Parse { options: Options, base: std.url.Url }, Help, Version }
+pub enum Command { Fetch(Options), Parse { options: Options, base: std.url.Url }, Mcp(Options), Help, Version }
 
 /// What is wrong with the command line.
 pub struct UsageError { pub message: str }
@@ -65,8 +72,10 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         if a == "--version" || a == "-V" { return .Version }
     }
     if args.is_empty() { return .Help }
-    let offline = args[0] == "parse"
-    if !offline && args[0] != "fetch" { fail UsageError { message: "unknown command: ${args[0]}" } }
+    let command: str = args[0].clone()
+    let offline = command == "parse"
+    let serves = command == "mcp"
+    if !offline && !serves && command != "fetch" { fail UsageError { message: "unknown command: $command" } }
     let o = Options {}
     let explicit_agent = false
     let at: u64 = 1
@@ -74,18 +83,20 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         let name: str = args[at].clone()
         at += 1
         if !name.starts_with("-") {
+            if serves { fail UsageError { message: "mcp takes no URL. Its client asks for pages" } }
             if o.url != "" { fail UsageError { message: "only one URL at a time: $name" } }
             o.url = name
             continue
         }
-        if offline && fetch_only(name) { fail UsageError { message: "$name is only for fetch" } }
+        if offline && is_for_requests(name) { fail UsageError { message: "$name is only for fetch" } }
+        // A header may be a secret for one site, and a client of mcp can open any.
+        if serves && (is_for_output(name) || name == "--header") { fail UsageError { message: "$name is not for mcp" } }
         match name {
             "--browser-headers" => { o.browser_headers = true; continue }
             "--obey-robots" => { o.obey_robots = true; continue }
             "--allow-private-network" => { o.allow_private = true; continue }
             "--verbose" | "-v" => { o.verbose = true; continue }
-            "--select" | "--require" | "--dump" | "--output" | "-o" => ()
-            _ => if !fetch_only(name) { fail UsageError { message: "unknown option: $name" } }
+            _ => if !is_for_output(name) && !is_for_requests(name) { fail UsageError { message: "unknown option: $name" } }
         }
         if at == args.len() { fail UsageError { message: "$name needs a value" } }
         let value: str = args[at].clone()
@@ -119,28 +130,35 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             }
         }
     }
-    if o.url == "" { fail UsageError { message: "${args[0]} needs a URL" } }
+    if o.url == "" && !serves { fail UsageError { message: "$command needs a URL" } }
     if offline {
         let base = document_url(o.url)?
         o.url = base.text.clone()
         return .Parse { options: o, base }
     }
-    if !o.url.contains("://") { o.url = "https://${o.url}" }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
     // --header wins, including for the agent whose robots.txt rules apply.
     for (name, value) in o.headers {
         if name.eq_ignore_ascii_case("User-Agent") { o.user_agent = value.clone() }
     }
+    if serves { return .Mcp(o) }
+    o.url = with_scheme(o.url)
     .Fetch(o)
 }
 
-priv fn fetch_only(name: str) -> bool {
+priv fn is_for_output(name: str) -> bool {
+    match name { "--select" | "--require" | "--dump" | "--output" | "-o" => true, _ => false }
+}
+
+priv fn is_for_requests(name: str) -> bool {
     match name {
         "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
             | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
         _ => false
     }
 }
+
+priv fn with_scheme(address: str) -> str { if address.contains("://") { address.clone() } else { "https://$address" } }
 
 /// A port in a bare host such as localhost:8080 is not a scheme.
 priv fn document_url(text: str) -> std.url.Url fails { UsageError } {

@@ -1,0 +1,548 @@
+/// A browser session for a program: tabs, their history, one cookie jar, and the tools that work on them.
+namespace vein
+
+pub struct Session {
+    priv options: Options
+    priv trail: Trail
+    priv tabs: Vec<Tab> = []
+    /// Which of the tabs the tools work on.
+    priv active: u64 = 0
+    priv opened_tabs: u64 = 0
+    priv opened_pages: u64 = 0
+}
+
+priv struct Tab {
+    id: str
+    /// A new tab has no page yet.
+    is_blank: bool
+    page: Document
+    requests: Vec<Exchange> = []
+    /// The addresses of the pages that this tab has shown, and which one it shows now.
+    history: Vec<str> = []
+    at: u64 = 0
+}
+
+priv const MAX_TABS: u64 = 20
+priv const MAX_HISTORY: u64 = 50
+/// How many characters of a page a tool returns when the call does not say.
+priv const DEFAULT_CHARS: u64 = 4_000
+/// No tool returns more of a page than this, whatever the call says.
+priv const MAX_ANSWER: u64 = 200_000
+/// Where Markdown ends. It has more characters than the longest answer, whatever they are.
+priv const MAX_MARKDOWN: u64 = 4 * MAX_ANSWER
+/// How many nodes and bytes one call reads at most. A selector that matches nested elements reads the same
+/// text many times.
+priv const MAX_STEPS: u64 = 100_000_000
+/// How much of a page is loaded.
+priv const MAX_PAGE: u64 = 20_971_520
+/// When all tabs together weigh more, no page opens before a tab closes.
+priv const MAX_OPEN_WEIGHT: u64 = 3 * MAX_WEIGHT
+
+/// `options` are those of the command line. Nothing that a tool is asked to do can change them.
+pub fn Session.new(options: Options) -> Session needs { std.sys.Random } fails { std.sys.IoError } {
+    Session { options: Options { max_body: MAX_PAGE, ..options.clone() }, trail: Trail { jar: net.CookieJar.new()? } }
+}
+
+/// Runs the tool `name` with a JSON object of arguments.
+pub fn Session.run(mut s: Session, name: str, arguments: str) -> str
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    let args = Arguments { json: arguments.clone() }
+    match name {
+        "browser_navigate" => s.navigate(args.text("url")?)?
+        "browser_back" => s.move_in_history(true)?
+        "browser_forward" => s.move_in_history(false)?
+        "browser_reload" => s.reload()?
+        "browser_snapshot" => snapshot(s.page()?, args.count("max_chars", DEFAULT_CHARS)?)
+        "browser_markdown" => {
+            let d = s.page()?
+            let max_chars = args.count("max_chars", DEFAULT_CHARS)?
+            clipped(markdown(d.tree, body_of(d.tree), d.url, MAX_MARKDOWN), std.num.min(max_chars, MAX_ANSWER))
+        }
+        "browser_links" => links(s.page()?, args.count("limit", 100)?, args.flag("internal_only")?)?
+        "browser_interactive_elements" => controls(s.page()?, args.count("limit", 100)?)
+        "browser_detect_forms" => s.forms()?
+        "browser_get_attribute" => clipped(read_attribute(s.page()?, args)?, MAX_ANSWER)
+        "browser_count" => {
+            let selector = args.text("selector")?
+            "${select(s.page()?.tree, selector)?.len()}"
+        }
+        "browser_extract" => extract(s.page()?, args)?
+        "browser_search" => clipped(search(s.page()?, args)?, MAX_ANSWER)
+        "browser_network_requests" => clipped(s.requests()?, MAX_ANSWER)
+        "browser_get_cookies" => s.cookies(args.optional_text("domain")?)
+        "browser_set_cookie" => s.set_cookie(args)?
+        "browser_clear_cookies" => { s.trail.jar.clear(); "Cleared all cookies." }
+        "browser_tab_new" => s.open_tab(args.optional_text("url")?)?
+        "browser_tab_list" => s.list_tabs()
+        "browser_tab_switch" => s.switch_tab(args.text("tab_id")?)?
+        "browser_tab_close" => s.close_tab(args.optional_text("tab_id")?)?
+        "browser_close" => { s.tabs = []; s.active = 0; "Closed all tabs." }
+        _ => fail ToolError { message: "there is no tool called $name" }
+    }
+}
+
+// ---- Arguments ----
+
+priv struct Arguments { json: str }
+
+priv fn wrong_type(name: str, wanted: str) -> ToolError { ToolError { message: "$name must be $wanted" } }
+
+priv fn Arguments.optional_text(a: Arguments, name: str) -> Option<str> fails { ToolError } {
+    try { std.json.Cursor.new(a.json).opt_str(name)? } catch { std.json.Bad { .. } => fail wrong_type(name, "text") }
+}
+
+priv fn Arguments.text(a: Arguments, name: str) -> str fails { ToolError } {
+    let .Some(text) = a.optional_text(name)? else { fail ToolError { message: "$name is missing" } }
+    text
+}
+
+/// A number of things. Some clients write 100 as `100.0`.
+priv fn Arguments.count(a: Arguments, name: str, fallback: u64) -> u64 fails { ToolError } {
+    let wanted = "a whole number from 0"
+    let given: Option<f64> = try { std.json.Cursor.new(a.json).opt_f64(name)? } catch { std.json.Bad { .. } => fail wrong_type(name, wanted) }
+    let .Some(n) = given else { return fallback }
+    if n < 0.0 || n > 1.0e15 || n.to_u64().to_f64() != n { fail wrong_type(name, wanted) }
+    n.to_u64()
+}
+
+priv fn Arguments.flag(a: Arguments, name: str) -> bool fails { ToolError } {
+    try { std.json.Cursor.new(a.json).opt_bool(name)? ?? false } catch { std.json.Bad { .. } => fail wrong_type(name, "true or false") }
+}
+
+// ---- Opening pages ----
+
+priv fn Session.load(mut s: Session, address: str) -> Document
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    let weight: u64 = 0
+    for tab in s.tabs { weight += tab.page.weight }
+    if weight > MAX_OPEN_WEIGHT { fail ToolError { message: "the open tabs hold too many elements. Close one first" } }
+    let o = s.options.clone()
+    o.url = with_scheme(address.trim())
+    try {
+        let page = visit(o, mut s.trail)?
+        let d = open_document(page, s.opened_pages + 1)?
+        s.opened_pages += 1
+        d
+    } catch {
+        VisitError { message } => fail ToolError { message }
+        ToolError { message } => fail ToolError { message }
+        std.sys.IoError { .. } | std.os.Errno { .. } => fail ToolError { message: "the system refused what opening a page needs" }
+    }
+}
+
+/// Shows `d` in the active tab, or in a first one. After a failed load nobody calls this, so the tab keeps
+/// the page it had.
+priv fn Session.show(mut s: Session, move d: Document) {
+    let requests = std.mem.replace(mut s.trail.requests, [])
+    if s.tabs.is_empty() {
+        s.opened_tabs += 1
+        s.active = 0
+        s.tabs.push(Tab { id: "tab-${s.opened_tabs}", is_blank: false, page: d, requests })
+    } else {
+        let active = s.active
+        let _ = std.mem.replace(mut s.tabs[active].page, move d)
+        s.tabs[active].requests = requests
+        s.tabs[active].is_blank = false
+    }
+}
+
+priv fn Session.navigate(mut s: Session, address: str) -> str
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    let d = s.load(address)?
+    let said = "Navigated to ${summary(d)}"
+    let url = d.url.text.clone()
+    s.show(move d)
+    s.remember(url)
+    said
+}
+
+/// Adds a page to the history. The pages after the current one are gone, as in a browser.
+priv fn Session.remember(mut s: Session, url: str) {
+    let active = s.active
+    let kept = if s.tabs[active].history.is_empty() { 0 } else { s.tabs[active].at + 1 }
+    s.tabs[active].history.truncate(kept)
+    s.tabs[active].history.push(url.clone())
+    if s.tabs[active].history.len() > MAX_HISTORY { let _ = s.tabs[active].history.try_remove(0) }
+    s.tabs[active].at = s.tabs[active].history.len() - 1
+}
+
+priv fn Session.move_in_history(mut s: Session, is_back: bool) -> str
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    let _ = s.page()?
+    let at = s.tabs[s.active].at
+    if is_back && at == 0 { fail ToolError { message: "this tab has no earlier page" } }
+    if !is_back && at + 1 >= s.tabs[s.active].history.len() { fail ToolError { message: "this tab has no later page" } }
+    let next = if is_back { at - 1 } else { at + 1 }
+    let url: str = s.tabs[s.active].history[next].clone()
+    let d = s.load(url)?
+    let said = "${if is_back { "Back" } else { "Forward" }} to ${summary(d)}"
+    s.show(move d)
+    let active = s.active
+    s.tabs[active].at = next
+    said
+}
+
+priv fn Session.reload(mut s: Session) -> str
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    let url = s.page()?.url.text.clone()
+    let d = s.load(url)?
+    let said = "Reloaded ${summary(d)}"
+    s.show(move d)
+    said
+}
+
+/// The address and title of a page that has just opened, and whatever may be wrong with it.
+priv fn summary(d: Document) -> str {
+    let out = "${d.url.text} ${quoted(d.title)}"
+    if d.status >= 400 { out.push("\nThe server answered ${d.status}.") }
+    if d.broken is .Some(why) { out.push("\nThe page is not complete: $why") }
+    let has_script = (try selectors.query_selector(d.tree, "script")) is .Ok(.Some(_))
+    if has_script && visible_text(d.tree, body_of(d.tree)).trim() == "" {
+        out.push("\nThe page shows nothing without JavaScript, which Vein does not run yet.")
+    }
+    out
+}
+
+/// The page of the active tab.
+priv fn Session.page(s: Session) -> view Document fails { ToolError } {
+    if s.tabs.is_empty() || s.tabs[s.active].is_blank { fail ToolError { message: "no page is open. Call browser_navigate first" } }
+    s.tabs[s.active].page
+}
+
+// ---- Reading ----
+
+priv fn body_of(t: dom.DomTree) -> dom.NodeId {
+    match try selectors.query_selector(t, "body") { .Ok(.Some(body)) => body, _ => t.document() }
+}
+
+/// `text` up to `max` characters, with a note on how many are missing.
+priv fn clipped(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let head = first_chars(text, max)
+    if head.len() == text.len() { return head }
+    let rest: u64 = 0
+    for _ in text[head.len()..].chars() { rest += 1 }
+    let least = if text.len() > MAX_MARKDOWN { "at least " } else { "" }
+    "$head\n...(truncated, $least$rest more characters)"
+}
+
+priv fn select(t: dom.DomTree, selector: str) -> Vec<dom.NodeId> fails { ToolError } {
+    try { selectors.query_selector_all(t, selector)? } catch { e => fail ToolError { message: "$selector is not a selector that works here: ${e.message()}" } }
+}
+
+/// The controls come first and share `max_chars` with the text.
+priv fn snapshot(d: Document, max_chars: u64) -> str {
+    let out = "URL: ${first_chars(d.url.text, 256)}\nTitle: ${d.title}"
+    if max_chars == 0 { return out }
+    out.push("\n\n")
+    let left = std.num.min(max_chars, MAX_ANSWER)
+    let shown: u64 = 0
+    while shown < d.control_count() {
+        let line = "${d.describe(shown)}\n"
+        if line.len() > left { break }
+        left -= line.len()
+        out.push(line)
+        shown += 1
+    }
+    if shown < d.control_count() { out.push("...(${d.control_count() - shown} more elements: browser_interactive_elements lists them)\n") }
+    if shown > 0 { out.push("\n") }
+    out.push(clipped(visible_text(d.tree, body_of(d.tree)), left))
+    out
+}
+
+priv fn controls(d: Document, limit: u64) -> str {
+    if d.control_count() == 0 { return "This page has no interactive elements." }
+    let out: str = ""
+    let shown: u64 = 0
+    while shown < std.num.min(limit, d.control_count()) && add_line(mut out, d.describe(shown)) { shown += 1 }
+    if shown < d.control_count() { out.push("...(${d.control_count() - shown} more elements)") }
+    out
+}
+
+/// Adds a whole line, unless the answer would get too long.
+priv fn add_line(mut out: str, line: str) -> bool {
+    if out.len() + line.len() >= MAX_ANSWER { return false }
+    out.push(line)
+    out.push("\n")
+    true
+}
+
+/// Each address once, with the text of its first link.
+priv fn links(d: Document, limit: u64, internal_only: bool) -> str needs { std.sys.Random } fails { ToolError } {
+    let base = base_of(d.tree, d.url)
+    let made = try std.SecureMap.new<str, ()>()
+    let .Ok(seen) = move made else { fail ToolError { message: "the system has no random numbers" } }
+    let out: str = ""
+    let read: u64 = 0
+    for id in select(d.tree, LINK)? {
+        let href = href_of(d.tree, id)
+        if href.is_empty() || href.starts_with("#") { continue }
+        let .Ok(to) = try base.resolve(href) else { continue }
+        read += to.text.len()
+        if to.text.len() > MAX_ADDRESS || to.scheme == "javascript" || seen.contains_str(to.text) { continue }
+        if internal_only && !(to.scheme == d.url.scheme && to.host == d.url.host && to.port == d.url.port) { continue }
+        let line = "{\"text\":${quoted(first_chars(name_below(d.tree, id), 200))},\"href\":${quoted(to.text)}}"
+        if seen.len() == limit || read > MAX_STEPS || !add_line(mut out, line) {
+            out.push("...(there are more links)")
+            return out
+        }
+        seen.insert(to.text.clone(), ())
+    }
+    if seen.is_empty() { "This page has no links." } else { out }
+}
+
+priv fn Session.forms(mut s: Session) -> str fails { ToolError } {
+    let _ = s.page()?
+    let active = s.active
+    let out = s.tabs[active].page.forms()
+    if out == "[]" { "This page has no forms." } else { out }
+}
+
+priv fn read_attribute(d: Document, args: Arguments) -> str fails { ToolError } {
+    let name = args.text("attribute")?
+    let id: dom.NodeId = if args.optional_text("ref")? is .Some(r) {
+        d.find_ref(r)?
+    } else if args.optional_text("selector")? is .Some(selector) {
+        let found = select(d.tree, selector)?
+        if found.is_empty() { fail ToolError { message: "no element matches $selector" } }
+        found[0]
+    } else {
+        fail ToolError { message: "ref or selector is missing" }
+    }
+    let .Some(node) = d.tree.node(id) else { return "" }
+    read_attribute_of(d.tree, node, name)
+}
+
+/// The value of a field is the one a reader sees, so a password stays out here too.
+priv fn read_attribute_of(t: dom.DomTree, node: dom.Node, name: str) -> str {
+    let is_field = node.is_html("input") || node.is_html("textarea") || node.is_html("select")
+    if name == "value" && is_field { value_of(t, node.id) } else { attribute(node, name) }
+}
+
+/// One JSON object with the text or an attribute of what each selector matches.
+priv fn extract(d: Document, args: Arguments) -> str fails { ToolError } {
+    let fields: Vec<(str, str)> = []
+    try {
+        let .Some(schema) = std.json.Cursor.new(args.json).opt_field("schema")? else { fail ToolError { message: "schema is missing" } }
+        while schema.next_field()? is .Some(f) { fields.push((f.key_str()?, f.value.as_str()?)) }
+    } catch {
+        std.json.Bad { .. } => fail wrong_type("schema", "an object that names a selector for each field")
+        ToolError { message } => fail ToolError { message }
+    }
+    let steps = MAX_STEPS
+    let out: str = "{"
+    for (field, spec) in fields {
+        let (selector, attr) = split_attribute(spec)
+        let found = select(d.tree, selector)?
+        if out != "{" { out.push(",") }
+        if field.ends_with("[]") {
+            out.push("${quoted(field[..field.len() - 2].clone())}:[")
+            for i in 0..found.len() {
+                if i > 0 { out.push(",") }
+                add_value(mut out, content_of(d.tree, found[i], attr, mut steps)?)?
+            }
+            out.push("]")
+        } else {
+            out.push("${quoted(field)}:")
+            if found.is_empty() { out.push("null") } else { add_value(mut out, content_of(d.tree, found[0], attr, mut steps)?)? }
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv const TOO_MUCH: str = "the selectors match more than $MAX_ANSWER characters. Use narrower ones"
+
+/// Half of a JSON object would be of no use, so a long one is refused.
+priv fn add_value(mut out: str, value: str) fails { ToolError } {
+    if value.len() >= MAX_ANSWER { fail ToolError { message: TOO_MUCH } }
+    let written = quoted(value)
+    if out.len() + written.len() >= MAX_ANSWER { fail ToolError { message: TOO_MUCH } }
+    out.push(written)
+}
+
+priv fn content_of(t: dom.DomTree, id: dom.NodeId, attr: str, mut steps: u64) -> str fails { ToolError } {
+    if attr != "" { return match t.node(id) { .Some(node) => read_attribute_of(t, node, attr), .None => "" } }
+    let text = read_text(t, id, mut steps, false).trim()
+    if steps == 0 { fail ToolError { message: TOO_MUCH } }
+    text
+}
+
+/// `a.next@href` is the selector `a.next` and the attribute `href`. An `@` inside brackets or quotes is part
+/// of the selector.
+priv fn split_attribute(spec: str) -> (str, str) {
+    let at = spec.len()
+    while at > 0 {
+        let b = spec.byte(at - 1)
+        if b == '@' {
+            if at == 1 || at == spec.len() { break }
+            return (spec[..at - 1].clone(), spec[at..].clone())
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' || b == '.') { break }
+        at -= 1
+    }
+    (spec.clone(), "")
+}
+
+priv fn search(d: Document, args: Arguments) -> str fails { ToolError } {
+    let query = args.text("query")?
+    let limit = args.count("limit", 10)?
+    let around = args.count("context_chars", 80)?
+    if query == "" { fail ToolError { message: "query is empty" } }
+    let is_exact = args.flag("case_sensitive")?
+    let text = visible_text(d.tree, body_of(d.tree))
+    let (count, found) = find_in(text, query, is_exact, limit, around)
+    if count == 0 { return "No matches for ${quoted(query)}." }
+    let matches = if count == 1 { "1 match" } else { "$count matches" }
+    if found.len() < count { matches.push(", the first ${found.len()}") }
+    "$matches:\n${std.text.join(found, "\n")}"
+}
+
+/// How often `query` is in `text`, and the first `limit` places as JSON with the text `around` them.
+priv fn find_in(text: str, query: str, is_exact: bool, limit: u64, around: u64) -> (u64, Vec<str>) {
+    // Lower case can have another length, so a walk over both keeps the two places together.
+    let hay: str = if is_exact { text.clone() } else { std.text.lower(text) }
+    let needle: str = if is_exact { query.clone() } else { std.text.lower(query) }
+    let found: Vec<str> = []
+    let count: u64 = 0
+    let size: u64 = 0
+    let place = Place {}
+    let from: u64 = 0
+    while (try hay.find_from(needle, from)).ok() is .Some(hit) {
+        count += 1
+        from = hit + needle.len()
+        if found.len() >= limit || size > MAX_ANSWER { continue }
+        place.advance(text, hit, is_exact)
+        let start = place.text
+        place.advance(text, from, is_exact)
+        let before = start
+        for _ in 0..std.num.min(around, start) { if before > 0 { before = text.floor_char_boundary(before - 1) } }
+        let after = place.text
+        for _ in 0..std.num.min(around, text.len() - after) { if after < text.len() { after += std.text.decode_char(text, after).len } }
+        size += after - before
+        found.push("{\"offset\":$start,\"snippet\":${quoted(one_line(text[before..after]))}}")
+    }
+    (count, found)
+}
+
+/// The same place in a text and in its lower case.
+@derive(Copy)
+priv struct Place {
+    text: u64 = 0
+    lower: u64 = 0
+}
+
+priv fn Place.advance(mut p: Place, text: str, lower: u64, is_exact: bool) {
+    while p.lower < lower {
+        let c = std.text.decode_char(text, p.text)
+        p.text += c.len
+        p.lower += if is_exact { c.len } else { utf8_len(std.text.lower_char(c.c)) }
+    }
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+priv fn Session.requests(s: Session) -> str fails { ToolError } {
+    let _ = s.page()?
+    let out: str = ""
+    for r in s.tabs[s.active].requests {
+        out.push(match r.status { .Some(status) => "[$status] GET ${r.url} (${r.size} bytes)\n", .None => "[no answer] GET ${r.url}\n" })
+    }
+    out
+}
+
+// ---- Cookies ----
+
+priv fn Session.cookies(s: Session, domain: Option<str>) -> str needs { std.sys.Clock } {
+    let out: str = ""
+    for c in s.trail.jar.get_all_cookies() {
+        if domain is .Some(d) && c.domain != net.canonical_domain(d) { continue }
+        let _ = add_line(mut out, "{\"name\":${quoted(c.name)},\"value\":${quoted(c.value)},\"domain\":${quoted(c.domain)},\"path\":${quoted(c.path)},\"secure\":${c.secure},\"http_only\":${c.http_only}}")
+    }
+    if out == "" { "No cookies." } else { out }
+}
+
+priv fn Session.set_cookie(mut s: Session, args: Arguments) -> str needs { std.sys.Clock } fails { ToolError } {
+    let cookie = net.CookieInfo {
+        name: args.text("name")?
+        value: args.text("value")?
+        domain: args.text("domain")?
+        path: args.optional_text("path")? ?? "/"
+        secure: args.flag("secure")?
+        http_only: args.flag("http_only")?
+    }
+    let wanted = cookie.clone()
+    s.trail.jar.set_cookies_from_cdp([cookie])
+    for c in s.trail.jar.get_all_cookies() {
+        if c.name == wanted.name && c.value == wanted.value && c.path == wanted.path && c.domain == net.canonical_domain(wanted.domain) {
+            return "Set the cookie ${wanted.name} for ${c.domain}${c.path}"
+        }
+    }
+    fail ToolError { message: "a browser would refuse this cookie. Check its name, value, domain and path" }
+}
+
+// ---- Tabs ----
+
+/// Opens a tab and makes it the active one. When its page fails to load, nothing changes.
+priv fn Session.open_tab(mut s: Session, address: Option<str>) -> str
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { ToolError } {
+    if s.tabs.len() >= MAX_TABS { fail ToolError { message: "$MAX_TABS tabs are open. Close one first" } }
+    let page: Option<Document> = match address { .Some(a) => .Some(s.load(a)?), .None => .None }
+    let is_blank = page is .None
+    let said = match page { .Some(d) => " with ${summary(d)}", .None => "" }
+    let history: Vec<str> = match page { .Some(d) => [d.url.text.clone()], .None => [] }
+    let shown = match move page { .Some(d) => d, .None => blank_document()? }
+    let requests = if is_blank { [] } else { std.mem.replace(mut s.trail.requests, []) }
+    s.opened_tabs += 1
+    let id = "tab-${s.opened_tabs}"
+    s.tabs.push(Tab { id: id.clone(), is_blank, page: shown, requests, history })
+    s.active = s.tabs.len() - 1
+    "Opened $id$said"
+}
+
+priv fn blank_document() -> Document needs { std.sys.Random } fails { ToolError } {
+    try { open_document(Page { url: std.url.parse("about:blank")?, status: 200, content_type: .None }, 0)? } catch {
+        ToolError { message } => fail ToolError { message }
+        _ => fail ToolError { message: "the system cannot open a tab" }
+    }
+}
+
+priv fn Session.list_tabs(s: Session) -> str {
+    if s.tabs.is_empty() { return "No tabs are open." }
+    let out: str = ""
+    for i in 0..s.tabs.len() {
+        let tab = s.tabs[i]
+        out.push("${if i == s.active { "*" } else { " " }} ${tab.id} ${first_chars(tab.page.url.text, 256)} ${quoted(tab.page.title)}\n")
+    }
+    out
+}
+
+priv fn Session.find_tab(s: Session, id: str) -> u64 fails { ToolError } {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { return i } }
+    fail ToolError { message: "there is no tab $id. browser_tab_list shows the open ones" }
+}
+
+priv fn Session.switch_tab(mut s: Session, id: str) -> str fails { ToolError } {
+    s.active = s.find_tab(id)?
+    let tab = s.tabs[s.active]
+    "Switched to $id ${tab.page.url.text} ${quoted(tab.page.title)}"
+}
+
+priv fn Session.close_tab(mut s: Session, id: Option<str>) -> str fails { ToolError } {
+    if s.tabs.is_empty() { fail ToolError { message: "no tabs are open" } }
+    let at = match id { .Some(i) => s.find_tab(i)?, .None => s.active }
+    let closed = s.tabs[at].id.clone()
+    let _ = s.tabs.try_remove(at)
+    if s.tabs.is_empty() {
+        s.active = 0
+        return "Closed $closed. No tabs are open."
+    }
+    if at == s.active { s.active = 0 } else if at < s.active { s.active -= 1 }
+    "Closed $closed. The active tab is ${s.tabs[s.active].id}."
+}

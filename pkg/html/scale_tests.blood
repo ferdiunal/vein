@@ -95,3 +95,34 @@ test "one huge tag does not slow down the large tags after it" {
     let t = parse_in_budget(page)
     assert all_named(t, t.document(), "p").len() == 5_001
 }
+
+test "a parser with a limit stops near it and says so" {
+    let key = fixed_key()
+    let page = std.text.repeat("<p>a", 1_000)
+    let (whole, weight) = parse_html_up_to(page, key, 10_000)
+    assert weight == whole.len()
+    assert !whole.is_document_incomplete() && whole.inner_html(whole.document()) == parse_html(page).inner_html(whole.document())
+    let (part, _) = parse_html_up_to(page, key, 500)
+    assert part.is_document_incomplete() && part.len() > 490 && part.len() < 510
+    assert !part.text_content(part.document()).contains("<")
+    // Attributes count too, and more so in copies.
+    let (copies, _) = parse_html_up_to("<p><b class='${std.text.repeat("x", 25_600)}'>${std.text.repeat("<p>x", 10_000)}", key, 10_000)
+    assert copies.is_document_incomplete() && copies.len() < 500
+    let names: str = ""
+    for i in 0..300 { names.push(" a$i") }
+    for page in ["<p><b$names>${std.text.repeat("<p>x", 10_000)}", std.text.repeat("<p$names>", 10_000)] {
+        let (many, _) = parse_html_up_to(page, key, 10_000)
+        assert many.is_document_incomplete() && many.len() < 500
+    }
+}
+
+test "a parser with a limit does not search through open formatting for long" {
+    let page: str = "<p>"
+    for i in 0..60_000 { page.push("<b id=$i>") }
+    let (starts, _) = parse_html_up_to(page, fixed_key(), 1_000_000)
+    assert starts.is_document_incomplete()
+    let short: str = "<p>"
+    for i in 0..5_000 { short.push("<b id=$i>") }
+    let (ends, _) = parse_html_up_to("$short${std.text.repeat("</i>", 200_000)}", fixed_key(), 1_000_000)
+    assert ends.is_document_incomplete()
+}

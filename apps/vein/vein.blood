@@ -1,4 +1,5 @@
-/// The program reads a page from the network or standard input and prints what was asked for.
+/// The program reads a page from the network or standard input and prints what was asked for, or serves pages
+/// to another program.
 namespace vein
 
 pub fn main() -> u8 {
@@ -8,16 +9,24 @@ pub fn main() -> u8 {
             .Ok(.Help) => print(USAGE)
             .Ok(.Version) => print("vein $VERSION\n")
             .Ok(.Parse { options, base }) => parse_stdin(options, base)
-            .Ok(.Fetch(o)) => {
-                // Behind a proxy, the only name looked up here is the proxy's own, which the user chose.
-                if o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_) {
-                    provide { wire.Services, wire.Resolver.System } { fetch(o) }
-                } else {
-                    provide { wire.Services, Guarded } { fetch(o) }
-                }
+            .Ok(.Fetch(o)) => if looks_up_any(o) {
+                provide { wire.Services, wire.Resolver.System } { fetch(o) }
+            } else {
+                provide { wire.Services, Guarded } { fetch(o) }
+            }
+            .Ok(.Mcp(o)) => if looks_up_any(o) {
+                provide { wire.Services, wire.Resolver.System } { serve(o) }
+            } else {
+                provide { wire.Services, Guarded } { serve(o) }
             }
         }
     }
+}
+
+/// Whether names may lead to any address. Behind a proxy, the only name looked up here is the proxy's own,
+/// which the user chose.
+priv fn looks_up_any(o: Options) -> bool needs { std.sys.Env } {
+    o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_)
 }
 
 /// The URL is only a base for relative links. No network services are available here.
@@ -35,7 +44,10 @@ priv fn fetch(asked: Options) -> u8
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
     let o = asked.clone()
     if ssrf.env_allows_private_network() { o.allow_private = true }
-    try { output(visit(o)?, o) } catch {
+    try {
+        let trail = Trail { jar: net.CookieJar.new()? }
+        output(visit(o, mut trail)?, o)
+    } catch {
         VisitError { message } => report(message)
         std.sys.IoError { .. } => report("cannot read or write a file")
     }
@@ -100,10 +112,7 @@ priv const LINK: str = "a[href], area[href]"
 
 /// The targets of the links in and below `root`, one a line, in the order of the page.
 priv fn links_below(t: dom.DomTree, root: dom.NodeId, address: std.url.Url) -> str fails { selectors.SelectorError } {
-    let base = address.clone()
-    if selectors.query_selector(t, "base[href]")? is .Some(id) {
-        if (try address.resolve(href_of(t, id))) is .Ok(b) { base = b.clone() }
-    }
+    let base = base_of(t, address)
     let out: str = ""
     let targets: Vec<dom.NodeId> = if selectors.matches_selector(t, root, LINK)? { [root] } else { [] }
     for id in selectors.query_selector_all_from(t, root, LINK)? { targets.push(id) }

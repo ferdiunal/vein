@@ -64,7 +64,21 @@ priv struct Builder {
     skip_newline: bool = false
     /// Put new nodes in front of the table when the current node is part of one.
     foster_parenting: bool = false
+    /// Where to stop, counted in nodes, and what else than nodes has used of that.
+    limit: u64 = std.u64.MAX
+    spent: u64 = 0
 }
+
+/// The size of the tree, with the work it took.
+priv fn weight(b: Builder) -> u64 { b.tree.len() + b.spent }
+
+priv fn is_full(b: Builder) -> bool { weight(b) > b.limit }
+
+/// Three attributes take about as much memory as a node.
+priv fn charge_attributes(mut b: Builder, count: u64) { b.spent += (count + 1) / 3 }
+
+/// Searching through 32 entries takes about as long as making a node. Ordinary pages have shorter lists.
+priv fn charge_search(mut b: Builder, entries: u64) { b.spent += entries / 32 }
 
 /// What the tokenizer does after a tag.
 @derive(Copy, Eq)
@@ -353,6 +367,7 @@ priv fn insert_text(mut b: Builder, text: str) {
 priv fn insert_html(mut b: Builder, mut tag: Tag, opens: bool) -> dom.NodeId {
     let sets = html_sets(tag.key)
     let points_elsewhere = sets & LISTED != 0 && tag.attrs.any({ a => a.name.local == "form" && a.name.ns is .None })
+    charge_attributes(mut b, tag.attrs.len())
     let node = create_element(mut b.tree, dom.QualName.html(tag.name), std.mem.take(mut tag.attrs))
     let place = place_below(mut b, current(b))
     if sets & FORM_ASSOCIATED != 0 && !points_elsewhere && !is_open_anywhere(b, T_TEMPLATE) && b.form is .Some(form) {

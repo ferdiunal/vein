@@ -1,0 +1,65 @@
+/// Tests of pages as Markdown.
+namespace vein
+
+priv fn markdown_of(page: str) -> str {
+    let t = html.parse_html(page)
+    let .Ok(base) = try std.url.parse("https://site.example/dir/page") else { return "" }
+    markdown(t, t.document(), base, std.u64.MAX)
+}
+
+test "headings, paragraphs and marks" {
+    assert markdown_of("<title>No</title><h1>One <i>two</i></h1><p>a <b> bold </b> b<strong>c</strong> <em></em>d <code>x*y</code> <s>old</s></p><h3>Three</h3>text") == "# One *two*\n\na **bold** b**c** d `x*y` ~~old~~\n\n### Three\n\ntext"
+    assert markdown_of("<b><h2>x</h2></b><i><h2></h2>y</i>") == "## **x**\n\n*y*"
+    assert markdown_of("<b>a<strong>b</strong></b> one<br>two<hr>three") == "**ab** one\ntwo\n\n---\n\nthree"
+    assert markdown_of("") == "" && markdown_of("<p> </p><ul><li></li></ul><b> </b><a href=x></a><pre></pre>") == ""
+}
+
+test "links and pictures have full addresses" {
+    assert markdown_of("<a href=x>rel</a> <a href='/y (1)'>abs</a> <a href='#top'>top</a> <a href='javascript:x()'>js</a> <a>none</a>") == "[rel](https://site.example/dir/x) [abs](https://site.example/y%20%281%29) top js none"
+    assert markdown_of("<a href=x><h3>Card</h3><p>text</p></a>") == "[Card text](https://site.example/dir/x)"
+    assert markdown_of("<h3><a href=x>Title</a></h3>") == "### [Title](https://site.example/dir/x)"
+    assert markdown_of("<img alt='A cat' src=c.png><img src=d.png><img alt=dot src='data:image/png;base64,AAAA'>") == "![A cat](https://site.example/dir/c.png)dot"
+    assert markdown_of("<a href=x><img alt=Logo src=l.png></a>") == "[Logo](https://site.example/dir/x)"
+    assert markdown_of("<base href='https://cdn.example/'><a href=x>b</a>") == "[b](https://cdn.example/x)"
+}
+
+test "lists nest" {
+    assert markdown_of("<ul><li>a<li>b<ul><li>c</ul><li><p>d</p><p>e</p></ul>f") == "- a\n- b\n  - c\n- d\n\n  e\n\nf"
+    assert markdown_of("<ol start=9><li>x<li>y<ol><li>z</ol></ol>") == "9. x\n10. y\n    1. z"
+    assert markdown_of("<ul><li><ul><li>deep</ul></ul>") == "- - deep"
+    assert markdown_of("<ul><li><ul><li><li>x</ul></ul>") == "- - x"
+    assert markdown_of("<ol start=99999999999999999999><li>x</ol><ol start=-3><li>y</ol>") == "1. x\n\n1. y"
+}
+
+test "quotes and code keep their lines" {
+    assert markdown_of("<blockquote><p>a</p><p>b<br>c</p></blockquote>d") == "> a\n>\n> b\n> c\n\nd"
+    assert markdown_of("x<pre><code class='a language-js'>let a = 1\n\n  b()\n</code></pre>y") == "x\n\n```js\nlet a = 1\n\n  b()\n```\n\ny"
+    assert markdown_of("<ul><li>a<pre>1\n2</pre></ul>") == "- a\n\n  ```\n  1\n  2\n  ```"
+    assert markdown_of("<pre>a\n```\nb</pre>") == "````\na\n```\nb\n````"
+    assert markdown_of("<pre>${std.text.repeat("`", 30)}\n${std.text.repeat("`", 50)}</pre>").starts_with(std.text.repeat("`", 51))
+    assert markdown_of("<pre><div>one</div><div>two</div></pre>") == "```\none\ntwo\n```"
+    assert markdown_of("<pre class='language-\"x y'>a</pre>") == "```\na\n```"
+}
+
+test "a table with headings is a table, and one for layout is not" {
+    assert markdown_of("<table><caption>Cap</caption><tr><th>A<th>B</tr><tr><td>1|2<td><p>x</p><p>y</p></tr><tr><td></table>z") == "Cap\n\n| A | B |\n| --- | --- |\n| 1\\|2 | x y |\n|  |\n\nz"
+    assert markdown_of("<table><tr><th><a href='/x|y'>l</a></table>") == "| [l](https://site.example/x%7Cy) |\n| --- |"
+    assert markdown_of("<table><tr><td>left<td><h2>Right</h2></table>") == "left\n\n## Right"
+}
+
+test "hostile pages stay cheap" {
+    assert markdown_of("${std.text.repeat("<ul><li>", 20_000)}deep").len() < 1_000
+    assert markdown_of("${std.text.repeat("<blockquote>", 20_000)}deep").len() < 1_000
+    assert markdown_of("${std.text.repeat("<b>", 20_000)}deep") == "**deep**"
+    let _ = markdown_of(std.text.repeat("<table><tr><th>", 3_000))
+}
+
+test "the output ends soon after its limit" {
+    let base = std.url.parse("https://site.example/")?
+    let quoted_code = html.parse_html("${std.text.repeat("<blockquote>", 30)}<pre>x${std.text.repeat("\n", 100_000)}y</pre>")
+    assert markdown(quoted_code, quoted_code.document(), base, 5_000).len() < 6_000
+    let links = html.parse_html("<base href='/${std.text.repeat("a", 7_000)}/'>${std.text.repeat("<a href=x>l</a>", 5_000)}")
+    assert markdown(links, links.document(), base, 50_000).len() < 60_000
+    let empty = html.parse_html("<base href='/${std.text.repeat("a", 7_900)}/'>${std.text.repeat("<a href=x></a>", 14_000)}<p>end")
+    assert markdown(empty, empty.document(), base, 50_000).contains("the page goes on")
+}

@@ -1,0 +1,384 @@
+/// A page as Markdown, for a reader that is a program.
+namespace vein
+
+priv struct Markdown {
+    out: str = ""
+    base: std.url.Url
+    /// Line breaks and a space that count only when more text follows.
+    breaks: u64 = 0
+    space: bool = false
+    /// What every line starts with inside quotes and lists.
+    prefix: str = ""
+    /// What the next line starts with instead: the same with the marker of a new item. Empty for none.
+    first: str = ""
+    /// Marks such as `**` that wait for their text. Without text they never come out.
+    marks: str = ""
+    bold: u64 = 0
+    italic: u64 = 0
+    struck: u64 = 0
+    code: u64 = 0
+    /// How many elements are open whose content must stay on one line: links, headings and cells.
+    flat: u64 = 0
+    /// The open lists: the number of the next item, or nothing without numbers.
+    lists: Vec<Option<u64>> = []
+    /// What the open `<pre>` holds so far.
+    pre: Option<str> = .None
+    pre_language: str = ""
+    /// The columns of the open table with headings, once its first row has ended.
+    in_table: bool = false
+    columns: Option<u64> = .None
+    cells: u64 = 0
+    /// How long `out` may grow, and how many bytes of addresses were read. Either can end the walk.
+    max: u64 = std.u64.MAX
+    read: u64 = 0
+}
+
+/// What an element changed, for the way out.
+priv enum Closing {
+    Nothing
+    Block(u64)
+    Heading { mark: u64 }
+    Mark(str)
+    Link(str)
+    /// A quote or an item: the length of `prefix` and what `first` was before it.
+    Indented { prefix: u64, first: str, breaks: u64 }
+    List
+    Pre
+    Table
+    Row
+    Cell
+}
+
+priv enum Work { Enter(dom.NodeId), Leave(Closing) }
+
+/// Deeper quotes and lists than this get no further indentation, or the output would grow as the square of
+/// the depth.
+priv const MAX_PREFIX: u64 = 60
+
+/// The page below `root` as Markdown, without what [[visible_text]] leaves out. Characters that Markdown
+/// gives a meaning stay as they are, since the reader wants the text and not a faithful copy.
+///
+/// It ends soon after `max` bytes. Quotes and links can make the output much longer than the page.
+pub fn markdown(t: dom.DomTree, root: dom.NodeId, address: std.url.Url, max: u64) -> str {
+    let m = Markdown { base: base_of(t, address), max }
+    let todo: Vec<Work> = [.Enter(root)]
+    while todo.try_pop() is .Some(work) {
+        if m.out.len() > max { break }
+        if m.read > MAX_STEPS {
+            m.out.push("\n...(the page goes on, but its links are too long to read them all)")
+            break
+        }
+        match work {
+            .Leave(closing) => m.leave(closing)
+            .Enter(id) => {
+                let .Some(node) = t.node(id) else { continue }
+                if node.data is .Text(s) {
+                    m.text(s)
+                    continue
+                }
+                let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
+                if is_left_out(node, name) { continue }
+                todo.push(.Leave(m.enter(t, id, node, name)))
+                let child = node.last_child
+                while child is .Some(c) {
+                    todo.push(.Enter(c))
+                    child = match t.node(c) { .Some(n) => n.prev_sibling, .None => .None }
+                }
+            }
+        }
+    }
+    m.out
+}
+
+priv fn Markdown.enter(mut m: Markdown, t: dom.DomTree, id: dom.NodeId, node: dom.Node, name: str) -> Closing {
+    if m.pre is .Some(_) {
+        if name == "br" { m.text("\n") } else if name == "code" && m.pre_language == "" { m.pre_language = language_of(node) } else if breaks_around(name) > 0 { m.end_code_line() }
+        return if breaks_around(name) > 0 { .Block(0) } else { .Nothing }
+    }
+    match name {
+        "br" => { if m.flat > 0 { m.space = true } else if m.breaks == 0 && !m.out.is_empty() { m.breaks = 1 }; .Nothing }
+        "hr" => {
+            if m.flat == 0 {
+                m.break_lines(2)
+                m.word("---")
+                m.break_lines(2)
+            }
+            .Nothing
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if m.flat == 0 => {
+            m.break_lines(2)
+            let level = (name.byte(1) - '0').to_u64()
+            m.marks = "${std.text.repeat("#", level)} ${m.marks}"
+            m.flat += 1
+            .Heading { mark: level + 1 }
+        }
+        "b" | "strong" => { m.bold += 1; m.open_mark("**", m.bold) }
+        "i" | "em" => { m.italic += 1; m.open_mark("*", m.italic) }
+        "s" | "del" => { m.struck += 1; m.open_mark("~~", m.struck) }
+        "code" => { m.code += 1; m.marks.push(if m.code == 1 { "`" } else { "" }); .Mark("`") }
+        "a" => {
+            let target = m.address(attribute(node, "href"))
+            if target == "" || m.code > 0 { return .Nothing }
+            m.marks.push("[")
+            m.flat += 1
+            .Link(target)
+        }
+        "img" => { m.picture(node); .Nothing }
+        "ul" | "ol" if m.flat == 0 => {
+            m.break_lines(if m.lists.is_empty() { 2 } else { 1 })
+            let start: Option<u64> = if name == "ol" { .Some(first_number(attribute(node, "start"))) } else { .None }
+            m.lists.push(start)
+            .List
+        }
+        "li" if m.flat == 0 => m.open_item()
+        "blockquote" if m.flat == 0 => {
+            m.break_lines(2)
+            let closing = Closing.Indented { prefix: m.prefix.len(), first: m.first.clone(), breaks: 2 }
+            if m.prefix.len() < MAX_PREFIX {
+                if m.first != "" { m.first.push("> ") }
+                m.prefix.push("> ")
+            }
+            closing
+        }
+        "pre" if m.flat == 0 => {
+            m.pre = .Some("")
+            m.pre_language = language_of(node)
+            .Pre
+        }
+        "table" if m.flat == 0 && has_headings(t, id) => {
+            m.break_lines(2)
+            m.in_table = true
+            m.columns = .None
+            .Table
+        }
+        "tr" if m.in_table && m.flat == 0 => {
+            m.break_lines(1)
+            m.word("|")
+            m.cells = 0
+            .Row
+        }
+        "td" | "th" if m.in_table && m.flat == 0 => {
+            m.space = false
+            m.out.push(" ")
+            m.cells += 1
+            m.flat += 1
+            .Cell
+        }
+        "td" | "th" => { m.space = true; .Nothing }
+        "caption" if m.in_table && m.flat == 0 => .Block(2)
+        _ => {
+            let breaks = breaks_around(name)
+            m.break_lines(breaks)
+            .Block(breaks)
+        }
+    }
+}
+
+priv fn Markdown.leave(mut m: Markdown, closing: Closing) {
+    match closing {
+        .Nothing => ()
+        .Block(breaks) => if m.pre is .Some(_) { m.end_code_line() } else { m.break_lines(breaks) }
+        .Heading { mark } => {
+            if m.marks.starts_with("#") { m.marks = m.marks[mark..].clone() }
+            m.flat -= 1
+            m.break_lines(2)
+        }
+        .Mark(mark) => m.close_mark(mark)
+        .Link(target) => {
+            m.flat -= 1
+            if m.marks.ends_with("[") { m.drop_mark(1) } else { m.out.push("]($target)") }
+        }
+        .Indented { prefix, first, breaks } => {
+            m.prefix = m.prefix[..prefix].clone()
+            // Without any text, its marker goes too.
+            if m.first != "" { m.first = first.clone() }
+            m.break_lines(breaks)
+        }
+        .List => {
+            let _ = m.lists.try_pop()
+            m.break_lines(if m.lists.is_empty() { 2 } else { 1 })
+        }
+        .Pre => m.close_code()
+        .Table => {
+            m.in_table = false
+            m.break_lines(2)
+        }
+        .Row => if m.columns is .None {
+            m.columns = .Some(m.cells)
+            m.break_lines(1)
+            m.word("|${std.text.repeat(" --- |", m.cells)}")
+        }
+        .Cell => {
+            m.flat -= 1
+            m.space = false
+            m.out.push(" |")
+        }
+    }
+}
+
+priv fn Markdown.break_lines(mut m: Markdown, count: u64) {
+    // The first text of an item goes next to its marker.
+    if m.first != "" { return }
+    if m.flat > 0 { if count > 0 { m.space = true } } else { m.breaks = std.num.max(m.breaks, count) }
+}
+
+priv fn Markdown.text(mut m: Markdown, s: str) {
+    if m.pre is .Some(_) {
+        let held = std.mem.replace(mut m.pre, .None) ?? ""
+        held.push(s)
+        m.pre = .Some(held)
+        return
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let start = at
+        while at < s.len() && !std.text.is_ascii_space(s.byte(at)) { at += 1 }
+        if at > start { m.word(s[start..at]) }
+        if at < s.len() { m.space = true }
+        at += 1
+    }
+}
+
+/// Writes a word after the breaks, the space and the marks that were waiting for it.
+priv fn Markdown.word(mut m: Markdown, word: str) {
+    if m.out.is_empty() {
+        m.out.push(if m.first != "" { m.first } else { m.prefix })
+        m.first = ""
+    } else if m.breaks > 0 {
+        for _ in 1..m.breaks {
+            m.out.push("\n")
+            m.out.push(m.prefix.trim_end())
+        }
+        m.out.push("\n")
+        m.out.push(if m.first != "" { m.first } else { m.prefix })
+        m.first = ""
+    } else if m.space && !m.out.ends_with(" ") {
+        m.out.push(" ")
+    }
+    m.breaks = 0
+    m.space = false
+    if m.marks != "" {
+        m.out.push(m.marks)
+        m.marks = ""
+    }
+    if m.in_table && m.flat > 0 { m.out.push(word.replace("|", "\\|")) } else { m.out.push(word) }
+}
+
+/// Only the outermost of several nested marks of a kind counts, and none does inside code.
+priv fn Markdown.open_mark(mut m: Markdown, mark: str, depth: u64) -> Closing {
+    if depth == 1 && m.code == 0 { m.marks.push(mark) }
+    .Mark(mark.clone())
+}
+
+priv fn Markdown.close_mark(mut m: Markdown, mark: str) {
+    let depth = match mark {
+        "**" => { m.bold -= 1; m.bold }
+        "*" => { m.italic -= 1; m.italic }
+        "~~" => { m.struck -= 1; m.struck }
+        _ => { m.code -= 1; m.code }
+    }
+    if depth > 0 || mark != "`" && m.code > 0 { return }
+    if m.marks.ends_with(mark) { m.drop_mark(mark.len()) } else { m.out.push(mark) }
+}
+
+priv fn Markdown.drop_mark(mut m: Markdown, len: u64) { m.marks = m.marks[..m.marks.len() - len].clone() }
+
+priv fn Markdown.open_item(mut m: Markdown) -> Closing {
+    m.break_lines(1)
+    let marker: str = "- "
+    if m.lists.len() > 0 {
+        let last = m.lists.len() - 1
+        if m.lists[last] is .Some(number) {
+            marker = "$number. "
+            m.lists[last] = .Some(number + 1)
+        }
+    }
+    let closing = Closing.Indented { prefix: m.prefix.len(), first: m.first.clone(), breaks: 1 }
+    if m.prefix.len() < MAX_PREFIX {
+        if m.first == "" { m.first = m.prefix.clone() }
+        m.first.push(marker)
+        m.prefix.push(std.text.repeat(" ", marker.len()))
+    }
+    closing
+}
+
+priv fn Markdown.picture(mut m: Markdown, node: dom.Node) {
+    let alt = one_line(attribute(node, "alt"))
+    if alt == "" { return }
+    let source = m.address(attribute(node, "src"))
+    m.word(if m.flat > 0 || source == "" { alt } else { "![$alt]($source)" })
+}
+
+/// Starts a new line of code, unless one has just begun.
+priv fn Markdown.end_code_line(mut m: Markdown) {
+    let held = std.mem.replace(mut m.pre, .None) ?? ""
+    if !held.is_empty() && !held.ends_with("\n") { held.push("\n") }
+    m.pre = .Some(held)
+}
+
+priv fn Markdown.close_code(mut m: Markdown) {
+    let code = std.mem.replace(mut m.pre, .None) ?? ""
+    let lines = code.trim_end().split("\n")
+    if code.trim() == "" { return }
+    // The fence must be longer than any in the code.
+    let longest: u64 = 2
+    for line in lines { longest = std.num.max(longest, ticks(line.trim())) }
+    let fence = std.text.repeat("`", longest + 1)
+    m.break_lines(2)
+    m.word("$fence${m.pre_language}")
+    for line in lines {
+        if m.out.len() > m.max { return }
+        m.out.push("\n")
+        m.out.push(if line == "" { m.prefix.trim_end() } else { m.prefix })
+        m.out.push(line)
+    }
+    m.out.push("\n${m.prefix}$fence")
+    m.break_lines(2)
+}
+
+priv fn ticks(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '`' { n += 1 }
+    n
+}
+
+/// The language of a `<pre>` or `<code>`, from a class such as `language-js`.
+priv fn language_of(node: dom.Node) -> str {
+    for class in std.text.split_whitespace(attribute(node, "class")) {
+        if !class.starts_with("language-") { continue }
+        let name: str = class["language-".len()..].clone()
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '+' || b == '#' || b == '-') { return "" }
+        }
+        return first_chars(name, 20)
+    }
+    ""
+}
+
+/// Where a link leads, or nothing for one that stays on the page or runs a script. What would end the link or
+/// a cell is escaped.
+priv fn Markdown.address(mut m: Markdown, href: str) -> str {
+    let text = href.trim()
+    if text.is_empty() || text.starts_with("#") { return "" }
+    let .Ok(to) = try m.base.resolve(text) else { return "" }
+    m.read += to.text.len()
+    if to.text.len() > MAX_ADDRESS { return "" }
+    match to.scheme {
+        "http" | "https" | "mailto" | "tel" => to.text.replace("(", "%28").replace(")", "%29").replace("|", "%7C")
+        _ => ""
+    }
+}
+
+priv fn first_number(start: str) -> u64 {
+    let n: u64 = (try std.num.parse_u64(start.trim())).ok() ?? 1
+    if n > 1_000_000_000 { 1 } else { n }
+}
+
+/// Tables without a heading in their first row are mostly there for the layout.
+priv fn has_headings(t: dom.DomTree, table: dom.NodeId) -> bool {
+    let rows = t.table_rows(table) ?? []
+    if rows.is_empty() { return false }
+    for cell in t.table_row_cells(rows[0]) ?? [] { if t.node(cell) is .Some(n) && n.is_html("th") { return true } }
+    false
+}

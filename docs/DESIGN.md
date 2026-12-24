@@ -35,8 +35,9 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
 | `pkg/browser` | Pages, frames, navigation | |
-| `apps/vein` | The `vein` command | `fetch` and offline `parse`, without JavaScript |
-| `pkg/cdp`, `pkg/mcp` | DevTools protocol and MCP servers | |
+| `apps/vein` | The `vein` command | `fetch`, offline `parse` and `mcp`, without JavaScript |
+| `pkg/mcp` | The server side of the Model Context Protocol, without input or output | done |
+| `pkg/cdp` | DevTools protocol server | |
 | `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |
 | `pkg/e2e` | End-to-end and load checks against a local site | grows with the packages |
 
@@ -83,6 +84,34 @@ links on their own.
 - A cookie without a `=` is sent as it was set, `foo`, as the RFC says. Firefox sends `foo=`.
 - `kawasaki.jp` is a public suffix because of the rule `*.kawasaki.jp`, as in both browsers.
 - `<meta charset=utf-16>` means UTF-8, and `x-user-defined` there means windows-1252, as in Firefox.
+
+## The MCP server
+
+`pkg/mcp` turns a line of text into an answer or a tool to run, and `apps/vein` runs the tools. Requests are
+answered one after another.
+
+- **Two dialects.** Version 2026-07-28 has no handshake: every request names its version. Clients from before
+  that open with `initialize`, and get 2025-11-25, 2025-06-18 or 2024-11-05. 2025-03-26 is not offered,
+  because it asks for batches. Claude Code 2.1 tries the new way first.
+- **One active tab.** The tools work on the page of the active tab, as people know it from browsers, and need
+  no page id. The new version of the protocol recommends an id in every call instead. The price is that two
+  agents on one server share the tab. Clients start a server of their own, so this is rare.
+- **Refs.** A ref such as `e3-7` is the seventh control of the third page of the session. It never names an
+  element of another page. The tree is not changed for it.
+- **Rights.** What a page says can steer the model, so a tool cannot widen what the command line allows:
+  private addresses, proxy, user agent, `robots.txt`. `--header` is refused, since it would go to every site.
+- **Limits.** The server lives long, so no page may fill its memory or keep it busy. A page counts up to
+  20 MiB and a weight of a million, which is about 300 MB, and says so when it had more. The weight is its
+  nodes, attributes and the parser's long searches. All tabs together may weigh three million. An answer has about 200,000 characters, addresses over 8,000 characters count as none, and
+  one call reads at most 100 MB, since a selector can match nested elements and a long `<base>` stands in
+  front of every link. There are 20 tabs with 50 pages of history each.
+- **No cancelling.** A request that waits behind a slow page is answered even if the client has cancelled it.
+  `--timeout` bounds the wait.
+- **A crash ends the session.** A bug in Blood code ends the process, and its tabs and cookies are gone. The
+  client starts a new one. In a trial, 15,000 pages of random tags caused none.
+
+**Markdown** leaves special characters as they are, since the reader wants the text and not a faithful copy. A
+table becomes a table only with headings in its first row: the others are mostly there for the layout.
 
 ## V8
 
@@ -140,7 +169,8 @@ catches its own stack overflow. It needs a deadline on the whole process.
 ## Known costs
 
 - **Parser.** Some hostile pages take quadratic time: 55 KB of `<a>`, 10,000 `<div>`s and 1,250 `</a>`
-  take about a second. A 13 KB page can also build a million nodes (277 MB).
+  take about a second. A 13 KB page can also build a million nodes (277 MB). `html.parse_html_up_to` counts
+  both and stops at a limit. `vein mcp` uses it.
 - **Selectors.** Nested `:is()` with descendant combinators, and `:has()` with several `~`, grow quickly
   with depth or with the number of siblings. Firefox grows the same way.
 
@@ -156,5 +186,5 @@ The deadline on the whole process has to cover the first two.
 export PATH="$PWD/.toolchain/blood-0.0.22:$PATH"
 blood check && blood test && blood lint
 blood build e2e.main --release -o out/e2e && pkg/e2e/run.sh out/e2e 12 1 4 16
-blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein
+blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein && node apps/vein/check_mcp.mjs out/vein
 ```
