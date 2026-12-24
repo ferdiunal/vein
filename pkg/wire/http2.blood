@@ -33,8 +33,8 @@ priv linear struct Session {
     dead: bool
     /// When something last came from the server.
     read_at: u64
-    /// A request was given up although nothing had come since it went out, at this time. The way to the server
-    /// may be cut, and nobody would say so.
+    /// A request was given up, and nothing had come from the server since this time. The way to it may be cut,
+    /// and nobody would say so.
     silent_since: Option<u64>
     /// When the last request left.
     since: u64
@@ -73,7 +73,8 @@ priv const FRAME: u64 = 16_384
 
 /// Asks the server for a sign of life. The engine takes no notice of the answer, but [[take_turn]] does.
 priv const PING_FRAME: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 'v', 'e', 'i', 'n', 'p', 'i', 'n', 'g']
-/// How long a connection may leave a [[PING_FRAME]] unanswered before new requests go elsewhere.
+/// How long a server may say nothing after a request before new ones go elsewhere. The time before the
+/// [[PING_FRAME]] counts too: one more handshake costs less than another request that waits in vain.
 priv const MAX_SILENCE: u64 = 1_000_000_000
 
 /// What a request waits for.
@@ -186,9 +187,11 @@ priv fn close_http2(move x: Http2, mut w: Waiter) needs { Services } {
         s.mail.retain { m => m.seat != seat }
         if stream != 0 && !over && !s.dead {
             let out = std.bytes.Bytes.new()
-            if s.read_at <= sent_at {
+            // The way can also be cut in the middle of an answer.
+            if s.read_at <= sent_at || std.sys.Clock.now() >= s.read_at + MAX_SILENCE {
+                let quiet = std.num.max(sent_at, s.read_at)
                 if s.silent_since is .None { out.push_bytes(PING_FRAME) }
-                s.silent_since = .Some(std.num.min(s.silent_since ?? sent_at, sent_at))
+                s.silent_since = .Some(std.num.min(s.silent_since ?? quiet, quiet))
             }
             s.engine.cancel(stream, mut out)
             emit(mut s, out)
@@ -483,7 +486,7 @@ priv fn lose(mut s: Session, why: Error) needs { Native } {
             fail_mail(mut m, protocol("the connection closed before the whole answer came"))
         } else {
             // Whether its last words arrive before the end is a matter of luck, so they do not count.
-            fail_mail(mut m, Error { resend: if m.may_repeat { .Once } else { .No }, ..error(.Reset, UNANSWERED) })
+            fail_mail(mut m, Error { resend: if m.may_repeat { .Again } else { .No }, ..error(.Reset, UNANSWERED) })
         }
     }
 }
@@ -496,7 +499,7 @@ priv fn fail_mail(mut m: Mail, why: Error) needs { Native } {
 }
 
 /// The server has not acted on the request, so it can go out again whatever its method.
-priv fn never_sent(why: str) -> Error { Error { resend: .Once, ..error(.Reset, why) } }
+priv fn never_sent(why: str) -> Error { Error { resend: .Again, ..error(.Reset, why) } }
 
 priv fn ring(m: Mail) needs { Native } { if m.waiting { Native.event_raise(m.bell) } }
 

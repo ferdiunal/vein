@@ -216,3 +216,19 @@ test "long tables that arrive byte by byte are not read again for every byte" {
     while s.phase is .Tables { assert s.step(mut out)? is .More }
     assert s.phase is .Commands
 }
+
+test "short tables are not tried for ever either" {
+    let packed = longest_tables()
+    let s = Stream.new()
+    let out: Vec<u8> = []
+    let tries: u64 = 0
+    // Four thousand bytes of the header, one by one. They never are the whole of it.
+    for i in 0u64..4000 {
+        s.feed(packed.view_of()[i..i + 1])
+        let before = s.vain
+        while s.step(mut out)? is .More {}
+        tries += s.vain - before
+    }
+    assert s.phase is .Tables
+    assert tries > MAX_VAIN && tries < MAX_VAIN + 50
+}

@@ -2,6 +2,7 @@
 
 closer N  answers N requests on a connection, then closes it without a GOAWAY
 hole N    the first connection answers N requests and then says nothing any more, and later ones work
+half N    like hole, but it still sends one half of an answer before it falls silent
 """
 import os, socket, ssl, sys, threading, struct
 cert, mode, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -19,7 +20,10 @@ def serve(c, number):
             h = f.read(9)
             if len(h) < 9: return
             size = int.from_bytes(h[:3], "big"); f.read(size)
-            if mode == "hole" and number == 1 and done >= n: continue
+            if mode != "closer" and number == 1 and done >= n:
+                if mode == "half" and done == n and h[3] == 1:
+                    s.sendall(frame(1, 4, int.from_bytes(h[5:9], "big"), b"\x88") + frame(0, 0, int.from_bytes(h[5:9], "big"), b"half")); done += 1
+                continue
             if h[3] == 4 and not h[4] & 1: s.sendall(frame(4, 1, 0))
             if h[3] == 1:
                 sid = int.from_bytes(h[5:9], "big"); body = str(number).encode()

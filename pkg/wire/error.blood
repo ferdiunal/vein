@@ -44,7 +44,7 @@ priv enum Resend {
     No
     /// The server cannot have acted on it. Or it may have, on an old connection that it was just closing, but
     /// doing it twice does no harm.
-    Once
+    Again
     /// The same, but the server wants to hear it in HTTP/1.1.
     OverHttp1
 }

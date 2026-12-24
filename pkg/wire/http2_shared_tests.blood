@@ -102,6 +102,62 @@ test "after a silent connection the next requests get a new one" {
     }
 }
 
+test "a way that is cut in the middle of an answer costs one deadline, not two" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "half", "1"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.timeout = .Some(std.time.millis(1300))
+        assert shown(outcome(c, req)) == "200 1 1 fine"
+        assert shown(outcome(c, req)) == "200 1 half ErrorKind.Timeout: the request took too long"
+        assert shown(outcome(c, req)) == "200 1 2 fine"
+    }
+}
+
+test "a POST that never went out is sent elsewhere, even when that happens a few times" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "closer", "7"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = Request { method: "POST", body: b"x".to_vec(), timeout: .Some(std.time.seconds(10)), ..get("https://good.test:${f.port}/")? }
+        let jobs: Vec<u64> = []
+        for i in 0u64..16 { jobs.push(i) }
+        let all = std.tasks.par_map(jobs) { _ =>
+            let unsent: u64 = 0
+            let wrong = ""
+            for _ in 0..60 {
+                if outcome(c, req).3 is .Some(e) {
+                    // The server may have acted on one that went out, so that one has to fail.
+                    if e.message == UNANSWERED { continue }
+                    if e.kind is .Reset { unsent += 1 } else { wrong.push("${told(.Some(e.clone()))}; ") }
+                }
+            }
+            (unsent, wrong)
+        }
+        let unsent: u64 = 0
+        let wrong = ""
+        for (n, said) in all { unsent += n; wrong.push(said) }
+        // About 20 of 960 are turned away four times in a row. With a single resend it was more than 100.
+        assert wrong == "" && unsent < 60
+    }
+}
+
+test "a body that an answer cannot have is dropped, and the connection stays" {
+    provide { TlsRig } {
+        let two = [frame(DATA, 0, 1, b"hel"), frame(DATA, END, 1, b"lo")]
+        for status in ["204", "205", "304"] {
+            let first: Vec<Vec<u8>> = [frame(HEADERS, WHOLE, 1, plain(":status", status))]
+            for f in two { first.push(f.clone()) }
+            let got = meet([after_hello([send(first), .Stream { id: 3 }, send(ok(3, "next")), .Listen])], [method("GET")?, method("GET")?])?
+            assert got[0] == "$status 1  fine" && got[1] == "200 1 next fine"
+        }
+        assert meet([after_hello([send(ok(1, "hello")), .Listen])], [method("HEAD")?])?[0] == "200 1  fine"
+    }
+}
+
 test "headers about the connection and wrong lengths do not cost the answer" {
     provide { TlsRig } {
         let wrong = ""

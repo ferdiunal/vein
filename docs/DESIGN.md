@@ -63,8 +63,8 @@ connection, and 20 answers that each took 300 ms arrived in 311 ms.
   without a body, at most twice more, after a failed connection, a reset before the first response byte,
   or status 502, 503 or 504. `Retry-After` counts, and the deadline of the request covers all tries.
   A request that an HTTP/2 server says it did not process goes out again whatever its method. If the
-  connection just closes, a `POST` does not, because the server may have acted on it. Over HTTP/2, Firefox
-  does the same and Chrome sends it twice. For HTTP/1.1 the browsers were not measured.
+  connection just closes, a `POST` does not, because the server may have acted on it. This is stricter than
+  browsers: Chrome sends it twice, and so does Firefox over HTTP/1.1 but not over HTTP/2.
 - **Looking names up.** The system's resolver cannot be interrupted, so it runs on threads, 64 for names
   that somebody waits for and 256 with those that were given up. An IP address never waits for them.
 - **Limits.** The caller sets one deadline and one limit on the decoded body. What arrived before a

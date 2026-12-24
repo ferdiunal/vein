@@ -1032,6 +1032,8 @@ priv fn h2_data(mut c: H2Conn, flags: H2Flags, id: u32, p: [u8], mut out: std.by
     if c.streams[i].incoming is .Complete { fail h2_error(id, .StreamClosed) }
     if !(c.streams[i].incoming is .Body) { fail h2_error(id, .Protocol) }
     let end = flags.end_stream()
+    // Browsers do not mind a body that a 204 or the answer to HEAD cannot have. Here it counts as padding.
+    if reads_loosely(c) && c.streams[i].meta.no_content { stop = start }
     let n = stop - start
     // An empty DATA frame can end a response with no content. Nonempty
     // content is rejected, even for a HEAD response advertising a length.

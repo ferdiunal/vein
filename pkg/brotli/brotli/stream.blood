@@ -5,6 +5,9 @@
 /// Not in Blood's own package: this copy adds it.
 namespace brotli
 
+/// How often short tables are tried again as soon as anything comes.
+priv const MAX_VAIN: u64 = 100
+
 /// What [[Stream.step]] wants next.
 @derive(Eq, Show, Copy)
 pub enum Progress {
@@ -32,6 +35,8 @@ pub struct Stream {
     priv tables: BlockTables
     /// How much input there has to be before the tables are worth another try.
     priv retry_at: u64
+    /// How often tables were tried in vain, in the whole stream.
+    priv vain: u64
     priv st: ChunkState
     /// Kept until the output from before it is handed over.
     priv failure: Option<Error>
@@ -59,7 +64,7 @@ pub fn Stream.new() -> Stream {
     }
     let st = chunk_state_new(d, tables.mb, 0)
     Stream {
-        phase: .Window, d, input: [], made: [], len: 0, last: false, tables: move tables, retry_at: 0, st, failure: .None,
+        phase: .Window, d, input: [], made: [], len: 0, last: false, tables: move tables, retry_at: 0, vain: 0, st, failure: .None,
         sc: huff_scratch_new(), pool: std.buf.new<u16>(), cmd_pool: std.buf.new<u64>(), lit_cache: std.buf.new<u16>(),
         ctx_cache: std.buf.new<u32>(),
     }
@@ -94,10 +99,11 @@ pub fn Stream.step(mut s: Stream, mut out: Vec<u8>) -> Progress fails { Error } 
         .Err(.Truncated) if s.d.streams => {
             s.d.bits = bits
             // The tables are read from their start each time. If that happened for every byte that arrives, long
-            // ones would take quadratic time.
+            // ones would take quadratic time. Short ones may be tried often, but not in every block.
             if in_tables {
                 let have = s.input.len() - bits.at
-                s.retry_at = have + if have < 4096 { 1 } else { have / 8 }
+                s.vain += 1
+                s.retry_at = have + 1 + if have < 4096 && s.vain < MAX_VAIN { 0 } else { have / 8 }
             }
             Progress.Hungry
         }

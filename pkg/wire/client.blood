@@ -73,13 +73,16 @@ pub fn Client.send_with(c: Client, req: Request, cancel: Cancel) -> Response nee
     send_request(c, req, .Some(cancel.share()))?
 }
 
+/// A server that closes connections all the time can turn a request away more than once before it goes out.
+priv const MAX_RESENDS: u32 = 3
+
 priv fn send_request(c: Client, req: Request, move cancel: Option<Cancel>) -> Response needs { Services, Resolver } fails { Error } {
     let w = new_waiter(req.timeout, move cancel)?
     errdefer close_waiter(move w)
     check_request(req)?
     let tries: u32 = 0
     let fresh = false
-    let resent = false
+    let resends: u32 = 0
     loop {
         tries += 1
         let again = req.retry && tries <= 2 && is_repeatable(req)
@@ -97,9 +100,9 @@ priv fn send_request(c: Client, req: Request, move cancel: Option<Cancel>) -> Re
                 pause_ns = wait_ns
             }
             .Err(e) => {
-                if !(e.resend is .No) && !resent {
-                    // Browsers do this for every method. It is still the same try.
-                    resent = true
+                if !(e.resend is .No) && resends < MAX_RESENDS {
+                    // It is still the same try.
+                    resends += 1
                     fresh = true
                     tries -= 1
                     unwatch_sockets(mut w)
@@ -191,7 +194,7 @@ priv fn ask_http1(move conn: Conn, req: Request, via: Option<Proxy>, key: str, r
         }
         .Err(e) => {
             close_http1(move x)
-            fail Error { resend: if reused && e.kind is .Reset && is_repeatable(req) { .Once } else { .No }, ..e }
+            fail Error { resend: if reused && e.kind is .Reset && is_repeatable(req) { .Again } else { .No }, ..e }
         }
     }
 }
