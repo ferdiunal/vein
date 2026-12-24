@@ -19,9 +19,36 @@ priv fn single_line(text: str) -> str {
     std.text.join(std.text.split_whitespace(text), " ")
 }
 
+/// The text of the first match. When a style sheet keeps that off the screen, a later match that shows comes
+/// before it. There is no text when the first match is empty or is hidden with `hidden`.
 priv fn first_text(t: dom.DomTree, css: str) -> str {
-    let .Ok(.Some(id)) = try selectors.query_selector(t, css) else { return "" }
-    if is_below_hidden(t, id) { "" } else { single_line(visible_text(t, id)) }
+    let .Ok(found) = try selectors.query_selector_all(t, css) else { return "" }
+    let first: Option<str> = .None
+    for id in found {
+        let .Some(node) = t.node(id) else { continue }
+        let is_off = is_off_screen(node)
+        let is_out = has_no_data(node)
+        for at in t.ancestors(id) {
+            let .Some(n) = t.node(at) else { continue }
+            is_out = is_out || has_no_data(n)
+            is_off = is_off || is_off_screen(n)
+        }
+        if is_out {
+            if first is .None { return "" }
+            continue
+        }
+        if !is_off {
+            let shown = single_line(visible_text(t, id))
+            if !shown.is_empty() { return shown }
+        }
+        if first is .None {
+            let steps = std.u64.MAX
+            let all = single_line(read_text(t, id, mut steps, .OffScreen))
+            if all.is_empty() && !is_off { return "" }
+            first = .Some(all)
+        }
+    }
+    first ?? ""
 }
 
 priv fn is_below_hidden(t: dom.DomTree, id: dom.NodeId) -> bool {
@@ -214,8 +241,12 @@ priv fn page_offer(t: dom.DomTree, expected: str, jsonld: Vec<std.json.Value>) -
         for selector in ["#apex-pricetopay-accessibility-label", "#corePrice_feature_div .a-price .a-offscreen", "#priceblock_ourprice"] {
             let price = local_price(first_text(t, selector))
             if !price.is_empty() {
-                let seller = first_text(t, "#sellerProfileTriggerId")
-                if seller.is_empty() { seller = first_text(t, "#merchantInfoFeature_feature_div .offer-display-feature-text") }
+                let seller = ""
+                // The name itself comes before the box around it, which can hold a popover too.
+                for css in ["#sellerProfileTriggerId", "#merchantInfoFeature_feature_div .offer-display-feature-text-message",
+                    "#merchantInfoFeature_feature_div .offer-display-feature-text"] {
+                    if seller.is_empty() { seller = first_text(t, css) }
+                }
                 return .Some(Offer { title: name.clone(), price, availability: present(first_text(t, "#availability")),
                     seller: present(seller) })
             }

@@ -35,6 +35,8 @@ priv enum Reading {
     All
     /// Without the tables in it.
     NoTables
+    /// With what a style sheet keeps off the screen.
+    OffScreen
     /// Without what a select or a text field holds, but with the `alt` of images.
     Name
 }
@@ -61,6 +63,8 @@ priv fn read_text(t: dom.DomTree, root: dom.NodeId, mut steps: u64, reading: Rea
         }
         let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
         if !is_done && is_left_out(node, name) { continue }
+        if !is_done && reading != .OffScreen && is_off_screen(node) { continue }
+        if !is_done && id != root && is_second_copy(t, node, root, mut steps) { continue }
         if reading is .NoTables && name == "table" { text.break_lines(1); continue }
         if reading is .Name && !is_done {
             if id != root && (name == "select" || name == "textarea") { continue }
@@ -113,6 +117,84 @@ priv fn Text.settle(mut t: Text) {
     }
     t.breaks = 0
     t.space = false
+}
+
+/// `vein-browser.py` marks what a style sheet keeps off the screen. Its text is not printed, but an offer,
+/// pictures and metadata there still count.
+priv fn is_off_screen(n: dom.Node) -> bool { n.get_attribute("data-vein-off-screen") is .Some(_) }
+
+priv fn is_hidden(n: dom.Node) -> bool { n.get_attribute("hidden") is .Some(_) || is_off_screen(n) }
+
+priv fn attribute_count(n: dom.Node) -> u64 { match n.attrs() { .Some(all) => all.len(), .None => 0 } }
+
+priv fn is_for_eyes_only(n: dom.Node) -> bool {
+    match n.get_attribute("aria-hidden") { .Some(value) => value == "true", .None => false }
+}
+
+/// Shops write a price for screen readers and right after it once more for the eyes, with `aria-hidden`.
+/// Only the same text counts: many pages put `aria-hidden` on the only copy. What is outside `root` or in
+/// another link does not count. The limits are small, and what is read here takes from `steps`, so that a page
+/// cannot make this slow.
+priv fn is_second_copy(t: dom.DomTree, node: dom.Node, root: dom.NodeId, mut steps: u64) -> bool {
+    if !is_for_eyes_only(node) { return false }
+    let .Some(own) = short_text(t, node, mut steps) else { return false }
+    if own.is_empty() { return false }
+    let at = node.prev_sibling
+    let parent = node.parent
+    for _ in 0..16 {
+        if at is .Some(id) {
+            steps -= std.num.min(steps, 1)
+            let .Some(n) = t.node(id) else { return false }
+            if n.as_element() is .Some(q) {
+                if q.local == "br" { return false }
+                if !is_unseen(q.local) {
+                    let .Some(first) = short_text(t, n, mut steps) else { return false }
+                    if !first.is_empty() {
+                        if first != own { return false }
+                        steps -= std.num.min(steps, attribute_count(n))
+                        return !is_hidden(n) && !is_for_eyes_only(n)
+                    }
+                }
+            } else if n.data is .Text(s) && !s.trim().is_empty() { return false }
+            at = n.prev_sibling
+            continue
+        }
+        // What comes before the element around it counts too, as long as that is on the same line.
+        let .Some(p) = parent else { return false }
+        if p == root { return false }
+        let .Some(around) = t.node(p) else { return false }
+        let .Some(q) = around.as_element() else { return false }
+        if breaks_around(q.local) > 0 || q.local == "td" || q.local == "th" || q.local == "a" { return false }
+        at = around.prev_sibling
+        parent = around.parent
+    }
+    false
+}
+
+/// The text of `node` without any white space, unless it is long or has a link.
+priv fn short_text(t: dom.DomTree, node: dom.Node, mut steps: u64) -> Option<str> {
+    if node.is_html("a") { return .None }
+    let root = node.id
+    let out: str = ""
+    let at = t.next_in_subtree(root, root)
+    for _ in 0..16 {
+        let .Some(id) = at else { return .Some(out) }
+        let .Some(n) = t.node(id) else { return .None }
+        if steps == 0 { return .None }
+        steps -= std.num.min(steps, 1 + attribute_count(n))
+        if n.is_html("a") { return .None }
+        if n.as_element() is .Some(q) && (is_unseen(q.local) || is_hidden(n)) {
+            at = t.next_after_subtree(root, id)
+            continue
+        }
+        if n.data is .Text(s) {
+            if s.len() > 256 { return .None }
+            let own: str = s.clone()
+            out.push(single_line(own.replace("\u{a0}", " ")).replace(" ", ""))
+        }
+        at = t.next_in_subtree(root, id)
+    }
+    .None
 }
 
 /// Whether a reader sees neither the element nor what is in it.

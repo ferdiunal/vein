@@ -5,9 +5,12 @@ priv struct Markdown {
     out: str = ""
     breaks: u64 = 0
     space: bool = false
-    /// Wait for the first word before writing a heading, bullet or inline delimiter.
-    prefix: str = ""
+    /// Wait for the first word before writing a bullet, heading or inline delimiter.
+    bullet: str = ""
+    heading: str = ""
     pending: Vec<str> = []
+    /// The text of a link is being written. It stays on one line, since a blank one would end the link.
+    in_link: bool = false
     /// Zero for a bullet list, the next item number otherwise.
     lists: Vec<u64> = []
     indent: u64 = 0
@@ -28,6 +31,8 @@ priv enum MarkdownStep {
 /// It ends soon after `max` bytes. Quotes and links can make the output much longer than the page.
 priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 = std.u64.MAX) -> str {
     let m = Markdown { max }
+    // For copies of a text. Once it is used up, they stay.
+    let steps = MAX_STEPS
     let todo: Vec<MarkdownStep> = [.Enter(root)]
     while todo.try_pop() is .Some(step) {
         if m.out.len() > max { break }
@@ -36,18 +41,28 @@ priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 =
             break
         }
         match step {
-            .Close(mark) => if m.pending.try_pop() is .None { m.out.push(mark) }
+            .Close(mark) => if m.pending.try_pop() is .None {
+                m.out.push(mark)
+                if mark.starts_with("](") { m.in_link = false }
+            }
             .Leave(id) => if t.node(id) is .Some(n) && n.as_element() is .Some(name) { m.leave(name.local) }
             .Enter(id) => {
                 let .Some(node) = t.node(id) else { continue }
                 if node.data is .Text(s) { m.words(s); continue }
                 if node.as_element() is .Some(q) {
                     let name = q.local
-                    if is_unseen(name) || node.get_attribute("hidden") is .Some(_) { continue }
+                    if is_unseen(name) || is_hidden(node) { continue }
+                    if id != root && is_second_copy(t, node, root, mut steps) { continue }
                     match name {
                         "br" => { m.line(1); continue }
                         "hr" => { m.line(2); m.begin(); m.out.push("---"); m.line(2); continue }
                         "code" | "pre" => { m.code(visible_text(t, id), name == "pre"); continue }
+                        "table" if m.in_link || m.pending.contains("[") => {
+                            m.line(2)
+                            m.words(visible_text(t, id))
+                            m.line(2)
+                            continue
+                        }
                         "table" => { m.table(t, id); continue }
                         "img" => {
                             if node.get_attribute("alt") is .Some(alt) { m.words(alt) }
@@ -89,8 +104,7 @@ priv fn Markdown.enter(mut m: Markdown, node: dom.Node, name: str) {
     match name {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             m.line(2)
-            m.prefix.push(std.text.repeat("#", (name.byte(1) - '0').to_u64()))
-            m.prefix.push(" ")
+            m.heading = "${std.text.repeat("#", (name.byte(1) - '0').to_u64())} "
         }
         "ol" | "ul" => {
             m.line(if m.lists.is_empty() { 2 } else { 1 })
@@ -100,11 +114,11 @@ priv fn Markdown.enter(mut m: Markdown, node: dom.Node, name: str) {
         }
         "li" => {
             m.line(1)
-            m.prefix = "- "
+            m.bullet = "- "
             if !m.lists.is_empty() {
                 let i = m.lists.len() - 1
                 if m.lists[i] > 0 {
-                    m.prefix = "${m.lists[i]}. "
+                    m.bullet = "${m.lists[i]}. "
                     m.lists[i] += 1
                 }
             }
@@ -121,32 +135,43 @@ priv fn Markdown.leave(mut m: Markdown, name: str) {
             let _ = m.lists.try_pop()
             m.line(if m.lists.is_empty() { 2 } else { 1 })
         }
-        "li" => { m.indent -= 1; m.prefix.clear(); m.line(1) }
+        "li" => { m.indent -= 1; m.bullet.clear(); m.line(1) }
         "blockquote" => { m.quotes -= 1; m.line(2) }
         _ => {
-            if name.starts_with("h") && name.len() == 2 { m.prefix.clear() }
+            if name.starts_with("h") && name.len() == 2 { m.heading.clear() }
             m.line(breaks_around(name))
         }
     }
 }
 
 priv fn Markdown.line(mut m: Markdown, count: u64) {
-    if m.prefix.is_empty() { m.breaks = std.num.max(m.breaks, count) }
+    if m.bullet.is_empty() && m.heading.is_empty() { m.breaks = std.num.max(m.breaks, count) }
 }
 
 priv fn Markdown.begin(mut m: Markdown) {
+    if m.in_link {
+        m.space = m.space || m.breaks > 0
+        m.breaks = 0
+        m.bullet.clear()
+        m.heading.clear()
+    }
     if m.breaks > 0 || m.out.is_empty() {
         if !m.out.is_empty() { m.out.push(if m.breaks == 2 { "\n\n" } else { "\n" }) }
         // Bound indentation so very deep nesting cannot turn a short page into gigabytes.
         for _ in 0..std.num.min(m.quotes, 32) { m.out.push("> ") }
-        let depth = if m.indent > 0 && !m.prefix.is_empty() { m.indent - 1 } else { m.indent }
+        let depth = if m.indent > 0 && !m.bullet.is_empty() { m.indent - 1 } else { m.indent }
         for _ in 0..std.num.min(depth, 16) { m.out.push("    ") }
     } else if m.space { m.out.push(" ") }
     m.breaks = 0
     m.space = false
-    m.out.push(m.prefix)
-    m.prefix.clear()
-    for mark in m.pending { m.out.push(mark) }
+    m.out.push(m.bullet)
+    m.bullet.clear()
+    m.out.push(m.heading)
+    m.heading.clear()
+    for mark in m.pending {
+        m.out.push(mark)
+        if mark == "[" { m.in_link = true }
+    }
     m.pending.clear()
 }
 
@@ -215,15 +240,17 @@ priv fn Markdown.code(mut m: Markdown, text: str, block: bool) {
     if block { m.line(2) }
 }
 
-/// The first row supplies the headings. Flatten each cell to one line.
+/// The first row with text supplies the headings, one for each column of the widest row. Flatten each cell
+/// to one line.
 priv fn Markdown.table(mut m: Markdown, t: dom.DomTree, table: dom.NodeId) {
     m.line(2)
-    let first = true
+    let lines: Vec<(str, u64)> = []
+    let width: u64 = 0
     let rows = t.children(table)
     rows.reverse()
     while rows.try_pop() is .Some(id) {
         let .Some(n) = t.node(id) else { continue }
-        if n.get_attribute("hidden") is .Some(_) { continue }
+        if is_hidden(n) { continue }
         if n.is_html("thead") || n.is_html("tbody") || n.is_html("tfoot") {
             let group = t.children(id)
             group.reverse()
@@ -232,22 +259,33 @@ priv fn Markdown.table(mut m: Markdown, t: dom.DomTree, table: dom.NodeId) {
         }
         if !n.is_html("tr") { continue }
         let columns: u64 = 0
+        let has_text = false
+        let row = "|"
         for child in t.children(id) {
             let .Some(cell) = t.node(child) else { continue }
-            if !(cell.is_html("th") || cell.is_html("td")) || cell.get_attribute("hidden") is .Some(_) { continue }
-            if columns == 0 { m.line(1); m.begin(); m.out.push("|") }
-            m.out.push(" ")
-            markdown_escape(mut m.out, visible_text(t, child).replace("\n", " "), false)
-            m.out.push(" |")
+            if !(cell.is_html("th") || cell.is_html("td")) || is_hidden(cell) { continue }
+            let text = visible_text(t, child).replace("\n", " ")
+            has_text = has_text || !text.is_empty()
+            row.push(" ")
+            markdown_escape(mut row, text, false)
+            row.push(" |")
             columns += 1
         }
-        if first && columns > 0 {
-            m.line(1)
-            m.begin()
-            m.out.push("|")
-            for _ in 0..columns { m.out.push(" --- |") }
-            first = false
-        }
+        if !has_text { continue }
+        width = std.num.max(width, columns)
+        lines.push((row, columns))
+    }
+    for i in 0..lines.len() {
+        let (row, columns) = lines[i]
+        m.line(1)
+        m.begin()
+        m.out.push(row)
+        if i > 0 { continue }
+        for _ in columns..width { m.out.push("  |") }
+        m.line(1)
+        m.begin()
+        m.out.push("|")
+        for _ in 0..width { m.out.push(" --- |") }
     }
     m.line(2)
 }

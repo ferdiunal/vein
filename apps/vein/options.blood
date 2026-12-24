@@ -21,7 +21,8 @@ fetch and parse:
                             Output format. The default is parsed HTML. Content includes script text
   --json                    Print page text, headings, links, images, tables, metadata and JSON-LD
                             as one JSON object, including any offer (same as --dump json)
-  --markdown                Print Markdown (same as --dump markdown)
+  --markdown                Print the page as Markdown, after a summary of any offer
+                            (same as --dump markdown)
   --select CSS              Only the elements that match a selector
   --require CSS             Fail without writing output unless the page has a match
   --output FILE, -o FILE    Write to a file and not to the terminal

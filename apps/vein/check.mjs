@@ -136,8 +136,14 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   })
   same('offer keeps the original graph', product.jsonld[0]['@graph'][0].offers.price, '420.90')
   r = await open('/bir-cay-p-5078', '--markdown', '--no-browser')
-  same('offer Markdown', r.out, '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n')
+  const summary = '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n'
+  same('offer Markdown', r.out, summary + '\n---\n\n# Bir Çay 40 g\n')
+  const described = '<nav><a href="/">Ana sayfa</a></nav><h1>Bir Çay 40 g</h1><p>Üç dakika demleyin.</p><h2>Yorumlar</h2><p>Güzel</p>'
+  same('the whole page follows the offer', (await parse(described + ld(offer), '--markdown')).out,
+    `${summary}\n---\n\n[Ana sayfa](${base}/)\n\n# Bir Çay 40 g\n\nÜç dakika demleyin.\n\n## Yorumlar\n\nGüzel\n`)
+  same('an offer without a visible page', (await parse(ld(offer), '--markdown')).out, summary.replace(' 40 g', ''))
   same('plain Markdown', (await parse(saved, '--dump', 'markdown')).out, `# Güneş Sistemi\n\nIşık\n\n[Notlar](${base}/science/notes)\n`)
+  same('a selected copy for the eyes', (await parse('<b>749 TL</b> <b aria-hidden=true>749 TL</b>', '--markdown', '--select', '[aria-hidden]')).out, '**749 TL**\n')
   same('selected Markdown', (await open('/based', '--markdown', '--select', '.l')).out, `[x](https://cdn.example/dir/x)\n`)
   checkJSON('page JSON', await parse('<title>Kitap</title><p>İki</p>', '--json'), {
     title: 'Kitap', text: 'İki', url: base + '/science/article',
@@ -163,6 +169,34 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   const soldOut = '<h1 id="productTitle">Fincan</h1><p>Tükendi</p>'
   same('Markdown of an item without a price',
     (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
+  // The box around the name repeats it in a popover.
+  const soldBy = name => '<h1 id="productTitle">Fincan</h1><span id="apex-pricetopay-accessibility-label">12,50 TL</span>'
+    + `<div id="merchantInfoFeature_feature_div"><p>Satıcı</p><div class="offer-display-feature-text">${name}</div></div>`
+  const popover = '<div class="offer-display-feature-text"><span class="offer-display-feature-text-message">Dükkan</span></div>'
+    + '<a href="#">Dükkan</a><div><h4>Satıcı</h4><span class="offer-display-feature-text-message">Dükkan</span></div>'
+  for (const [what, name] of [['with a popover', popover], ['as plain text', 'Dükkan']]) {
+    checkJSON(`the seller ${what}`, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, soldBy(name)),
+      { title: 'Fincan', price: '12,50 TL', seller: 'Dükkan' })
+  }
+  // vein-browser.py marks what a style sheet keeps off the screen.
+  const off = (inside, more = '') => `<div data-vein-off-screen ${more}>${inside}</div>`
+  const prices = (...all) => `<div id="corePrice_feature_div">${all.join('')}</div>`
+  const price = text => `<span class="a-price"><span class="a-offscreen">${text}</span></span>`
+  const priced = ld({ ...offer, sku: 'ABCDEF1234', offers: { ...offer.offers, price: '749.00' } })
+  for (const [what, inside, expected] of [
+    ['a price that shows wins over the same one off the screen', prices(off(price('10,00 TL')), price('12,50 TL')), { price: '12,50 TL' }],
+    ['the price to pay wins over a unit price', off('1.250,00 TL', 'id="apex-pricetopay-accessibility-label"') + prices(price('12,50 TL')), { price: '1.250,00 TL' }],
+    ['structured data wins over a price off the screen', prices(price(' '), off(price('10,00 TL'))) + priced, { price: '749,00 TL' }],
+    ['a hidden price does not lead to the crossed-out one', prices(`<p hidden>${price('749,00 TL')}</p>`, price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
+    ['a price off the screen before a hidden one', prices(off(price('749,00 TL')), `<div hidden>${price('999,00 TL')}</div>`), { price: '749,00 TL' }],
+    ['a price that shows after both', prices(off(price('10,00 TL')), `<div hidden>${price('999,00 TL')}</div>`, price('749,00 TL')), { price: '749,00 TL' }],
+    ['a hidden price that is off the screen too', prices('<b class="a-price"><i class="a-offscreen" hidden data-vein-off-screen>749,00 TL</i></b>', price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
+    ['a stock off the screen before an empty one', prices(price('5,00 TL')) + off('<b id="availability">Stokta yok</b>') + '<b id="availability"></b>', { availability: 'Stokta yok' }],
+    ['a stock that is only off the screen', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}</div>`, { availability: 'Stokta yok' }],
+    ['a stock that shows', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}Stokta var</div>`, { availability: 'Stokta var' }],
+  ]) {
+    checkJSON(what, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, `<h1 id="productTitle">Fincan</h1>${inside}`), expected)
+  }
   const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
   checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
     { ...noOffer, title: 'Ana' })

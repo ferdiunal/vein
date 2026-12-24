@@ -111,6 +111,7 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
     }
     let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
     let base = if o.dump is .Links | .Markdown | .Json { document_base(t, page.url) } else { page.url.clone() }
+    let summary = ""
     if o.dump is .Json | .Markdown {
         let expected = checked_sku(t, page.url.path)?
         // The whole page as JSON may still be of use. As Markdown, a verification page could pass for the item.
@@ -122,8 +123,8 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
         if o.dump is .Json || o.select is .None {
             let data = page_data(t, roots, page.url.text, base, o.dump is .Json)
             if o.select is .None && page_offer(t, expected, data.jsonld)? is .Some(item) {
-                if o.dump is .Markdown { return Rendered { text: offer_markdown(item) } }
-                return Rendered { text: json_line(OfferPage { offer: item.clone(), data }), warning }
+                if o.dump is .Json { return Rendered { text: json_line(OfferPage { offer: item.clone(), data }), warning } }
+                summary = offer_markdown(item)
             }
             if o.dump is .Json {
                 return Rendered { text: json_line(OrdinaryPage { title: first_text(t, "title"), data }), warning }
@@ -142,7 +143,10 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }
-    Rendered { text: out }
+    if summary.is_empty() { return Rendered { text: out } }
+    // The offer comes first, as in JSON, and the whole page follows.
+    if !out.is_empty() { summary.push("\n---\n\n$out") }
+    Rendered { text: summary }
 }
 
 /// Whether to parse it. Without a type, it is HTML until something says otherwise.

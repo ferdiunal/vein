@@ -25,3 +25,34 @@ test "what nobody sees is left out" {
 }
 
 test "a page may nest as deep as it likes" { assert text_of("${std.text.repeat("<b>", 100_000)}deep") == "deep" }
+
+priv const PRICE: str = "<b><span>749,00&nbsp;TL</span> <!-- --><span aria-hidden='true'>749<span>,</span>00<span>TL</span></span></b>"
+
+test "a copy for the eyes right after the same text for screen readers is left out" {
+    assert text_of("<p>$PRICE yarın</p>") == "749,00\u{a0}TL yarın"
+    // Anything else keeps its text: another value, an only copy, and one with words in between.
+    assert text_of("<i>5 TL</i><i aria-hidden=true>6 TL</i>") == "5 TL6 TL"
+    assert text_of("<p>Fiyat</p><p aria-hidden=true>5 TL</p>") == "Fiyat\n\n5 TL"
+    assert text_of("<i>5</i> ve <i aria-hidden=true>5</i>") == "5 ve 5"
+    assert text_of("<i>5</i><i aria-hidden=false>5</i>") == "55"
+    assert text_of("<i hidden>5</i><i aria-hidden=true>5</i>") == "5"
+    // A link says where it leads, whatever comes before it.
+    assert text_of("<a>5</a> <a><i aria-hidden=true>5</i></a> <a aria-hidden=true>5</a>") == "5 5 5"
+    // Digits one by one are no copies of each other.
+    assert text_of("<i aria-hidden=true>1</i><i aria-hidden=true>1</i>") == "11"
+    // An empty element or an element around the copy does not count, but a line or a cell of its own does.
+    assert text_of("<b>5 TL</b><b><i></i><i aria-hidden=true>5TL</i></b> var") == "5 TL var"
+    assert text_of("<p>5</p><p><i aria-hidden=true>5</i></p>") == "5\n\n5"
+    assert text_of("<b>5</b><br><i aria-hidden=true>5</i>") == "5\n5"
+    assert text_of("<table><tr><td>5<td><i aria-hidden=true>5</i></table>") == "5 5"
+}
+
+test "the text of one element does not depend on what comes before it" {
+    let t = html.parse_html("<b>5 TL</b> <b id=x><i aria-hidden=true>5 TL</i></b>")
+    let .Ok(.Some(id)) = try selectors.query_selector(t, "#x") else { assert false; return }
+    assert visible_text(t, id) == "5 TL"
+}
+
+test "many nested copies take no longer than their size" {
+    assert text_of("${std.text.repeat("<div>a</div><div aria-hidden=true>", 20_000)}b").len() == 40_001
+}
