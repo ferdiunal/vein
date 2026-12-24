@@ -5,7 +5,7 @@
 <p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
 
 Vein is a headless browser written in [Blood](https://github.com/anomalyco/blood). It has its own HTML
-parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 2.5 MB program.
+parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 2.7 MB program.
 
 Vein fetches a page or reads HTML from standard input. It prints HTML, text, links, JSON or
 Markdown to standard output. Use a CSS selector to narrow the result or require a match
@@ -24,9 +24,9 @@ It needs OpenSSL 3 and glibc 2.34 or newer, so it runs on Ubuntu 22.04, Debian 1
 and anything newer. A bare container also needs the `ca-certificates` package.
 
 ```sh
-sha256sum -c vein-0.3.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.3.0-linux-x86_64.tar.gz
-./vein-0.3.0/vein --version
+sha256sum -c vein-0.4.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.4.0-linux-x86_64.tar.gz
+./vein-0.4.0/vein --version
 ```
 
 To build it yourself, you need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -135,7 +135,7 @@ network options, including `--obey-robots`, keep requests in the native client. 
 
 ## Good to know
 
-- **The default user agent is `Vein/0.3.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
+- **The default user agent is `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
   different pages depending on the request headers. `--browser-headers` changes HTTP headers only.
   Vein keeps its own TLS stack and reports a 403 without retrying.
 - **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own.
@@ -155,8 +155,7 @@ network options, including `--obey-robots`, keep requests in the native client. 
 | CSS selectors | Done, with `:has()`, `:is()` and `:nth-child()` |
 | Character encodings | Done. All 39 of the web, found out as browsers do |
 | Cookies, `robots.txt`, redirects | Done |
-| HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
-| HTTP/2 over TLS | Done. Comes with the release after 0.3.0 |
+| HTTP/2 and HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
 | JavaScript (V8) | Scripts, values and callbacks work inside `pkg/v8`. No web APIs yet |
 | Chrome DevTools Protocol, screenshots, layout | Planned |
 
