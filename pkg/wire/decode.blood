@@ -54,6 +54,8 @@ priv struct Decoder {
 
 /// The most that one step gives.
 priv const DECODE_STEP: u64 = 65_536
+/// The most compressed bytes that Brotli and deflate collect.
+priv const MAX_HELD: u64 = 16_777_216
 /// RFC 9659 allows no larger window on the web, and browsers refuse one.
 priv const ZSTD_WINDOW: u64 = 8_388_608
 priv const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
@@ -83,6 +85,12 @@ priv fn feed_decoder(mut d: Decoder, piece: [u8]) fails { Error } {
         // The limit is on decoded bytes, which are not known yet. Data that does not compress grows a
         // little, so the compressed bytes may be a little longer.
         let held = d.input.len() + piece.len()
+        // They are decoded in one go, and nothing can stop that halfway. This keeps it to little more than a
+        // second even for a body that was made to be slow.
+        if held > MAX_HELD {
+            d.input.clear()
+            fail error(.TooLarge, "a compressed body of this kind may have $MAX_HELD bytes")
+        }
         if held > d.limit && held - d.limit > d.limit / 8 + 65_536 { fail too_large(d.limit) }
     }
     d.input.push_bytes(piece)
@@ -151,6 +159,7 @@ priv fn gunzip_step(mut d: Decoder, mut out: Vec<u8>) -> bool {
     }
     if failure is .Some(e) {
         d.ended = true
+        // Browsers ignore a wrong checksum. Here the caller gets the data first and then hears about it.
         if d.gzip[0].members() == 0 {
             d.problem = .Some(if e is .Truncated { cut_short() } else { damaged() })
         }

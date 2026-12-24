@@ -130,7 +130,7 @@ priv fn is_reusable(mut x: Http1) -> bool needs { Services } {
         let ignored: Vec<u8> = []
         if !x.keep || x.deaf || (try take_pieces(mut x, mut ignored)) is .Err(_) { return false }
         // Bytes after the end belong to no request, so the server cannot be trusted with another one.
-        if x.framer.done { return x.conn.input.is_empty() && x.conn.out.is_empty() && x.queued == x.upload.len() }
+        if x.framer.done { return !x.framer.sloppy && x.conn.input.is_empty() && x.conn.out.is_empty() && x.queued == x.upload.len() }
         if !((try pull(mut x.conn)) is .Ok(.Data) | .Ok(.Busy)) { return false }
     }
     false

@@ -1,0 +1,144 @@
+/// Tests of servers and proxies that try to pass off their bytes as somebody else's, or as something else
+/// than they are. Most of these come from a security review.
+namespace wire
+
+priv const FORGED: str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged"
+
+test "a SOCKS proxy cannot put words into the mouth of an https server" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "describe")?
+        defer stop_front(move f)
+        let target = "https://good.test:${f.port}/"
+        let there: Act = .Relay { port: f.port }
+        let forged = std.bytes.of_str(FORGED)
+        let ok4: Vec<u8> = [0, 90, 0, 0, 0, 0, 0, 0]
+        let ok5: Vec<u8> = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        ok4.push_bytes(forged)
+        ok5.push_bytes(forged)
+        let four = through("socks4://", target, [.Want { bytes: 9 }, .Bytes { bytes: ok4 }, there.clone()], trusting()?)?
+        let five = through("socks5h://", target, [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 16 }, .Bytes { bytes: ok5 }, there], trusting()?)?
+        let (a, b) = (four[four.len() - 1].clone(), five[five.len() - 1].clone())
+        assert !a.contains("forged") && !b.contains("forged")
+    }
+}
+
+test "an answer with a length and chunks does not feed the next request" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let first = "HTTP/1.1 200 OK\r\nContent-Length: 65\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        let _ = against(s.listener, [[.Hear, .Say { text: first }, .Wait { ms: 60 }, .Say { text: FORGED }, .Hear], [.Hear, .Say { text: HELLO }]]) {
+            let _ = fetch(s.client, get(url(s, "/evil"))?)?
+            let two = fetch(s.client, get(url(s, "/victim"))?)?
+            assert two.1 == "hello"
+        }
+    }
+}
+
+test "through a proxy, one site's answer does not become another's" {
+    provide { TlsRig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let c = Client.open(Config { proxy: .Some(Proxy.parse("http://127.0.0.1:${s.port}")?) })?
+        defer Client.close(move c)
+        // The proxy goes by the length, and passes on what the evil server sends when it sends it.
+        let first = "HTTP/1.1 200 OK\r\nContent-Length: 48\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        let _ = against(s.listener, [[.Hear, .Say { text: first }, .Wait { ms: 60 }, .Say { text: FORGED }, .Hear], [.Hear, .Say { text: HELLO }]]) {
+            let one = fetch(c, get("http://evil.test/")?)?
+            let two = fetch(c, get("http://bank.test/")?)?
+            assert "evil.test '${one.1}', bank.test '${two.1}'" == "evil.test '', bank.test 'hello'"
+        }
+    }
+}
+
+test "half a TLS record on an unused connection is noticed" {
+    provide { TlsRig } {
+        let f = start_helper(["half.py", "pkg/wire/testdata/good.pem"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.retry = false
+        let (_, _, one, _) = outcome(c, req)
+        std.sys.Clock.sleep(std.time.millis(150))
+        let (_, _, two, problem) = outcome(c, req)
+        assert "$one, $two, ${told(problem)}" == "hello, hello, fine"
+    }
+}
+
+test "a host that starts with a dot does not match every subdomain" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "describe")?
+        defer stop_front(move f)
+        let said = ""
+        for host in [".wild.test", ".test"] {
+            let heard = through("http://", "https://$host:${f.port}/", [.Hear, .Say { text: "HTTP/1.1 200 OK\r\n\r\n" }, .Relay { port: f.port }], trusting()?)?
+            said.push("$host: ${heard[heard.len() - 1]}; ")
+        }
+        assert !said.contains("200 ")
+    }
+}
+
+test "a TLS 1.2 server without RFC 5746 answers, as it does in both browsers" {
+    provide { TlsRig } {
+        let f = start_helper(["oldtls.py", "pkg/wire/testdata/good.pem"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.retry = false
+        let (status, _, body, problem) = outcome(c, req)
+        assert "$status $body ${told(problem)}" == "200 hello fine"
+    }
+}
+
+/// Chrome 155 and Firefox 157 both show "hello" for each of these, except where a comment says so.
+test "answers that both browsers read" {
+    provide { Rig } {
+        let ok = "HTTP/1.1 200 OK\r\n"
+        let body = "Content-Length: 5\r\n\r\nhello"
+        let chunked = "5\r\nhello\r\n0\r\n\r\n"
+        let many = ok.clone()
+        for i in 0..600 { many.push("X-$i: y\r\n") }
+        let cases: Vec<(str, str)> = [
+            ("Transfer-Encoding: identity, and a length", "${ok}Transfer-Encoding: identity\r\n$body"),
+            ("Transfer-Encoding: chunked, identity", "${ok}Transfer-Encoding: chunked, identity\r\nConnection: close\r\n\r\n$chunked"),
+            ("a space in a header's name", "${ok}X-Powered By: x\r\n$body"),
+            ("a header line without a colon", "${ok}no colon here\r\n$body"),
+            ("a space before the colon", "${ok}Content-Language : en\r\n$body"),
+            ("a control character in a value", "${ok}X-Note: a\u{1}b\r\n$body"),
+            ("a first line that starts with a blank", "$ok leading: x\r\n$body"),
+            ("a header without a name", "$ok: x\r\n$body"),
+            ("two spaces in the status line", "HTTP/1.1  200 OK\r\n$body"),
+            ("chunks with bare line feeds", "${ok}Transfer-Encoding: chunked\r\n\r\n5\nhello\n0\n\n"),
+            ("an empty Content-Length", "${ok}Content-Length: \r\nConnection: close\r\n\r\nhello"),
+            ("600 headers", "$many$body"),
+            // Chrome shows the chunks as they are, Firefox reads them. Neither refuses the page.
+            ("chunks in HTTP/1.0", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$chunked"),
+        ]
+        let wrong = ""
+        for (name, answer) in cases {
+            let s = set_stage(Config { pool_idle: std.time.millis(0) })?
+            defer strike(move s)
+            let hangs_up = answer.contains("close") || answer.contains("HTTP/1.0")
+            let acts: Vec<Act> = [.Hear, .Say { text: answer.clone() }]
+            if !hangs_up { acts.push(.Listen) }
+            let heard = against(s.listener, [acts]) {
+                let req = get(url(s, "/"))?
+                req.timeout = .Some(std.time.seconds(1))
+                req.retry = false
+                let (status, _, got, problem) = outcome(s.client, req)
+                if "$status $got ${told(problem)}" != "200 hello fine" { wrong.push("\n$name: $status '$got' ${told(problem)}") }
+            }
+            assert heard.len() == 2
+        }
+        assert wrong == ""
+    }
+}
+
+test "a compressed body that cannot be stopped halfway has a limit of its own" {
+    let d = new_decoder(.Deflate, std.u64.MAX / 2)
+    let piece = Vec.zeroed_u8(MAX_HELD / 4)
+    for _ in 0..4 { feed_decoder(mut d, piece)? }
+    assert (try feed_decoder(mut d, b"x")) is .Err(e) && e.kind is .TooLarge
+}

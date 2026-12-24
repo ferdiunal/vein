@@ -11,6 +11,7 @@ pub shareable extern service Native {
     priv fn tls_feed(session: u64, data: [u8]) -> bool = "vwire_tls_feed";
     priv fn tls_drain(session: u64, mut out: [u8]) -> u64 = "vwire_tls_drain";
     priv fn tls_read(session: u64, mut out: [u8]) -> i64 = "vwire_tls_read";
+    priv fn tls_pending(session: u64) -> bool = "vwire_tls_pending";
     priv fn tls_write(session: u64, data: [u8]) -> bool = "vwire_tls_write";
     priv fn tls_close(session: u64) = "vwire_tls_close";
     priv fn tls_error(session: u64, mut out: [u8]) -> u64 = "vwire_tls_error";

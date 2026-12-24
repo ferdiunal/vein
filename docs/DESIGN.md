@@ -58,6 +58,10 @@ connection, and 20 answers that each took 300 ms arrived in 311 ms.
 - **Limits.** The caller sets one deadline and one limit on the decoded body. What arrived before a
   timeout stays available, so a slow page can still be shown in part.
 
+- **Form against content.** What says where a body ends is read strictly. A header line that makes no
+  sense is skipped, as browsers do. After an answer that two programs could read differently, the
+  connection serves no other request.
+
 **`pkg/net` decides what a request may do and carry.** Redirects, cookies, CORS, `Referer`, the SSRF
 check and the cache live there.
 
@@ -140,7 +144,11 @@ catches its own stack overflow. It needs a deadline on the whole process.
 - **Selectors.** Nested `:is()` with descendant combinators, and `:has()` with several `~`, grow quickly
   with depth or with the number of siblings. Firefox grows the same way.
 
-The deadline on the whole process has to cover both.
+- **Brotli and deflate.** Their decoders take a whole body at once and cannot be stopped halfway. A body
+  that was made to be slow can outlast the deadline by about a second and a half. At most 16 MiB of
+  compressed data is accepted for them. gzip and Zstandard are decoded as they come.
+
+The deadline on the whole process has to cover the first two.
 
 ## Working on it
 

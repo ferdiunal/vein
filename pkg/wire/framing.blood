@@ -4,6 +4,8 @@ namespace wire
 /// Limits on the whole body. What they cover never reaches the caller's own limit, so without these a
 /// server could send it forever.
 priv const MAX_CHUNK_EXTENSIONS: u64 = 16_384
+/// Zeros in front of one chunk size and blanks behind it. Some servers pad every size to the same width.
+priv const MAX_SIZE_PADDING: u64 = 256
 priv const MAX_TRAILER_BYTES: u64 = 16_384
 priv const MAX_TRAILER_FIELDS: u64 = 100
 
@@ -25,8 +27,11 @@ priv struct Framer {
     left: u64
     phase: Phase
     extensions: u64
+    padding: u64
     trailer: Vec<u8>
     trailer_fields: u64
+    /// A line ended without its carriage return.
+    sloppy: bool
     done: bool
 }
 
@@ -42,29 +47,38 @@ priv struct Piece {
 priv fn framing_of(head: Head, method: str) -> Framing fails { Error } {
     let s = head.status
     if s == 101 || s == 204 || s == 304 || method == "HEAD" { return .Empty }
-    if head.headers.contains("transfer-encoding") {
-        // HTTP/1.0 has no such header, so a server that sends one cannot be trusted about where it ends.
-        if head.old { fail protocol("an HTTP/1.0 response has a Transfer-Encoding") }
-        return if is_chunked(head.headers) { .Chunked } else { .UntilClose }
-    }
-    if !head.headers.contains("content-length") { return .UntilClose }
+    if is_chunked(head.headers) { return .Chunked }
+    if !has_length(head.headers) { return .UntilClose }
     let .Some(bytes) = content_length(head.headers) else { fail protocol("the response has conflicting or malformed lengths") }
     if bytes == 0 { .Empty } else { .Length { bytes } }
 }
 
-/// Whether `chunked` is the last encoding.
+/// Whether the body comes in chunks. Browsers look for the word alone, and do not mind what is around it.
 priv fn is_chunked(headers: Headers) -> bool {
-    let values = headers.values("transfer-encoding")
-    if values.len() == 0 { return false }
-    let .Some(text) = value_text(values[values.len() - 1]) else { return false }
-    let parts = text.split(",")
-    parts.len() > 0 && std.text.eq_ignore_ascii_case(parts[parts.len() - 1].trim(), "chunked")
+    for value in headers.values("transfer-encoding") { if has_word(value, "chunked") { return true } }
+    false
+}
+
+/// An empty `Content-Length` counts as none, as in browsers.
+priv fn has_length(headers: Headers) -> bool {
+    for value in headers.values("content-length") { if value.len > 0 { return true } }
+    false
+}
+
+/// Whether nobody on the way can see the body end elsewhere. Otherwise the connection must not serve
+/// another request, because the rest of this answer could pass as the next one (RFC 9112 6.1).
+priv fn is_framing_plain(head: Head) -> bool {
+    let encodings = head.headers.values("transfer-encoding")
+    if encodings.len() == 0 { return true }
+    !head.old && !head.headers.contains("content-length") && encodings.len() == 1
+        && (value_text(encodings[0]) ?? "").eq_ignore_ascii_case("chunked")
 }
 
 /// The one length that every Content-Length value gives, or `None` when there is none or they differ.
 priv fn content_length(headers: Headers) -> Option<u64> {
     let found: Option<u64> = .None
     for value in headers.values("content-length") {
+        if value.len == 0 { continue }
         let .Some(text) = value_text(value) else { return .None }
         for part in text.split(",") {
             let .Some(n) = digits(part.trim()) else { return .None }
@@ -88,7 +102,8 @@ priv fn digits(s: str) -> Option<u64> {
 priv fn new_framer(framing: Framing) -> Framer {
     let left = match framing { .Length { bytes } => bytes, _ => 0 }
     Framer {
-        framing, left, phase: .Start, extensions: 0, trailer: [], trailer_fields: 0, done: framing is .Empty,
+        framing, left, phase: .Start, extensions: 0, padding: 0, trailer: [], trailer_fields: 0, sloppy: false,
+        done: framing is .Empty,
     }
 }
 
@@ -123,26 +138,41 @@ priv fn next_chunk_piece(mut f: Framer, data: [u8]) -> Piece fails { Error } {
     Piece { used: at, from: at, len: 0 }
 }
 
-/// Moves over one byte that is not chunk data.
+/// Moves over one byte that is not chunk data. Browsers take a line feed alone for the end of a line, so
+/// the phases that want a carriage return go on as if it had been there.
 priv fn chunk_byte(mut f: Framer, b: u8) -> Phase fails { Error } {
+    if b == '\n' {
+        let after_return: Phase = match f.phase {
+            .Size | .SizeBlank | .Extension => .SizeLf
+            .DataCr => .DataLf
+            .Trailer => .TrailerLf
+            .EndCr => .EndLf
+            other => other
+        }
+        if after_return != f.phase {
+            f.sloppy = true
+            f.phase = after_return
+        }
+    }
     match f.phase {
         .Start => {
             let .Some(digit) = hex_digit(b) else { fail chunk_error("a chunk has no size") }
             f.left = digit
+            f.padding = 0
             .Size
         }
         .Size => {
             if hex_digit(b) is .Some(digit) {
+                if f.left == 0 { count_padding(mut f)? }
                 if f.left > std.u64.MAX / 16 { fail chunk_error("a chunk size is too large") }
                 f.left = f.left * 16 + digit
                 return .Size
             }
             after_size(b, "a chunk size is malformed")?
         }
-        .SizeBlank => after_size(b, "a chunk size is malformed")?
+        .SizeBlank => { count_padding(mut f)?; after_size(b, "a chunk size is malformed")? }
         .Extension => {
             if b == '\r' { return .SizeLf }
-            if b == '\n' { fail chunk_error("a chunk extension has a line feed") }
             f.extensions += 1
             if f.extensions >= MAX_CHUNK_EXTENSIONS { fail chunk_error("the chunk extensions are too long") }
             .Extension
@@ -177,6 +207,11 @@ priv fn chunk_byte(mut f: Framer, b: u8) -> Phase fails { Error } {
         }
         .Data => .Data
     }
+}
+
+priv fn count_padding(mut f: Framer) fails { Error } {
+    f.padding += 1
+    if f.padding > MAX_SIZE_PADDING { fail chunk_error("a chunk size is padded too much") }
 }
 
 /// What may follow the digits of a chunk size.

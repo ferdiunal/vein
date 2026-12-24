@@ -28,7 +28,7 @@ priv fn is_quiet(mut c: Conn) -> bool needs { Services } {
     for _ in 0..DRAIN_STEPS {
         match try pull(mut c) {
             .Ok(.Busy) => {}
-            .Ok(.Blocked) => return true
+            .Ok(.Blocked) => return !is_mid_record(c)
             _ => return false
         }
     }

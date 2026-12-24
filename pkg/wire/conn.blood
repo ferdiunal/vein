@@ -24,6 +24,7 @@ priv enum Pulled {
 }
 
 priv const READ_STEP: u64 = 65_536
+priv const MAX_UNREAD_ANSWERS: u64 = 1_048_576
 /// The most that one TLS record holds.
 priv const RECORD: u64 = 16_384
 
@@ -56,7 +57,14 @@ priv fn pull(mut c: Conn) -> Pulled needs { std.sys.Net, Native } fails { Error 
     let result = pull_from(mut c, c.sessions.len(), mut fresh)?
     c.input.push_bytes(fresh.view_of())
     // Reading can make a session answer, to a new key for example.
-    if !c.sessions.is_empty() { seal(mut c)? }
+    if !c.sessions.is_empty() {
+        let queued = c.out.len()
+        seal(mut c)?
+        // A server that keeps asking and never reads would make the answers pile up.
+        if c.out.len() > queued && c.out.len() - c.sent > MAX_UNREAD_ANSWERS {
+            fail error(.Protocol, "the server does not read the answers it asks for")
+        }
+    }
     result
 }
 
@@ -91,6 +99,12 @@ priv fn pull_from(mut c: Conn, depth: u64, mut into: std.bytes.Bytes) -> Pulled 
         }
         fed = true
     }
+}
+
+/// Whether a session holds a part of something that is still coming.
+priv fn is_mid_record(c: Conn) -> bool needs { Native } {
+    for s in c.sessions { if Native.tls_pending(s) { return true } }
+    false
 }
 
 /// Queues bytes for the other side. [[flush]] sends them.
@@ -145,6 +159,8 @@ priv fn flush_all(mut c: Conn, mut w: Waiter) needs { Services } fails { Error }
 
 /// Starts TLS inside whatever the connection already has. `host` has no brackets.
 priv fn start_tls(mut c: Conn, context: u64, host: str, alpn: [u8], mut w: Waiter) needs { Services } fails { Error } {
+    // Only a proxy can have spoken by now. Its words would later pass as decrypted ones from the server.
+    if !c.input.is_empty() { fail error(.Proxy, "the proxy sent data before the tunnel was used") }
     let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
     // `example.com.` is a full name too, but certificates never spell it that way.
     let name = if host.ends_with(".") { host[..host.len() - 1] } else { host }

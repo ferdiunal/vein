@@ -38,8 +38,10 @@ uint64_t vwire_tls_context_new(void) {
   // Level 2 refuses short keys and SHA-1. It is OpenSSL's default, but openssl.cnf can lower it, and it
   // can also allow what is cleared here.
   SSL_CTX_set_security_level(ctx, 2);
-  SSL_CTX_clear_options(ctx, SSL_OP_LEGACY_SERVER_CONNECT | SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
-  SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+  SSL_CTX_clear_options(ctx, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
+  // Chrome and Firefox still connect to old TLS 1.2 servers that do not know RFC 5746. This side never
+  // renegotiates, with any server.
+  SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_LEGACY_SERVER_CONNECT);
   SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
   // A certificate that the user trusts is trusted as it is, even if another authority signed it.
   X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
@@ -170,7 +172,8 @@ uint64_t vwire_tls_new(uint64_t ctx, const uint8_t *host, size_t host_len, bool 
   s->in = BIO_new(BIO_s_mem());
   s->out = BIO_new(BIO_s_mem());
   s->ssl = SSL_new(context_of(ctx));
-  bool ready = s->in && s->out && s->ssl && host_len > 0 && host_len < sizeof s->host && !memchr(host, 0, host_len);
+  bool ready = s->in && s->out && s->ssl && host_len > 0 && host_len < sizeof s->host && !memchr(host, 0, host_len) &&
+               host[0] != '.';  // OpenSSL takes a dot in front for "any subdomain".
   if (!ready) {
     BIO_free(s->in);
     BIO_free(s->out);
@@ -238,6 +241,12 @@ int64_t vwire_tls_read(uint64_t raw, uint8_t *out, size_t room) {
     case SSL_ERROR_WANT_READ: return -1;
     default: note_error(s); return -2;
   }
+}
+
+// Whether the session holds bytes from the server that it has not handed over, such as half a record.
+bool vwire_tls_pending(uint64_t raw) {
+  struct session *s = session_of(raw);
+  return SSL_has_pending(s->ssl) || BIO_ctrl_pending(s->in) > 0;
 }
 
 // Encrypts all of `data`. The result waits for `vwire_tls_drain`.

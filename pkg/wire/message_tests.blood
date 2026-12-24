@@ -61,10 +61,10 @@ test "bare line feeds, a missing reason and bytes outside ASCII are accepted" {
 test "a head that is not HTTP/1 is refused" {
     let wrong = [
         "HTTP/2 200 OK\r\n\r\n", "SSH-2.0-OpenSSH_9.9\r\n", "HTTP/1.2 200 OK\r\n\r\n", "http/1.1 200 OK\r\n\r\n",
-        "HTTP/1.1  200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 099 OK\r\n\r\n",
-        "HTTP/1.1 200 O\0K\r\n\r\n", "HTTP/1.1 200 OK\r\nNo colon\r\n\r\n", "HTTP/1.1 200 OK\r\nBad name: x\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nName : x\r\n\r\n", "HTTP/1.1 200 OK\r\n: x\r\n\r\n", "HTTP/1.1 200 OK\r\n folded: x\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nA: x\0y\r\n\r\n", "HTTP/1.1 200 OK\r\nA: x\ry\r\n\r\n", "HTTP/1.1 200 OK\r\nA: x\r\n \u{7f}\r\n\r\n",
+        "HTTP/1.1200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 099 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding\u{b}: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n \u{7f}\r\n\r\n",
         "\u{16}\u{3}\u{1}\0\u{1}",
     ]
     for raw in wrong {
@@ -72,6 +72,18 @@ test "a head that is not HTTP/1 is refused" {
             assert (try read_message(std.bytes.of_str(raw), "HEAD", step)) is .Err(e) && e.kind is .Protocol
         }
     }
+}
+
+test "a line that makes no sense is skipped, and the connection serves no other request" {
+    let odd = ["No colon", "Bad name: x", "Name : x", ": x", " folded: x", "A: x\0y", "A: x\ry", "Bad name: x\r\n folded"]
+    for line in odd {
+        for step in [1u64, 1000] {
+            let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\n$line\r\nContent-Length: 2\r\nB: ok\r\n\r\nhi")
+            let (head, body, _) = read_message(raw, "GET", step)?
+            assert text_of(body) == "hi" && head.headers.len() == 2 && head.headers.get("b") == .Some("ok") && !keeps_alive(head)
+        }
+    }
+    assert keeps_alive(head_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")?)
 }
 
 test "a server that does not speak HTTP fails at its first wrong byte" {
@@ -82,8 +94,8 @@ test "a server that does not speak HTTP fails at its first wrong byte" {
 
 test "a head has a limit on its fields and on its bytes" {
     let raw = "HTTP/1.1 200 OK\r\n"
-    for i in 0..500 { raw.push("a$i: b\r\n") }
-    assert head_of("$raw\r\n")?.headers.len() == 500
+    for i in 0..2_000 { raw.push("a$i: b\r\n") }
+    assert head_of("$raw\r\n")?.headers.len() == 2_000
     assert (try head_of("${raw}one: more\r\n\r\n")) is .Err(e) && e.message == "the response has too many headers"
     let long = "HTTP/1.1 200 OK\r\nA: "
     for _ in 0u64..262_144 - 21 { long.push("x") }
@@ -121,7 +133,7 @@ test "a length frames a body only when all agree" {
     }
     let bad = [
         "Content-Length: 5, 6", "Content-Length: 5\r\nContent-Length: 6", "Content-Length: -5", "Content-Length: +5",
-        "Content-Length: 0x5", "Content-Length: ", "Content-Length: 5,", "Content-Length: 5 5",
+        "Content-Length: 0x5", "Content-Length: 5,", "Content-Length: 5 5",
         "Content-Length: 18446744073709551616", "Content-Length: 5\r\nContent-Length: caf\u{e9}",
     ]
     for line in bad {
@@ -130,20 +142,57 @@ test "a length frames a body only when all agree" {
     }
 }
 
-test "chunks win over a length, and other transfer codings end with the connection" {
-    let raw = std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n")
-    let (_, body, used) = read_message(raw, "GET", 1000)?
-    assert text_of(body) == "a" && used == raw.len()
-    let other = std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: chunked, gzip\r\n\r\n1\r\na")
-    let (_, all, _) = read_message(other, "GET", 1000)?
-    assert text_of(all) == "1\r\na"
-    let old = std.bytes.of_str("HTTP/1.0 200 X\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
-    assert (try read_message(old, "GET", 1000)) is .Err(e) && e.kind is .Protocol
+test "chunks win over everything else, and other transfer codings change nothing" {
+    let chunks = "1\r\na\r\n0\r\n\r\n"
+    for line in ["Content-Length: 3\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked, identity", "Transfer-Encoding: identity\r\nTransfer-Encoding: chunked"] {
+        let (head, body, _) = read_message(std.bytes.of_str("HTTP/1.1 200 X\r\n$line\r\n\r\n$chunks"), "GET", 1000)?
+        assert text_of(body) == "a" && !keeps_alive(head)
+    }
+    let (plain, _, _) = read_message(std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: Chunked \r\n\r\n$chunks"), "GET", 1000)?
+    assert keeps_alive(plain)
+    let (old, body, _) = read_message(std.bytes.of_str("HTTP/1.0 200 X\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n$chunks"), "GET", 1000)?
+    assert text_of(body) == "a" && !keeps_alive(old)
+    let (other, five, _) = read_message(std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhelloREST"), "GET", 1000)?
+    assert text_of(five) == "hello" && !keeps_alive(other)
+}
+
+test "an empty length counts as none" {
+    let (_, body, _) = read_message(std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: \r\n\r\nhello"), "GET", 1000)?
+    assert text_of(body) == "hello"
+}
+
+test "chunk lines may end without a carriage return, but then the connection is done" {
+    for (chunks, clean) in [("5\nhello\n0\n\n", false), ("5;x\nhello\r\n0\r\na: b\n\n", false), ("5  \r\nhello\r\n000\r\na: b\r\n\r\n", true)] {
+        for step in [1u64, 1000] {
+            let f = new_framer(.Chunked)
+            let raw = std.bytes.of_str(chunks)
+            let at: u64 = 0
+            let body = ""
+            while at < raw.len() {
+                let part = raw.view_of()[at..std.num.min(at + step, raw.len())]
+                let p = next_piece(mut f, part)?
+                body.push(text_of(part[p.from..p.from + p.len]))
+                at += p.used
+            }
+            assert body == "hello" && f.done && f.sloppy == !clean
+        }
+    }
+}
+
+test "a chunk size may be padded, but not without end" {
+    for unit in ["0", " "] {
+        let f = new_framer(.Chunked)
+        if unit == " " { pieces_of(mut f, b"1")? }
+        let some = Vec.zeroed_u8(250)
+        for i in 0..some.len() { some[i] = unit.byte(0) }
+        assert (try pieces_of(mut f, some)) is .Ok(_)
+        assert (try pieces_of(mut f, some)) is .Err(e) && e.message == "a chunk size is padded too much"
+    }
 }
 
 test "malformed chunks are refused" {
     let bad = [
-        "\r\n", "x\r\n", "-1\r\n", " 1\r\na\r\n", "1\na\r\n0\r\n\r\n", "1 2\r\n", "1\r\nab\r\n", "1\r\na\n0\r\n\r\n",
+        "\r\n", "x\r\n", "-1\r\n", " 1\r\na\r\n", "1 2\r\n", "1\r\nab\r\n", "1\nab\n",
         "10000000000000000\r\n", "1;a\nb\r\na\r\n", "1\rX", "0\r\n\rX", "0\r\nno colon\r\n\r\n", "0\r\nbad name: x\r\n\r\n",
         "0\r\na: \0\r\n\r\n", "0\r\na: b\rX",
     ]
