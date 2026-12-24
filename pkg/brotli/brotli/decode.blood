@@ -48,7 +48,8 @@ priv fn decode_chunk_slow_one(
         if ilen > mlen - st.made { fail Error.InvalidStream }
         if ilen > max_out - (pos - base) { fail Error.OutputTooLarge }
         let room: u64 = dst_len - pos
-        let step: u64 = std.num.min<u64>(ilen, room)
+        // A step that runs out of input starts over, so it must not be long.
+        let step: u64 = std.num.min<u64>(ilen, if d.streams { std.num.min<u64>(room, LITERAL_STEP) } else { room })
         if step > 0u64 {
             d.p1 = st.p1; d.p2 = st.p2
             mb.lblk.count = st.lblk_cnt; mb.lblk.current = st.lblk_cur
@@ -60,7 +61,8 @@ priv fn decode_chunk_slow_one(
         }
         if step < ilen {
             st.b = b; st.pos = pos; st.p_cmd_expl = expl; st.p_ilen = ilen - step; st.p_clen = clen
-            st.pending = Pending.Lit; st.exit = ChunkExit.NeedLit
+            st.pending = Pending.Lit
+            if step == room { st.exit = ChunkExit.NeedLit }
             return
         }
         if st.made >= mlen { st.b = b; st.pos = pos; return }
@@ -249,14 +251,71 @@ priv fn decode_chunk(
             if st.made >= mlen || !(st.exit is ChunkExit.Done) { break }
         }
         let dlen_s: u64 = dst.len
-        decode_chunk_slow_one(input, mut d, mut mb, pool, cmd_pool, modes, cmap_l_off, cmd_off, cmap_d_off, mut dst[0u64..dlen_s], base, max_out, mut st)?
+        if !d.streams {
+            decode_chunk_slow_one(input, mut d, mut mb, pool, cmd_pool, modes, cmap_l_off, cmd_off, cmap_d_off, mut dst[0u64..dlen_s], base, max_out, mut st)?
+            continue
+        }
+        let d0: Decoder = d
+        let st0: ChunkState = st.clone()
+        let marks: [u64; 9] = block_marks(mb)
+        match try decode_chunk_slow_one(input, mut d, mut mb, pool, cmd_pool, modes, cmap_l_off, cmd_off, cmap_d_off, mut dst[0u64..dlen_s], base, max_out, mut st) {
+            .Ok(_) => {},
+            .Err(Error.Truncated) => {
+                d = d0
+                st = st0
+                restore_blocks(mut mb, marks)
+                st.exit = ChunkExit.NeedInput
+            },
+            .Err(e) => fail e,
+        }
     }
+}
+
+/// The most literals that [[decode_chunk_slow_one]] decodes at once while more input may come.
+priv const LITERAL_STEP: u64 = 1_024u64
+
+/// Where the three categories of blocks are, to go back to with [[restore_blocks]].
+priv fn block_marks(mb: MetaBlocks) -> [u64; 9] {
+    [
+        mb.lblk.current, mb.lblk.previous, mb.lblk.count, mb.iblk.current, mb.iblk.previous, mb.iblk.count,
+        mb.dblk.current, mb.dblk.previous, mb.dblk.count,
+    ]
+}
+
+priv fn restore_blocks(mut mb: MetaBlocks, marks: [u64; 9]) {
+    mb.lblk.current = marks[0]; mb.lblk.previous = marks[1]; mb.lblk.count = marks[2]
+    mb.iblk.current = marks[3]; mb.iblk.previous = marks[4]; mb.iblk.count = marks[5]
+    mb.dblk.current = marks[6]; mb.dblk.previous = marks[7]; mb.dblk.count = marks[8]
 }
 
 /// L2-resident chunk size for zero-initialized flat output slices so the fast loops run without
 /// per-match out-of-line `SpareWriter.copy_within` or per-literal-run COW checks while keeping
 /// zero-fill inside L2 cache and never exposing uninitialized bytes.
 priv const SLICE_CHUNK: u64 = 65_536u64
+
+/// The state before the first command of a meta-block whose output starts at `pos`.
+priv fn chunk_state_new(d: Decoder, mb: MetaBlocks, pos: u64) -> ChunkState {
+    ChunkState {
+        b: d.bits,
+        pos: pos,
+        p1: d.p1,
+        p2: d.p2,
+        lblk_cur: mb.lblk.current,
+        lblk_cnt: mb.lblk.count,
+        iblk_cur: mb.iblk.current,
+        iblk_cnt: mb.iblk.count,
+        dblk_cur: mb.dblk.current,
+        dblk_cnt: mb.dblk.count,
+        made: 0u64,
+        pending: Pending.None,
+        p_cmd_expl: false,
+        p_ilen: 0u64,
+        p_clen: 0u64,
+        p_dist: 0u64,
+        exit: ChunkExit.Done,
+        lt0: MIXED_TREE, lt1: MIXED_TREE, lt2: MIXED_TREE, lt3: MIXED_TREE, lt4: MIXED_TREE, lt5: MIXED_TREE, lt6: MIXED_TREE, lt7: MIXED_TREE, ct0: MIXED_TREE, ct1: MIXED_TREE, ct2: MIXED_TREE, ct3: MIXED_TREE, ct4: MIXED_TREE, ct5: MIXED_TREE, ct6: MIXED_TREE, ct7: MIXED_TREE,
+    }
+}
 
 /// The command loop of one compressed meta-block (RFC 7932 section 9.3).
 priv fn decode_commands(
@@ -284,26 +343,7 @@ priv fn decode_commands(
     let init_avail: u64 = max_out - (pos - base)
     let init_hint: u64 = std.num.min<u64>(std.num.min<u64>(mlen, init_avail), std.num.min<u64>(input.len, 1_048_576u64) * 4u64)
     if init_hint > 0u64 { out.reserve_u8(init_hint) }
-    let st: ChunkState = ChunkState {
-        b: d.bits,
-        pos: pos,
-        p1: d.p1,
-        p2: d.p2,
-        lblk_cur: mb.lblk.current,
-        lblk_cnt: mb.lblk.count,
-        iblk_cur: mb.iblk.current,
-        iblk_cnt: mb.iblk.count,
-        dblk_cur: mb.dblk.current,
-        dblk_cnt: mb.dblk.count,
-        made: 0u64,
-        pending: Pending.None,
-        p_cmd_expl: false,
-        p_ilen: 0u64,
-        p_clen: 0u64,
-        p_dist: 0u64,
-        exit: ChunkExit.Done,
-        lt0: MIXED_TREE, lt1: MIXED_TREE, lt2: MIXED_TREE, lt3: MIXED_TREE, lt4: MIXED_TREE, lt5: MIXED_TREE, lt6: MIXED_TREE, lt7: MIXED_TREE, ct0: MIXED_TREE, ct1: MIXED_TREE, ct2: MIXED_TREE, ct3: MIXED_TREE, ct4: MIXED_TREE, ct5: MIXED_TREE, ct6: MIXED_TREE, ct7: MIXED_TREE,
-    }
+    let st: ChunkState = chunk_state_new(d, mb, pos)
     let lit_one_arr: [u16; 2048] = [0u16; 2048]
     let has_lit_one: bool = luniform.len == 1u64 && luniform[0u64] != MIXED_TREE && input.len >= 24u64
     if has_lit_one { promote_lit10(pool, luniform[0u64].to_u64(), mut lit_one_arr) }
@@ -333,6 +373,8 @@ priv fn decode_commands(
         match st.exit {
             ChunkExit.Done => break,
             ChunkExit.NeedLit => (),
+            // Only a stream asks for more, and it does not come through here.
+            ChunkExit.NeedInput => fail Error.Truncated,
             ChunkExit.NeedMatch => {
                 let m_dist: u64 = st.p_dist
                 let m_clen: u64 = st.p_clen
@@ -429,20 +471,28 @@ priv fn resolve_dist_cmap(cmap: [u8], tree_offs: [u32], nblk: u64, mut os: [u32]
     }
 }
 
-/// Multi-block-type meta-block header reader when any category has more than one block type.
+/// What the header of a compressed meta-block sets up for its commands. The prefix codes themselves are in
+/// two pools that [[read_block_tables]] fills, and that serve every meta-block of a stream.
+priv struct BlockTables {
+    priv mb: MetaBlocks
+    priv modes: buf<u8>
+    priv luniform: buf<u32>
+    priv cmap_l_off: buf<u32>
+    priv cmd_off: buf<u32>
+    priv cmap_d_off: buf<u32>
+}
+
+/// Reads the header arrays of any compressed meta-block, however many block types and trees it has.
 @cold
 @overflow(wrap)
-priv fn decode_meta_with_blocks(
+priv fn read_block_tables(
     input: [u8],
     mut d: Decoder,
-    mut out: Vec<u8>,
     mlen: u64,
     mut sc: HuffScratch,
     mut pool: buf<u16>,
     mut cmd_pool: buf<u64>,
-    mut lit_cache: buf<u16>,
-    mut ctx_cache: buf<u32>,
-) fails { Error } {
+) -> BlockTables fails { Error } {
     let lblk: BlockState = read_block_state(input, mut d, mut sc)?
     let iblk: BlockState = read_block_state(input, mut d, mut sc)?
     let dblk: BlockState = read_block_state(input, mut d, mut sc)?
@@ -509,11 +559,30 @@ priv fn decode_meta_with_blocks(
     cmd_pool.reserve(2048u64)
     let cz: u64 = 0u64
     while cz < 2048u64 { cmd_pool.copy_from_slice(cmd_pool.len(), czeros, 0u64, 256u64); cz += 256u64 }
-    let mb: MetaBlocks = MetaBlocks { mlen, lblk: move lblk, iblk: move iblk, dblk: move dblk, npostfix, ndirect }
+    BlockTables {
+        mb: MetaBlocks { mlen, lblk: move lblk, iblk: move iblk, dblk: move dblk, npostfix, ndirect },
+        modes: move modes, luniform: move luniform, cmap_l_off: move cmap_l_off, cmd_off: move cmd_off, cmap_d_off: move cmap_d_off,
+    }
+}
+
+/// Decodes a meta-block when any category has more than one block type.
+@cold
+priv fn decode_meta_with_blocks(
+    input: [u8],
+    mut d: Decoder,
+    mut out: Vec<u8>,
+    mlen: u64,
+    mut sc: HuffScratch,
+    mut pool: buf<u16>,
+    mut cmd_pool: buf<u64>,
+    mut lit_cache: buf<u16>,
+    mut ctx_cache: buf<u32>,
+) fails { Error } {
+    let t: BlockTables = read_block_tables(input, mut d, mlen, mut sc, mut pool, mut cmd_pool)?
     decode_commands(
-        input, mut d, mut out, mut mb,
+        input, mut d, mut out, mut t.mb,
         pool.view_of(), cmd_pool.view_of(),
-        modes.view_of(), luniform.view_of(), cmap_l_off.view_of(), cmd_off.view_of(), cmap_d_off.view_of(),
+        t.modes.view_of(), t.luniform.view_of(), t.cmap_l_off.view_of(), t.cmd_off.view_of(), t.cmap_d_off.view_of(),
         mut lit_cache, mut ctx_cache,
     )?
 }
@@ -887,7 +956,7 @@ priv fn decode_meta(
             let max_out: u64 = std.num.min<u64>(d.max_out, std.u64.MAX - d.base)
             let produced: u64 = out.len() - d.base
             let alphabet: u64 = 16u64 + ndirect + (48u64 << npostfix)
-            if !d.keeps_prefix && out.len() >= d.base && produced <= max_out && mlen <= TINY_MLEN && alphabet <= 256u64 && mlen <= max_out - produced {
+            if out.len() >= d.base && produced <= max_out && mlen <= TINY_MLEN && alphabet <= 256u64 && mlen <= max_out - produced {
                 decode_single_tiny(input, mut d, mut out, mlen, npostfix, ndirect, islast, WHOLE_BLOCK, mut sc)?
                 return
             }
@@ -1027,15 +1096,4 @@ pub fn decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails
         err => { out.truncate(base); fail err }
     }
     out.len() - base
-}
-
-/// Appends as much of a stream to `out` as `input` holds, and returns why it stopped, or `None` for a
-/// whole stream. [[decompress_into]] drops everything when a stream is cut off, but a page that timed
-/// out is still worth showing. After `TrailingGarbage` the output is complete too.
-///
-/// Not in Blood's own package: this copy adds it.
-pub fn decompress_prefix(input: [u8], max_out: u64, mut out: Vec<u8>) -> Option<Error> {
-    let d = Decoder.new(max_out, out.len())
-    d.keeps_prefix = true
-    match try decode_stream(input, mut d, mut out) { .Ok(_) => .None, .Err(e) => .Some(e) }
 }

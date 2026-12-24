@@ -37,6 +37,15 @@ priv const ZSTD: [u8; 101] = [
     12, 221, 234, 246, 118,
 ]
 
+/// The page through `gzip`, and that through `brotli`.
+priv const GZIP_BROTLI: [u8; 120] = [
+    143, 57, 128, 31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 141, 209, 203, 9, 128, 48, 20, 5, 209, 189, 85,
+    188, 18, 188, 254, 45, 231, 129, 81, 3, 33, 138, 6, 108, 95, 172, 192, 217, 207, 106, 78, 138, 57, 88, 109,
+    199, 106, 110, 167, 111, 193, 202, 238, 197, 226, 109, 207, 113, 149, 221, 174, 224, 75, 204, 91, 149, 190, 76, 44,
+    107, 88, 214, 178, 172, 99, 89, 207, 178, 129, 101, 35, 203, 38, 150, 205, 112, 47, 101, 128, 14, 130, 16, 130,
+    18, 130, 20, 130, 22, 130, 24, 130, 26, 130, 28, 250, 247, 120, 1, 166, 130, 81, 93, 22, 3, 0, 0, 3,
+]
+
 priv fn page() -> str {
     let text = ""
     for i in 0..20 { text.push("line $i of a page that is worth reading\n") }
@@ -45,26 +54,32 @@ priv fn page() -> str {
 
 /// Decodes `body` in pieces of `step` bytes. Returns the output, and what went wrong after it.
 priv fn decoded(coding: Coding, body: [u8], step: u64, limit: u64) -> (Vec<u8>, Option<Error>) {
-    let d = new_decoder(coding, limit)
+    decoded_all([coding], body, step, limit)
+}
+
+priv fn decoded_all(codings: Vec<Coding>, body: [u8], step: u64, limit: u64) -> (Vec<u8>, Option<Error>) {
+    let layers = new_layers(codings, limit)
     let out: Vec<u8> = []
     let at: u64 = 0
     while at < body.len() {
         let end = std.num.min(at + step, body.len())
-        if (try feed_decoder(mut d, body[at..end])) is .Err(e) { return (out, .Some(e.clone())) }
-        if drained(mut d, mut out) is .Some(e) { return (out, .Some(e.clone())) }
+        feed_layers(mut layers, body[at..end])
+        if drained(mut layers, mut out) is .Some(e) { return (out, .Some(e.clone())) }
         at = end
     }
-    end_decoder_input(mut d)
-    let problem = drained(mut d, mut out)
-    assert problem is .Some(_) || d.ended
+    end_layers(mut layers, .None)
+    let problem = drained(mut layers, mut out)
+    assert problem is .Some(_) || (try decode_some(mut layers, mut out)) is .Ok(.Done)
     (out, problem)
 }
 
-priv fn drained(mut d: Decoder, mut out: Vec<u8>) -> Option<Error> {
+/// Decodes until more input is needed, or to the end. Not one step may give more than its share.
+priv fn drained(mut layers: Vec<Decoder>, mut out: Vec<u8>) -> Option<Error> {
     loop {
-        match try decode_some(mut d, mut out) {
-            .Ok(0) => return .None
-            .Ok(_) => {}
+        let start = out.len()
+        match try decode_some(mut layers, mut out) {
+            .Ok(.More) => assert out.len() - start <= 66_000
+            .Ok(_) => return .None
             .Err(e) => return .Some(e.clone())
         }
     }
@@ -139,9 +154,7 @@ test "the limit counts decoded bytes and gives all it allows" {
         for limit in [0u64, 1, 100, want.len() - 1] {
             let (out, problem) = decoded(coding, body, 50, limit)
             assert kind_of(problem) == .Some(.TooLarge)
-            // Brotli writes a few words at a time, and stops before the ones that do not fit.
-            let least = if coding is .Brotli { std.num.max(limit, 50) - 50 } else { limit }
-            assert out.len() >= least && out.len() <= limit && out == want[..out.len()]
+            assert out == want[..limit]
         }
         let (out, problem) = decoded(coding, body, 50, want.len())
         assert problem is .None && out == want
@@ -155,28 +168,18 @@ test "a small body that would unpack to a gigabyte stops at the limit" {
     for (coding, unit) in [(Coding.Gzip, std.compress.gzip.compress(zeros)), (Coding.Zstd, std.compress.zstd.compress(zeros))] {
         let bomb: Vec<u8> = []
         for _ in 0..1024 { bomb.push_bytes(unit) }
-        let d = new_decoder(coding, 3_000_000)
-        assert (try feed_decoder(mut d, bomb)) is .Ok(_)
+        let d = new_layers([coding], 3_000_000)
+        feed_layers(mut d, bomb)
         let total: u64 = 0
         let problem: Option<Error> = .None
         while problem is .None {
             let out: Vec<u8> = []
             match try decode_some(mut d, mut out) {
-                .Ok(n) => { assert n > 0 && n <= 65_536 && n == out.len(); total += n }
+                .Ok(_) => { assert out.len() <= 65_536; total += out.len() }
                 .Err(e) => problem = .Some(e.clone())
             }
         }
         assert total == 3_000_000 && kind_of(problem) == .Some(.TooLarge)
-    }
-}
-
-test "compressed bytes that wait for the end have a limit too" {
-    for coding in [Coding.Brotli, Coding.Deflate] {
-        let d = new_decoder(coding, 1000)
-        let piece = Vec.zeroed_u8(10_000)
-        let fed: u64 = 0
-        while (try feed_decoder(mut d, piece)) is .Ok(_) { fed += piece.len() }
-        assert fed == 60_000
     }
 }
 
@@ -226,18 +229,90 @@ test "an empty body is fine in every encoding" {
     }
 }
 
-test "the encoding is read as browsers read it" {
-    let cases: Vec<(str, Coding)> = [
-        ("gzip", .Gzip), ("GZip", .Gzip), ("x-gzip", .Gzip), ("deflate", .Deflate), ("br", .Brotli), ("zstd", .Zstd),
-        ("identity", .Plain), ("", .Plain), ("identity, br", .Brotli), ("compress", .Plain), ("utf-8", .Plain),
+priv fn read_codings(values: Vec<str>) -> Vec<Coding> fails { Error, InvalidHeader } {
+    let h = Headers.new()
+    for value in values { h.append("Content-Encoding", value)? }
+    codings_of(h)?
+}
+
+test "the encodings are read as browsers read them" {
+    let cases: Vec<(str, Vec<Coding>)> = [
+        ("gzip", [.Gzip]), ("GZip", [.Gzip]), ("x-gzip", [.Gzip]), ("deflate", [.Deflate]), ("br", [.Brotli]), ("zstd", [.Zstd]),
+        ("identity", []), ("", []), ("identity, br", [.Brotli]), ("compress", []), ("utf-8", []), ("gzip, utf-8", []),
+        ("gzip,  br", [.Gzip, .Brotli]), ("gzip, gzip, gzip, identity, br, br", [.Gzip, .Gzip, .Gzip, .Brotli, .Brotli]),
     ]
-    for (value, want) in cases {
+    for (value, want) in cases { assert read_codings([value.clone()])? == want }
+    assert read_codings(["gzip", "br, zstd"])? == [.Gzip, .Brotli, .Zstd]
+    for many in ["gzip, gzip, gzip, gzip, gzip, gzip", "br,br,br,br,br,br,utf-8"] {
         let h = Headers.new()
-        h.append("Content-Encoding", value)?
-        assert coding_of(h)? == want
+        h.append("Content-Encoding", many)?
+        assert (try codings_of(h)) is .Err(e) && e.message == "the body is compressed more than 5 times"
     }
-    let twice = Headers.new()
-    twice.append("content-encoding", "gzip")?
-    twice.append("content-encoding", "br")?
-    assert (try coding_of(twice)) is .Err(e) && e.kind is .Decode
+}
+
+/// `text` compressed with each of `codings`, one after another.
+priv fn packed(text: [u8], codings: Vec<Coding>) -> Vec<u8> {
+    let body = text.to_vec()
+    for c in codings {
+        body = match c {
+            .Gzip => std.compress.gzip.compress(body)
+            .Deflate => std.compress.deflate.deflate_zlib(body)
+            .Zstd => std.compress.zstd.compress(body)
+            _ => body
+        }
+    }
+    body
+}
+
+test "stacked encodings are undone in reverse, in pieces of any size" {
+    let want = std.bytes.of_str(page())
+    let stacks: Vec<Vec<Coding>> = [[.Gzip, .Zstd], [.Zstd, .Gzip], [.Gzip, .Deflate], [.Deflate, .Gzip, .Zstd], [.Gzip, .Gzip, .Gzip, .Gzip, .Gzip]]
+    for stack in stacks {
+        let body = packed(want, stack)
+        for step in 1..body.len() + 1 {
+            let (out, problem) = decoded_all(stack, body, step, want.len())
+            assert problem is .None && out == want
+        }
+    }
+    // Brotli over gzip, made with the programs.
+    let (out, problem) = decoded_all([.Gzip, .Brotli], GZIP_BROTLI, 7, want.len())
+    assert problem is .None && out == want
+}
+
+test "a stacked body that breaks off gives what each layer still holds" {
+    let long = ""
+    for i in 0u64..80_000 { long.push("${i * i} ") }
+    let want = std.bytes.of_str(long)
+    let stacks: Vec<Vec<Coding>> = [[.Gzip, .Zstd], [.Zstd, .Gzip], [.Gzip, .Gzip, .Deflate], [.Deflate, .Gzip]]
+    for stack in stacks {
+        let body = packed(want, stack)
+        let layers = new_layers(stack, 1_000_000)
+        let out: Vec<u8> = []
+        feed_layers(mut layers, body.view_of()[..body.len() - 300])
+        assert drained(mut layers, mut out) is .None
+        end_layers(mut layers, .Some(error(.Timeout, "late")))
+        // The first reason counts, not what the compression looks like without its end.
+        assert drained(mut layers, mut out) is .Some(e) && e.kind is .Timeout
+        assert out.len() > want.len() / 3 && out == want[..out.len()]
+    }
+}
+
+test "every layer has the limit, so a bomb in the middle goes no further" {
+    // 20 MB of zeros, packed twice. What the outer layer gives fits easily, what the inner one gives does not.
+    let zeros = Vec.zeroed_u8(20_000_000)
+    let bomb = packed(zeros, [.Gzip, .Gzip])
+    let (out, problem) = decoded_all([.Gzip, .Gzip], bomb, 1000, 100_000)
+    assert kind_of(problem) == .Some(.TooLarge) && out.len() == 100_000
+    assert problem is .Some(e) && e.message == "the body is longer than 100000 bytes"
+    // The inner one is a gzip header whose file name never ends. It would swallow anything and give nothing.
+    let name: Vec<u8> = [0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0xff]
+    for _ in 0..20_000_000 { name.push('a') }
+    let (none, middle) = decoded_all([.Gzip, .Gzip], packed(name, [.Gzip]), 1000, 100_000)
+    assert none.is_empty() && kind_of(middle) == .Some(.TooLarge)
+    // Random bytes grow when they are packed, and still fit.
+    let noise: Vec<u8> = []
+    let dice: u64 = 1
+    for _ in 0..50_000 { dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648; noise.push((dice / 65_536 % 256).to_u8()) }
+    let (all, fine) = decoded_all([.Zstd, .Gzip, .Deflate], packed(noise, [.Zstd, .Gzip, .Deflate]), 999, noise.len())
+    assert fine is .None && all == noise
 }

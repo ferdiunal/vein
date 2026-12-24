@@ -217,6 +217,16 @@ int32_t vwire_tls_handshake(uint64_t raw) {
   return -1;
 }
 
+// The protocol that the server chose from those offered. Returns its length, 0 when it chose none.
+size_t vwire_tls_protocol(uint64_t raw, uint8_t *out, size_t room) {
+  const unsigned char *name = NULL;
+  unsigned len = 0;
+  SSL_get0_alpn_selected(session_of(raw)->ssl, &name, &len);
+  if (len > room) return 0;
+  if (len) memcpy(out, name, len);
+  return len;
+}
+
 // Hands over bytes that came from the server.
 bool vwire_tls_feed(uint64_t raw, const uint8_t *data, size_t len) {
   size_t written = 0;

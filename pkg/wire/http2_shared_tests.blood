@@ -1,0 +1,241 @@
+/// Tests of HTTP/2 connections that several requests share while the server closes, falls silent, or sends
+/// what ordinary servers send. Most of these come from a security review.
+namespace wire
+
+/// Joins the session of `key`, lets it die the way a driver finds out that the server closed, and goes on as
+/// `one_try` does. Says what came of it.
+priv fn join_a_dying_session(c: Client, key: str, req: Request, mut w: Waiter) -> str needs { Services } fails { Error } {
+    let bell = new_bell()?
+    match move claim(c, key, raw_fd(bell)) {
+        .Join { session, .. } => {
+            let usable = is_usable(c, session)
+            // Another request drives, and right after the check it reads that the server has closed.
+            session.with_mutex { mut x => lose(mut x, error(.Reset, "the server closed the connection without an answer")) }
+            match move try start_http2(move session, move bell, req, mut w) {
+                .Ok(x) => {
+                    let said = match try next_head(x, mut w) { .Ok(h) => "${h.status}", .Err(e) => "${told(.Some(e.clone()))}, goes again ${!(e.resend is .No)}" }
+                    close_http2(move x, mut w)
+                    "usable $usable; $said"
+                }
+                .Err(e) => "usable $usable; ${told(.Some(e.clone()))}, goes again ${!(e.resend is .No)}"
+            }
+        }
+        .Open { .. } | .Wait => {
+            std.sys.Net.close_quiet(move bell)
+            "no session"
+        }
+    }
+}
+
+test "a request that joins just after the connection closed goes elsewhere at once" {
+    provide { TlsRig } {
+        let s = set_stage(trusting()?)?
+        defer strike(move s)
+        let f = start_front("good", s.port, "h2")?
+        defer stop_front(move f)
+        let to = "https://good.test:${f.port}/x"
+        let said = ""
+        let took: u64 = 0
+        let heard = against(s.listener, [after_hello([send(ok(1, "one")), .Wait { ms: 100 }])]) {
+            assert shown(outcome(s.client, get(to)?)) == "200 1 one fine"
+            let w = new_waiter(.Some(std.time.millis(1500)), .None)?
+            defer close_waiter(move w)
+            let begin = std.sys.Clock.now()
+            said = join_a_dying_session(s.client, "https://good.test:${f.port}", get(to)?, mut w)?
+            took = elapsed_ms(begin)
+            drop_all_sessions(s.client)
+        }
+        assert heard.len() == 2 && took < 1000
+        assert said == "usable true; ErrorKind.Reset: the server closed the connection, goes again true"
+    }
+}
+
+/// Sends `n` requests one after another. Returns how many went well, and what went wrong with the others.
+priv fn hammer(c: Client, req: Request, n: u64) -> (u64, str) needs { Services, Resolver } {
+    let good: u64 = 0
+    let wrong = ""
+    for _ in 0..n {
+        let (status, tries, _, problem) = outcome(c, req)
+        if status == 200 && problem is .None {
+            good += 1
+        } else if !(problem is .Some(e) && e.kind is .Reset && tries == 3) {
+            // With bad luck, each of its three tries meets a connection that is about to close.
+            wrong.push("$status after $tries tries: ${told(problem)}; ")
+        }
+    }
+    (good, wrong)
+}
+
+test "a server that closes after every few answers never makes a request wait for its deadline" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "closer", "7"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.timeout = .Some(std.time.seconds(10))
+        let jobs: Vec<u64> = []
+        for i in 0u64..16 { jobs.push(i) }
+        let begin = std.sys.Clock.now()
+        let good: u64 = 0
+        let wrong = ""
+        for (n, said) in std.tasks.par_map(jobs, { _ => hammer(c, req, 60) }) { good += n; wrong.push(said) }
+        assert wrong == ""
+        assert good > 900 && elapsed_ms(begin) < 9000
+    }
+}
+
+test "after a silent connection the next requests get a new one" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "hole", "1"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.timeout = .Some(std.time.millis(600))
+        let all: Vec<str> = []
+        for _ in 0..5 { all.push(shown(outcome(c, req))) }
+        // The first silence may be the server's own. The second one ends the connection.
+        let late = "0 1  ErrorKind.Timeout: the request took too long"
+        assert all[0] == "200 1 1 fine" && all[1] == late && all[2] == late
+        assert all[3] == "200 1 2 fine" && all[4] == "200 1 2 fine"
+    }
+}
+
+test "a way that is cut in the middle of an answer costs one deadline, not two" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "half", "1"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        req.timeout = .Some(std.time.millis(1300))
+        assert shown(outcome(c, req)) == "200 1 1 fine"
+        assert shown(outcome(c, req)) == "200 1 half ErrorKind.Timeout: the request took too long"
+        assert shown(outcome(c, req)) == "200 1 2 fine"
+    }
+}
+
+test "a POST that never went out is sent elsewhere, even when that happens a few times" {
+    provide { TlsRig } {
+        let f = start_helper(["h2srv.py", "pkg/wire/testdata/good.pem", "closer", "7"])?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = Request { method: "POST", body: b"x".to_vec(), timeout: .Some(std.time.seconds(10)), ..get("https://good.test:${f.port}/")? }
+        let jobs: Vec<u64> = []
+        for i in 0u64..16 { jobs.push(i) }
+        let all = std.tasks.par_map(jobs) { _ =>
+            let unsent: u64 = 0
+            let wrong = ""
+            for _ in 0..60 {
+                if outcome(c, req).3 is .Some(e) {
+                    // The server may have acted on one that went out, so that one has to fail.
+                    if e.message == UNANSWERED { continue }
+                    if e.kind is .Reset { unsent += 1 } else { wrong.push("${told(.Some(e.clone()))}; ") }
+                }
+            }
+            (unsent, wrong)
+        }
+        let unsent: u64 = 0
+        let wrong = ""
+        for (n, said) in all { unsent += n; wrong.push(said) }
+        // About 20 of 960 are turned away four times in a row. With a single resend it was more than 100.
+        assert wrong == "" && unsent < 60
+    }
+}
+
+test "a body that an answer cannot have is dropped, and the connection stays" {
+    provide { TlsRig } {
+        let two = [frame(DATA, 0, 1, b"hel"), frame(DATA, END, 1, b"lo")]
+        for status in ["204", "205", "304"] {
+            let first: Vec<Vec<u8>> = [frame(HEADERS, WHOLE, 1, plain(":status", status))]
+            for f in two { first.push(f.clone()) }
+            let got = meet([after_hello([send(first), .Stream { id: 3 }, send(ok(3, "next")), .Listen])], [method("GET")?, method("GET")?])?
+            assert got[0] == "$status 1  fine" && got[1] == "200 1 next fine"
+        }
+        assert meet([after_hello([send(ok(1, "hello")), .Listen])], [method("HEAD")?])?[0] == "200 1  fine"
+    }
+}
+
+test "headers about the connection and wrong lengths do not cost the answer" {
+    provide { TlsRig } {
+        let wrong = ""
+        for (name, value) in [
+            ("upgrade", "h2,h2c"), ("connection", "keep-alive"), ("keep-alive", "timeout=5"), ("transfer-encoding", "chunked"),
+            ("proxy-connection", "close"), ("te", "x"), ("host", "a b"), ("content-length", "4"), ("content-length", "6"),
+            ("content-length", ""), ("x-note", " blank "),
+        ] {
+            let acts = after_hello([send([frame(HEADERS, WHOLE, 1, joined([0x88], plain(name, value))), frame(DATA, 0, 1, b"hel"), frame(DATA, END, 1, b"lo")]), .Listen])
+            let got = meet([acts], [method("GET")?])?[0].clone()
+            if got != "200 1 hello fine" { wrong.push("$name: '$value' gave $got; ") }
+        }
+        assert wrong == ""
+        let hints: Vec<Vec<u8>> = []
+        for _ in 0..12 { hints.push(frame(HEADERS, WHOLE, 1, plain(":status", "103"))) }
+        for f in ok(1, "hello") { hints.push(f.clone()) }
+        assert meet([after_hello([send(hints), .Listen])], [method("GET")?])?[0] == "200 1 hello fine"
+        let trailer = [frame(HEADERS, WHOLE, 1, [0x88]), frame(DATA, 0, 1, b"hello"), frame(HEADERS, WHOLE | END, 1, plain("content-length", "5"))]
+        assert meet([after_hello([send(trailer.to_vec()), .Listen])], [method("GET")?])?[0] == "200 1 hello fine"
+    }
+}
+
+test "headers that belong to the connection stay with it" {
+    let fields = [h2.H2Field.new(":status", "200"), h2.H2Field.new("connection", "close"), h2.H2Field.new("x-a", " 1 "), h2.H2Field.new("transfer-encoding", "chunked")]
+    let head = head_of_fields(fields.to_vec())
+    assert head.status == 200 && head.headers.len() == 1 && head.headers.get("x-a") == .Some("1")
+}
+
+test "requests that were given up do not break the next one" {
+    provide { TlsRig } {
+        let n: u64 = 140
+        let s = set_stage(trusting()?)?
+        defer strike(move s)
+        let f = start_front("good", s.port, "h2")?
+        defer stop_front(move f)
+        let to = "https://good.test:${f.port}/x"
+        // Stream 1 is answered at once, the next `n` are given up, and the one after them stays. The answers to
+        // PING show that the server is alive all the while.
+        let last = (n * 2 + 3).to_u32()
+        let acts: Vec<Act> = [send(ok(1, "one"))]
+        let late: Vec<Vec<u8>> = []
+        for i in 0..n {
+            let id = (i * 2 + 3).to_u32()
+            late.push(frame(HEADERS, WHOLE, id, [0x88]))
+            if i % 4 == 0 { acts.push(.Stream { id }); acts.push(send([frame(PING, 1, 0, b"veinping")])) }
+        }
+        acts.push(.Stream { id: last })
+        acts.push(send(late))
+        acts.push(send(ok(last, "last")))
+        acts.push(.Listen)
+        let said = ""
+        let heard = against(s.listener, [after_hello(acts)]) {
+            assert shown(outcome(s.client, get(to)?)) == "200 1 one fine"
+            let many: Vec<Request> = []
+            for _ in 0..n { many.push(Request { retry: false, timeout: .Some(std.time.millis(200)), ..get(to)? }) }
+            let _ = std.tasks.par_map(many) { req => outcome(s.client, req).0 }
+            said = shown(outcome(s.client, Request { retry: false, timeout: .Some(std.time.seconds(3)), ..get(to)? }))
+            drop_all_sessions(s.client)
+        }
+        assert heard.len() == 2 && said == "200 1 last fine"
+    }
+}
+
+test "a server may give the credit for an upload back in small portions" {
+    provide { TlsRig } {
+        let size: u64 = 2_000_000
+        let portion: u32 = 4096
+        let wide = frame(SETTINGS, 0, 0, joined([0, 4], number(4_194_304)))
+        let back: Vec<Vec<u8>> = []
+        for _ in 0..size / portion.to_u64() {
+            back.push(frame(WINDOW, 0, 0, number(portion)))
+            back.push(frame(WINDOW, 0, 1, number(portion)))
+        }
+        let acts: Vec<Act> = [
+            .Want { bytes: 24 }, send([wide, frame(WINDOW, 0, 0, number(4_194_304))]), .Want { bytes: size }, send(back), .Wait { ms: 50 },
+            send(ok(1, "thanks")), .Listen,
+        ]
+        let req = Request { body: Vec.zeroed_u8(size), ..method("POST")? }
+        assert meet([acts], [req])?[0] == "200 1 thanks fine"
+    }
+}

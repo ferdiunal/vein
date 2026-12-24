@@ -8,6 +8,8 @@ priv const TCHAR_HI: u64 = 0x57ff_ffff_c7ff_fffe
 
 /// How many interim responses may come before the final one.
 priv const FETCH_MAX_INTERIM: u8 = 8
+/// Browsers know no limit for hints such as 103. This one only keeps them from going on for ever.
+priv const LOOSE_MAX_INTERIM: u8 = 100
 
 priv fn no_length(code: u16) -> bool { code < 200 || code == 204 || code == 304 }
 

@@ -1,20 +1,78 @@
-/// Unused connections, and opening new ones.
+/// Connections that wait for the next request, and opening new ones.
 namespace wire
+
+priv linear struct Pool {
+    /// HTTP/1.1 connections that nobody uses. While one serves a request it is not in here.
+    idle: Vec<Idle>
+    /// HTTP/2 connections. They stay in here while they are used, so that others find them.
+    sessions: Vec<Open>
+    /// Hosts that somebody is connecting to, to find out what they speak.
+    opening: Vec<Opening>
+    /// Hosts that turned out to speak HTTP/1.1, so that nobody waits for that again.
+    hosts: Vec<Host>
+}
+
+priv linear struct Idle {
+    key: str
+    conn: Conn
+    since: u64
+}
+
+priv linear struct Open {
+    key: str
+    id: u64
+    session: Shared<Mutex<Session>>
+}
+
+priv struct Opening {
+    key: str
+    /// The bells of those who wait for the outcome.
+    bells: Vec<i32>
+}
+
+priv struct Host {
+    key: str
+    /// It said so itself, so HTTP/2 is not even offered.
+    only_http1: bool
+}
+
+/// More unused connections than this are not kept, in all. The same goes for hosts and what they speak.
+priv const MAX_IDLE: u64 = 100
+priv const MAX_HOSTS: u64 = 256
+
+/// The protocols to offer in the TLS handshake, each behind its length.
+priv const ALPN_HTTP1: [u8] = b"\x08http/1.1"
+priv const ALPN_ALL: [u8] = b"\x02h2\x08http/1.1"
+
+priv fn new_pool() -> Pool { Pool { idle: Vec.new_linear(), sessions: Vec.new_linear(), opening: [], hosts: [] } }
+
+priv fn close_pool(move p: Pool) needs { std.sys.Net, Native } {
+    let Pool { idle, sessions, .. } = p
+    close_idle(move idle)
+    release_sessions(move sessions)
+}
+
+priv fn release_sessions(move sessions: Vec<Open>) needs { std.sys.Net, Native } {
+    sessions.drain_with { move one =>
+        let Open { session, .. } = one
+        release_session(move session)
+    }
+}
 
 /// The newest unused connection for `key` that is still open. The newest is the least likely to have been
 /// closed by the server meanwhile.
 priv fn take_idle(c: Client, key: str) -> Option<Conn> needs { Services } {
     let limit = c.setup.with { s => s.pool_idle }
     loop {
-        let newest: Option<Idle> = c.pool.with_mutex { mut idle =>
+        let newest: Option<Idle> = c.pool.with_mutex { mut p =>
             let best: Option<u64> = .None
-            for i in 0..idle.len_linear() {
-                let one = idle.view_linear()[i]
+            for i in 0..p.idle.len_linear() {
+                let one = p.idle.view_linear()[i]
                 if one.key != key { continue }
-                if best is .Some(b) && idle.view_linear()[b].since >= one.since { continue }
+                if best is .Some(b) && p.idle.view_linear()[b].since >= one.since { continue }
                 best = .Some(i)
             }
-            match best { .Some(i) => (move try idle.swap_remove(i)).ok(), .None => .None }
+            match best { .Some(i) => (move try p.idle.swap_remove(i)).ok(), .None => .None }
         }
         let .Some(Idle { conn, since, .. }) = move newest else { return .None }
         if is_quiet(mut conn) && std.sys.Clock.now() < since + limit { return .Some(conn) }
@@ -40,25 +98,25 @@ priv fn put_back(c: Client, key: str, move conn: Conn) needs { Services } {
     let limit = c.setup.with { s => s.pool_idle }
     if limit == 0 { return close_conn(move conn) }
     let old: Vec<Idle> = Vec.new_linear()
-    c.pool.with_mutex { mut idle =>
+    c.pool.with_mutex { mut p =>
         // Read under the lock. Otherwise another task could put back a connection from after `now` first.
         let now = std.sys.Clock.now()
         let i: u64 = 0
         let oldest: u64 = 0
-        while i < idle.len_linear() {
-            let since = idle.view_linear()[i].since
+        while i < p.idle.len_linear() {
+            let since = p.idle.view_linear()[i].since
             if now < since + limit {
-                if since < idle.view_linear()[oldest].since { oldest = i }
+                if since < p.idle.view_linear()[oldest].since { oldest = i }
                 i += 1
                 continue
             }
-            let .Ok(one) = move try idle.swap_remove(i) else { break }
+            let .Ok(one) = move try p.idle.swap_remove(i) else { break }
             old.push_linear(move one)
         }
-        if idle.len_linear() >= MAX_IDLE {
-            match move try idle.swap_remove(oldest) { .Ok(one) => old.push_linear(move one), .Err(_) => {} }
+        if p.idle.len_linear() >= MAX_IDLE {
+            match move try p.idle.swap_remove(oldest) { .Ok(one) => old.push_linear(move one), .Err(_) => {} }
         }
-        idle.push_linear(Idle { key: key.clone(), conn, since: now })
+        p.idle.push_linear(Idle { key: key.clone(), conn, since: now })
     }
     close_idle(move old)
 }
@@ -70,9 +128,172 @@ priv fn close_idle(move idle: Vec<Idle>) needs { std.sys.Net, Native } {
     }
 }
 
+/// What a request for an https URL gets to work with.
+priv linear enum Way {
+    /// A connection of its own, for HTTP/1.1.
+    Alone { conn: Conn }
+    /// A place on an HTTP/2 connection.
+    Together { session: Shared<Mutex<Session>> }
+}
+
+priv linear enum Claim {
+    Join { id: u64, session: Shared<Mutex<Session>> }
+    Open { only_http1: bool }
+    Wait
+}
+
+/// Finds the HTTP/2 connection to a host, or opens a connection to see what the host speaks. Requests that
+/// start together wait for the first of them to find out, and then share its connection. This costs an
+/// HTTP/1.1 host one handshake of waiting, once.
+priv fn join_or_open(c: Client, key: str, url: std.url.Url, proxy: Option<Proxy>, bell: std.os.Fd, mut w: Waiter) -> Way needs { Services, Resolver } fails { Error } {
+    loop {
+        match move claim(c, key, raw_fd(bell)) {
+            .Join { id, session } => {
+                if is_usable(c, session) { return .Together { session } }
+                forget_session(c, id)
+                release_session(move session)
+            }
+            .Wait => {
+                let rung = try wait_for_bell(bell, mut w)
+                c.pool.with_mutex { mut p => for o in mut p.opening { o.bells.retain { b => b != raw_fd(bell) } } }
+                rung?
+            }
+            .Open { only_http1 } => {
+                let conn = match move try connect(c, url, proxy, if only_http1 { ALPN_HTTP1 } else { ALPN_ALL }, mut w) {
+                    .Ok(conn) => conn
+                    .Err(e) => {
+                        // The others then try on their own, and not one after another.
+                        note_host(c, key, false)
+                        fail e
+                    }
+                }
+                unwatch_sockets(mut w)
+                if speaks_h2(conn) { return .Together { session: add_session(c, key, new_session(move conn)) } }
+                note_host(c, key, false)
+                return .Alone { conn }
+            }
+        }
+    }
+}
+
+priv fn claim(c: Client, key: str, bell: i32) -> Claim {
+    c.pool.with_mutex { mut p =>
+        let host = p.hosts.find_index({ h => h.key == key })
+        if host is .Some(i) && p.hosts[i].only_http1 { return .Open { only_http1: true } }
+        for one in p.sessions.view_linear() {
+            if one.key == key { return .Join { id: one.id, session: one.session.share() } }
+        }
+        if host is .Some(_) { return .Open { only_http1: false } }
+        if p.opening.find_index({ o => o.key == key }) is .Some(i) {
+            p.opening[i].bells.push(bell)
+            return .Wait
+        }
+        p.opening.push(Opening { key: key.clone(), bells: [] })
+        .Open { only_http1: false }
+    }
+}
+
+/// Sleeps until the bell rings, and silences it.
+priv fn wait_for_bell(bell: std.os.Fd, mut w: Waiter) needs { Services } fails { Error } {
+    watch(mut w, raw_fd(bell), false)?
+    let rung = try pause(mut w, .None)
+    unwatch(mut w, raw_fd(bell))
+    let eight: [u8; 8] = [0; 8]
+    // Something else may have ended the pause, and then there is nothing to read.
+    if (try bell.read(mut eight)) is .Err(_) { return rung? }
+    rung?
+}
+
+/// Tells those who wait that the host's protocol is known.
+priv fn settle_opening(mut p: Pool, key: str) needs { Native } {
+    for o in p.opening {
+        if o.key != key { continue }
+        for b in o.bells { Native.event_raise(b) }
+    }
+    p.opening.retain { o => o.key != key }
+}
+
+/// Remembers that requests to this host need not wait for each other.
+priv fn note_host(c: Client, key: str, only_http1: bool) needs { Native } {
+    c.pool.with_mutex { mut p =>
+        let known = p.hosts.find_index({ h => h.key == key })
+        if known is .Some(i) {
+            p.hosts[i].only_http1 = p.hosts[i].only_http1 || only_http1
+        } else {
+            if p.hosts.len() >= MAX_HOSTS { p.hosts.drop_front(1) }
+            p.hosts.push(Host { key: key.clone(), only_http1 })
+        }
+        settle_opening(mut p, key)
+    }
+}
+
+/// Puts a new HTTP/2 connection where the others find it, and returns a handle on it.
+priv fn add_session(c: Client, key: str, move s: Session) -> Shared<Mutex<Session>> needs { Services } {
+    drop_idle_sessions(c)
+    let session = Shared.new_mutex(move s)
+    let mine = session.share()
+    let old: Vec<Open> = Vec.new_linear()
+    c.pool.with_mutex { mut p =>
+        p.hosts.retain { h => h.key != key }
+        if p.sessions.len_linear() >= MAX_IDLE {
+            match move try p.sessions.remove(0) { .Ok(one) => old.push_linear(move one), .Err(_) => {} }
+        }
+        p.sessions.push_linear(Open { key: key.clone(), id: std.sync.next_unique_id(), session })
+        settle_opening(mut p, key)
+    }
+    release_sessions(move old)
+    mine
+}
+
+/// Takes a connection out of the pool. Those who are still on it finish there.
+priv fn forget_session(c: Client, id: u64) needs { Services } {
+    let old: Vec<Open> = Vec.new_linear()
+    c.pool.with_mutex { mut p =>
+        for i in 0..p.sessions.len_linear() {
+            if p.sessions.view_linear()[i].id != id { continue }
+            match move try p.sessions.remove(i) { .Ok(one) => old.push_linear(move one), .Err(_) => {} }
+            break
+        }
+    }
+    release_sessions(move old)
+}
+
+/// Whether one more request can go on it. If nobody drives, the last words of the server may be unread.
+priv fn is_usable(c: Client, session: Shared<Mutex<Session>>) -> bool needs { Services } {
+    let limit = c.setup.with { s => s.pool_idle }
+    session.with_mutex { mut s =>
+        if s.driver == 0 && take_turn(mut s) { leave(mut s, 0) }
+        let is_silent = s.silent_since is .Some(t) && std.sys.Clock.now() >= t + MAX_SILENCE
+        !s.dead && !s.deaf && !is_silent && !s.engine.draining() && !is_stale(s, limit)
+    }
+}
+
+priv fn is_stale(s: Session, limit: u64) -> bool needs { std.sys.Clock } {
+    s.mail.is_empty() && std.sys.Clock.now() >= s.since + limit
+}
+
+/// Lets go of HTTP/2 connections that nobody has used for too long.
+priv fn drop_idle_sessions(c: Client) needs { Services } {
+    let limit = c.setup.with { s => s.pool_idle }
+    let old: Vec<Open> = Vec.new_linear()
+    c.pool.with_mutex { mut p =>
+        let i: u64 = 0
+        while i < p.sessions.len_linear() {
+            // Whoever holds this lock uses the connection. Waiting for it here would keep the pool locked.
+            let stale = p.sessions.view_linear()[i].session.try_with_mutex { mut s => s.dead || is_stale(s, limit) }
+            if !(stale ?? false) {
+                i += 1
+                continue
+            }
+            match move try p.sessions.remove(i) { .Ok(one) => old.push_linear(move one), .Err(_) => break }
+        }
+    }
+    release_sessions(move old)
+}
+
 /// Opens a connection that reaches the server of `url`, through the proxy if there is one, and with TLS if
 /// the URL asks for it.
-priv fn connect(c: Client, url: std.url.Url, proxy: Option<Proxy>, mut w: Waiter) -> Conn needs { Services, Resolver } fails { Error } {
+priv fn connect(c: Client, url: std.url.Url, proxy: Option<Proxy>, alpn: [u8], mut w: Waiter) -> Conn needs { Services, Resolver } fails { Error } {
     let (tls, keepalive, no_roots) = c.setup.with { s => (s.tls, s.keepalive, s.no_roots.clone()) }
     let host = bare_host(url.host)
     let conn = match proxy {
@@ -80,7 +301,7 @@ priv fn connect(c: Client, url: std.url.Url, proxy: Option<Proxy>, mut w: Waiter
         .None => new_conn(dial(resolve(host, mut w)?, port_of(url), keepalive, mut w)?)
     }
     if url.scheme != "https" { return conn }
-    match try start_tls(mut conn, tls, host, ALPN, mut w) {
+    match try start_tls(mut conn, tls, host, alpn, mut w) {
         .Ok(_) => conn
         .Err(e) => {
             close_conn(move conn)
@@ -130,7 +351,7 @@ priv fn agree_with(p: Proxy, target: Target, url: std.url.Url, tls: u64, mut con
     let port = port_of(url)
     match p.scheme {
         .Http | .Https => {
-            if p.scheme is .Https && (try start_tls(mut conn, tls, p.host, ALPN, mut w)) is .Err(e) {
+            if p.scheme is .Https && (try start_tls(mut conn, tls, p.host, ALPN_HTTP1, mut w)) is .Err(e) {
                 fail while_doing("the https proxy", e)
             }
             if url.scheme == "https" { open_tunnel(mut conn, "${url.host}:$port", p.login, mut w)? }

@@ -1,7 +1,8 @@
 /// Requests, and the exact bytes they become.
 ///
-/// `Host` comes first, as RFC 9110 advises, then `Connection` and `Content-Length`, as Chrome writes them,
-/// then the caller's own headers in their order.
+/// In HTTP/1.1 `Host` comes first, as RFC 9110 advises, then `Connection`. HTTP/2 has the method, the
+/// authority, the scheme and the path instead, in Chrome's order. Then both have `Content-Length` and the
+/// caller's own headers in their order.
 namespace wire
 
 pub struct Request {
@@ -102,25 +103,48 @@ priv fn build_head(req: Request, proxy: Option<Proxy>) -> Vec<u8> {
     let h = req.headers.clone()
     push_first(mut head, mut h, "Host", authority(url))
     push_first(mut head, mut h, "Connection", "keep-alive")
-    h.remove("content-length")
-    h.remove("transfer-encoding")
+    if proxy is .Some(p) && p.login is .Some((user, password)) {
+        push_first(mut head, mut h, "Proxy-Authorization", basic_auth(user, password))
+    }
+    each_field(req, h) { name, value => push_line(mut head, name, value) }
+    head.push_str("\r\n")
+    head
+}
+
+/// The fields of an HTTP/2 request. Names are in lower case there, and what concerns one connection only is
+/// not allowed.
+priv fn h2_fields(req: Request) -> Vec<h2.H2Field> {
+    let h = req.headers.clone()
+    let url = req.url
+    let path = match url.query { .Some(q) => "${url.path}?$q", .None => url.path.clone() }
+    let fields: Vec<h2.H2Field> = [
+        h2.H2Field.new(":method", req.method), h2.H2Field.new(":authority", h.get("host") ?? authority(url)),
+        h2.H2Field.new(":scheme", url.scheme), h2.H2Field.new(":path", path),
+    ]
+    for name in ["host", "connection", "keep-alive", "proxy-connection", "upgrade", "http2-settings"] { h.remove(name) }
+    if !std.text.eq_ignore_ascii_case(h.get("te") ?? "", "trailers") { h.remove("te") }
+    each_field(req, h) { name, value =>
+        fields.push(h2.H2Field.new(std.text.ascii_lower_str(name), std.bytes.trim_ascii(value)))
+    }
+    fields
+}
+
+/// Visits what every version of HTTP sends, in this order. `h` is what is left of the caller's headers.
+priv fn each_field(req: Request, h: Headers, visit: (str, [u8]) -> ()) {
     let len = req.body.len()
     // Servers may wait for a body after these methods, so they are told that none comes.
     if len > 0 || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
-        push_line(mut head, "Content-Length", std.bytes.of_str("$len"))
+        visit("Content-Length", std.bytes.of_str("$len"))
     }
-    if proxy is .Some(p) && p.scheme is .Http | .Https && p.login is .Some((user, password)) {
-        push_first(mut head, mut h, "Proxy-Authorization", basic_auth(user, password))
+    for f in h.fields {
+        let framing = std.text.eq_ignore_ascii_case(f.name, "content-length") || std.text.eq_ignore_ascii_case(f.name, "transfer-encoding")
+        if !framing { visit(f.name, f.value) }
     }
-    h.for_each { name, value => push_line(mut head, name, value) }
-    if !h.contains("accept") { push_line(mut head, "Accept", b"*/*") }
+    if !h.contains("accept") { visit("Accept", b"*/*") }
     if !h.contains("accept-encoding") {
         // A part of a compressed body cannot be decoded alone, so browsers ask for a plain one.
-        let offer = if h.contains("range") { "identity" } else { ACCEPT_ENCODING }
-        push_line(mut head, "Accept-Encoding", std.bytes.of_str(offer))
+        visit("Accept-Encoding", std.bytes.of_str(if h.contains("range") { "identity" } else { ACCEPT_ENCODING }))
     }
-    head.push_str("\r\n")
-    head
 }
 
 /// Writes the caller's fields named `name` now, or else one with the value `usual`.

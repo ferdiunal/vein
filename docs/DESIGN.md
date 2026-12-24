@@ -30,7 +30,7 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/brotli` | Blood's own Brotli decoder, plus output for streams that were cut off | done |
 | `pkg/h2` | HTTP/2 without sockets, from Blood's own `http` package | done |
 | `pkg/net` | Cookies, `robots.txt`, blocklists, public suffixes | done |
-| `pkg/wire` | Connections: DNS, TLS, proxies, HTTP/1.1, decompression | done; HTTP/2 next |
+| `pkg/wire` | Connections: DNS, TLS, proxies, HTTP/1.1, HTTP/2, decompression | done |
 | `pkg/net` client | Requests as a browser makes them: redirects, cookies, CORS, cache | next |
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
@@ -51,10 +51,22 @@ decodes gzip, deflate, Brotli and Zstandard. `pkg/h2` does the HTTP/2 work on pl
 proxies and address checks stay in one place. In a trial against Node's server, 25 requests shared one
 connection, and 20 answers that each took 300 ms arrived in 311 ms.
 
+- **Sharing an HTTP/2 connection.** There is no thread for it. One of the waiting requests reads and writes
+  for all of them, the others sleep, and when it leaves, the next one takes over. If a request times out and
+  nothing came from the server since it went out, the server gets a PING. Without any sign of life for a
+  second, new requests open a new connection.
+- **Odd HTTP/2 answers.** Some servers pass on headers of HTTP/1.1 such as `connection`, or send a wrong
+  `content-length`. The RFC wants such an answer to fail. Browsers show the page, and so does Vein.
+
 - **Connecting.** It races IPv6 and IPv4 (RFC 8305), so a broken IPv6 route costs a fraction of a second.
 - **Retrying.** Only requests that can be repeated safely are sent again: `GET`, `HEAD` and `OPTIONS`
   without a body, at most twice more, after a failed connection, a reset before the first response byte,
   or status 502, 503 or 504. `Retry-After` counts, and the deadline of the request covers all tries.
+  A request that an HTTP/2 server says it did not process goes out again whatever its method. If the
+  connection just closes, a `POST` does not, because the server may have acted on it. This is stricter than
+  browsers: Chrome sends it twice, and so does Firefox over HTTP/1.1 but not over HTTP/2.
+- **Looking names up.** The system's resolver cannot be interrupted, so it runs on threads, 64 for names
+  that somebody waits for and 256 with those that were given up. An IP address never waits for them.
 - **Limits.** The caller sets one deadline and one limit on the decoded body. What arrived before a
   timeout stays available, so a slow page can still be shown in part.
 
@@ -144,9 +156,9 @@ catches its own stack overflow. It needs a deadline on the whole process.
 - **Selectors.** Nested `:is()` with descendant combinators, and `:has()` with several `~`, grow quickly
   with depth or with the number of siblings. Firefox grows the same way.
 
-- **Brotli and deflate.** Their decoders take a whole body at once and cannot be stopped halfway. A body
-  that was made to be slow can outlast the deadline by about a second and a half. At most 16 MiB of
-  compressed data is accepted for them. gzip and Zstandard are decoded as they come.
+- **Brotli.** The tables at the start of a block are read again from their beginning when they arrive in
+  parts. Long ones are tried again only once an eighth more has come, so the last bytes of a block can wait
+  for the next ones. All encodings are decoded as they come, and the deadline stops them.
 
 The deadline on the whole process has to cover the first two.
 
@@ -154,7 +166,7 @@ The deadline on the whole process has to cover the first two.
 
 ```sh
 export PATH="$PWD/.toolchain/blood-0.0.22:$PATH"
-blood check && blood test && blood lint
+blood check && blood test && blood lint       # the tests of pkg/wire need node, python3 and cc
 blood build e2e.main --release -o out/e2e && pkg/e2e/run.sh out/e2e 12 1 4 16
 blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein
 ```

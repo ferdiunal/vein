@@ -13,9 +13,8 @@ pub struct Cancel {
 }
 
 pub fn Cancel.new() -> Cancel needs { Native } fails { Error } {
-    let event = Native.event_new()
-    if event < 0 { fail error(.Invalid, "no file descriptor is left") }
-    Cancel { raised: Shared.new_atomic(false), event: Shared.new(std.os.from_raw(event)) }
+    let event = new_bell()?
+    Cancel { raised: Shared.new_atomic(false), event: Shared.new(move event) }
 }
 
 /// Another handle, for another task.
@@ -33,6 +32,13 @@ pub fn Cancel.close(move c: Cancel) needs { std.sys.Net } {
     let Cancel { raised, event } = c
     Shared.release_atomic(move raised)
     Shared.release_with(move event) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// An event that wakes one task.
+priv fn new_bell() -> std.os.Fd needs { Native } fails { Error } {
+    let event = Native.event_new()
+    if event < 0 { fail error(.Invalid, "no file descriptor is left") }
+    std.os.from_raw(event)
 }
 
 /// The time a request has left, and whether it may go on. A [[Resolver]] hands it to [[lookup]].
