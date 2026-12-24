@@ -43,10 +43,18 @@ pub fn Session.new(options: Options) -> Session needs { std.sys.Random } fails {
     Session { options: Options { max_body: MAX_PAGE, ..options.clone() }, trail: Trail { jar: net.CookieJar.new()? } }
 }
 
+priv fn allows_tool(o: Options, name: str) -> bool {
+    match name {
+        "browser_get_cookies" | "browser_set_cookie" | "browser_clear_cookies" => !o.no_cookies
+        _ => true
+    }
+}
+
 /// Runs the tool `name` with a JSON object of arguments.
 pub fn Session.run(mut s: Session, name: str, arguments: str) -> str
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
     fails { ToolError } {
+    if !allows_tool(s.options, name) { fail ToolError { message: "cookies are disabled" } }
     let args = Arguments { json: arguments.clone() }
     match name {
         "browser_navigate" => s.navigate(args.text("url")?)?

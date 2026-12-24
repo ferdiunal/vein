@@ -105,7 +105,10 @@ priv fn follow(client: wire.Client, mut v: Visit, mut trail: Trail, start: std.u
         count += 1
         let next = try url.resolve(location)
         let .Ok(to) = next else { fail VisitError { message: "a redirect to something that is not a URL: $location" } }
-        if origin(to) != origin(url) { sends_credentials = false }
+        if origin(to) != origin(url) {
+            if v.options.same_origin_redirects { fail VisitError { message: "--same-origin-redirects refused a redirect to another origin" } }
+            sends_credentials = false
+        }
         url = to.clone()
     }
 }
@@ -130,7 +133,7 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
     if now >= v.deadline { fail VisitError { message: "no answer within ${v.options.timeout_s} seconds" } }
     request.timeout = .Some(std.time.Duration { ns: (v.deadline - now).to_i64() })
     request.max_body = max_body
-    let cookies = trail.jar.get_cookie_header(url)
+    let cookies = if v.options.no_cookies { "" } else { trail.jar.get_cookie_header(url) }
     let added = try {
         if v.options.browser_headers {
             browser_headers(mut request.headers, v.options.user_agent)?
@@ -141,6 +144,7 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
         request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
         if cookies != "" { request.headers.insert("Cookie", cookies)? }
         for (name, value) in v.options.headers {
+            if v.options.no_cookies && name.eq_ignore_ascii_case("Cookie") { continue }
             if sends_credentials || !is_credential(name) { request.headers.insert(name, value)? }
         }
     }
@@ -153,7 +157,9 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
         }
         .Ok(answer) => {
             defer wire.Response.close(move answer)
-            for value in answer.headers.values("set-cookie") { trail.jar.set_cookie(std.text.from_utf8_lossy(value), url) }
+            if !v.options.no_cookies {
+                for value in answer.headers.values("set-cookie") { trail.jar.set_cookie(std.text.from_utf8_lossy(value), url) }
+            }
             let page = Page { url: url.clone(), status: answer.status, content_type: answer.headers.get("content-type") }
             let is_redirect = match answer.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
             if is_redirect && answer.headers.get("location") is .Some(to) {

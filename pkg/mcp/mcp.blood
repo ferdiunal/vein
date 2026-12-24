@@ -19,8 +19,9 @@ priv const METHOD_NOT_FOUND: i64 = -32601
 priv const INVALID_PARAMS: i64 = -32602
 priv const UNSUPPORTED_VERSION: i64 = -32022
 
-/// The tools depend on the program only, so a client may keep the list for an hour.
+/// Discovery describes the program. The available tools can depend on its startup options.
 priv const FRESHNESS: str = "\"ttlMs\":3600000,\"cacheScope\":\"public\""
+priv const TOOL_FRESHNESS: str = "\"ttlMs\":0,\"cacheScope\":\"private\""
 
 pub struct Tool {
     pub name: str
@@ -152,7 +153,7 @@ priv fn Server.request(mut s: Server, id: str, method: str, root: std.json.Curso
         }
         "tools/list" => {
             let body = "\"tools\":[${s.listed_tools()}]"
-            if is_modern { body.push(",$FRESHNESS") }
+            if is_modern { body.push(",$TOOL_FRESHNESS") }
             .Reply(s.result(id, body, is_modern))
         }
         "tools/call" => {

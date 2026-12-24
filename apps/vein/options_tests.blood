@@ -60,7 +60,7 @@ test "each command takes one format and fetch takes one browser mode" {
 }
 
 test "browser rendering never overrides the requested network policy" {
-    for flag in ["--obey-robots", "--allow-private-network", "--browser-headers", "--user-agent", "--proxy", "--header"] {
+    for flag in ["--obey-robots", "--allow-private-network", "--browser-headers", "--user-agent", "--proxy", "--header", "--no-cookies", "--same-origin-redirects"] {
         let args: Vec<str> = ["fetch", "example.com", "--markdown", flag.clone()]
         if flag == "--user-agent" { args.push(AGENT.clone()) }
         if flag == "--proxy" { args.push("https://proxy.example") }
@@ -87,7 +87,7 @@ test "parse needs a document URL and only accepts output options" {
     for bad in ["file:///tmp/page", "ftp://example.com", "mailto:a@example.com", "https://[bad", "http://", "/page.html"] {
         assert refusal(["parse", bad.clone()]) == "parse needs an http or https URL"
     }
-    for flag in ["--browser", "--no-browser", "--show-browser", "--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
+    for flag in ["--browser", "--no-browser", "--show-browser", "--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v", "--no-cookies", "--same-origin-redirects"] {
         assert refusal(["parse", "example.com", flag.clone()]) == "$flag is only for fetch"
     }
 }
@@ -142,6 +142,28 @@ test "mcp takes the options of requests, without headers and output" {
     assert refusal(["mcp", "example.com"]) == "mcp takes no URL. Its client asks for pages"
     for flag in ["--header", "--dump", "--select", "--require", "--output", "-o", "--json", "--markdown", "--browser", "--no-browser", "--show-browser"] { assert refusal(["mcp", flag.clone(), "x"]) == "$flag is not for mcp" }
     assert refusal(["mcp", "--http"]) == "unknown option: --http"
+}
+
+test "cookie and redirect restrictions are independent and opt in" {
+    let .Mcp(defaults) = parse_command(["mcp"])? else { assert false; return }
+    assert !defaults.no_cookies && !defaults.same_origin_redirects
+    let .Mcp(o) = parse_command(["mcp", "--no-cookies", "--same-origin-redirects"])? else { assert false; return }
+    assert o.no_cookies && o.same_origin_redirects
+    let .Fetch(a) = parse_command(["fetch", "a", "--no-cookies", "--header", "Accept: text/html"])? else { assert false; return }
+    assert a.no_cookies && !a.same_origin_redirects
+    let .Fetch(b) = parse_command(["fetch", "a", "--same-origin-redirects"])? else { assert false; return }
+    assert !b.no_cookies && b.same_origin_redirects
+    let conflict = "--no-cookies cannot be used with a Cookie header"
+    assert refusal(["fetch", "a", "--no-cookies", "--header", "cOoKiE: a=b"]) == conflict
+    assert refusal(["fetch", "a", "--header", "Cookie: a=b", "--no-cookies"]) == conflict
+}
+
+test "redirect origins use scheme, host and effective port" {
+    let first = origin(std.url.parse("https://example.org/a")?)
+    assert first == origin(std.url.parse("https://example.org:443/b")?)
+    for url in ["http://example.org:443/a", "https://other.example.org/a", "https://example.org:444/a"] {
+        assert first != origin(std.url.parse(url)?)
+    }
 }
 
 test "help and version win over everything else" {

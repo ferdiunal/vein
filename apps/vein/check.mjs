@@ -277,6 +277,19 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
   same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.5.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
   same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
+  r = await open('/one', '--dump', 'text', '--no-cookies', '--same-origin-redirects', '--header', 'X-Test: yes')
+  same('same-origin redirects without cookies', r.out.split('\n')[0], 'cookie: undefined')
+  has('same-origin custom header', r.out, 'x: yes\n')
+  hits = []
+  r = await open('/there-and-back', '--same-origin-redirects')
+  same('a different port ends the visit', `${r.code} ${r.out}${r.err}`, '1 vein: --same-origin-redirects refused a redirect to another origin\n')
+  same('no request to the second origin', hits.join(), '/there-and-back')
+  const savedRobots = site['/robots.txt']
+  site['/robots.txt'] = () => to(`${origin(elsewhere)}/rules`)
+  hits = []
+  r = await open('/', '--obey-robots', '--same-origin-redirects')
+  site['/robots.txt'] = savedRobots
+  same('the same rule for robots.txt', `${r.code} ${hits}`, '1 /robots.txt')
   const secrets = ['--header', 'Authorization: Bearer key', '--header', 'proxy-authorization: Basic key', '--header', 'COOKIE: id=key', '--header', 'X-Test: yes']
   for (const [path, reached] of [
     ['/near', 'Bearer key Basic key id=key yes'],

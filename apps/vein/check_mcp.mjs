@@ -21,6 +21,7 @@ const site = {
     <form action=/find><label>Aranan <input name=q required></label><button>Bul</button></form>`),
   '/b?q=1': (r) => page(`<title>B</title><p>cookie: ${r.headers.cookie ?? 'none'}</p>`, { 'set-cookie': 'seen=1' }),
   '/moved': () => [302, { location: '/b?q=1' }, ''],
+  '/away': () => [302, { location: `http://localhost:${server.address().port}/` }, ''],
   '/data': () => [200, { 'content-type': 'application/json' }, '{"a":"ş"}'],
   '/image': () => [200, { 'content-type': 'image/png' }, 'x'],
   '/app': () => page('<title>App</title><div id=root></div><script>render()</script>'),
@@ -191,6 +192,24 @@ Merhaba dünya\n\nİstanbul ve istanbul\n\nİkinciagainOutTop\n\nbir\niki\n\nAra
   has('--verbose goes to standard error', errors(), `vein: 200 ${base}/\n`)
 }
 
+async function checkPrivacy(base) {
+  const { call, ask, child, closed } = start('--allow-private-network', '--no-cookies', '--same-origin-redirects')
+  const { result } = await ask('tools/list', { _meta: meta })
+  same('the list depends on startup options', `${result.cacheScope} ${result.ttlMs}`, 'private 0')
+  same('all other tools remain', result.tools.length, 19)
+  for (const name of ['browser_get_cookies', 'browser_set_cookie', 'browser_clear_cookies']) {
+    same(`${name} is not listed`, result.tools.some(t => t.name === name), false)
+    same(`${name} is not callable`, await call(name), `-32602 Unknown tool: ${name}`)
+  }
+  await call('browser_navigate', { url: base + '/moved' })
+  same('same-origin navigation', await call('browser_reload'), `Reloaded ${base}/b?q=1 "B"`)
+  same('no cookie on reload', await call('browser_extract', { schema: { p: 'p' } }), '{"p":"cookie: none"}')
+  same('cross-origin redirect', await call('browser_navigate', { url: base + '/away' }), 'Error: --same-origin-redirects refused a redirect to another origin')
+  same('kept the previous page', await call('browser_extract', { schema: { title: 'title' } }), '{"title":"B"}')
+  child.stdin.end()
+  same('restricted session closed', await closed, 0)
+}
+
 async function checkProtocol(base) {
   const now = start()
   let r = (await now.ask('server/discover', { _meta: meta })).result
@@ -228,6 +247,7 @@ async function checkProtocol(base) {
 server.listen(0, '127.0.0.1', async () => {
   const base = `http://127.0.0.1:${server.address().port}`
   await checkTools(base)
+  await checkPrivacy(base)
   await checkCopies(base)
   await checkProtocol(base)
   console.log(failed ? `${failed} checks failed` : 'every check passed')

@@ -34,7 +34,7 @@ test "discovery names the version, the server and what it can do" {
 test "a client of 2026 needs no handshake" {
     let s = server()
     let list = said(mut s, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{$META}}")
-    assert list == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"tools\":[{\"name\":\"echo\",\"description\":\"Repeats\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"reset\",\"description\":\"Forgets\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":false}}],\"ttlMs\":3600000,\"cacheScope\":\"public\",$INFO}}"
+    assert list == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"tools\":[{\"name\":\"echo\",\"description\":\"Repeats\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"reset\",\"description\":\"Forgets\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":false}}],\"ttlMs\":0,\"cacheScope\":\"private\",$INFO}}"
     assert said(mut s, "{\"id\":8,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\",\"arguments\":{\"a\": [1]}}}") == "call echo {\"a\": [1]}"
     assert said(mut s, "{\"id\":8,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\"}}") == "call echo {}"
 }
