@@ -81,7 +81,7 @@ priv fn title_of(t: dom.DomTree) -> str {
     let .Ok(found) = try selectors.query_selector_all(t, "title") else { return "" }
     for id in found {
         // An SVG picture has titles too.
-        if t.node(id) is .Some(node) && node.is_html("title") { return one_line(t.text_content(id)) }
+        if t.node(id) is .Some(node) && node.is_html("title") { return single_line(t.text_content(id)) }
     }
     ""
 }
@@ -197,14 +197,14 @@ priv fn name_of(d: Document, c: Control) -> str {
             if text != "" { return text }
         }
     }
-    let own = one_line(attribute(node, "aria-label"))
+    let own = single_line(attribute(node, "aria-label"))
     if own != "" { return own }
     let tag: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
     let is_field = tag == "input" || tag == "select" || tag == "textarea"
     if tag == "input" {
         let fallback = match input_type(node) { "submit" => "Submit", "reset" => "Reset", "button" => "", "image" => attribute(node, "alt"), _ => "-" }
         if fallback != "-" {
-            let value = one_line(attribute(node, "value"))
+            let value = single_line(attribute(node, "value"))
             return if value != "" { value } else { fallback }
         }
     }
@@ -217,13 +217,13 @@ priv fn name_of(d: Document, c: Control) -> str {
             let text = name_below(t, label)
             if text != "" { return text }
         }
-        let hint = one_line(attribute(node, "placeholder"))
+        let hint = single_line(attribute(node, "placeholder"))
         if hint != "" { return hint }
     } else {
         let text = name_below(t, c.id)
         if text != "" { return text }
     }
-    one_line(attribute(node, "title"))
+    single_line(attribute(node, "title"))
 }
 
 /// What a field holds. A password stays out.
@@ -240,7 +240,7 @@ priv fn value_of(t: dom.DomTree, id: dom.NodeId) -> str {
 
 priv fn option_value(t: dom.DomTree, id: dom.NodeId) -> str {
     let .Some(node) = t.node(id) else { return "" }
-    match node.get_attribute("value") { .Some(v) => v.to_owned(), .None => one_line(t.text_content(id)) }
+    match node.get_attribute("value") { .Some(v) => v.to_owned(), .None => single_line(t.text_content(id)) }
 }
 
 priv fn has_attribute(t: dom.DomTree, id: dom.NodeId, name: str) -> bool {
@@ -258,7 +258,7 @@ pub fn Document.describe(d: Document, at: u64) -> str {
     for name in ["type", "name"] {
         if node.get_attribute(name) is .Some(v) { out.push(" $name=${quoted(first_chars(v.to_owned(), MAX_NAME))}") }
     }
-    let value = one_line(first_chars(value_of(d.tree, c.id), 4 * MAX_NAME))
+    let value = single_line(first_chars(value_of(d.tree, c.id), 4 * MAX_NAME))
     if value != "" { out.push(" value=${quoted(first_chars(value, MAX_NAME))}") }
     if is_tickable(node) { out.push(" checked=${node.get_attribute("checked") is .Some(_)}") }
     for name in ["disabled", "required"] { if node.get_attribute(name) is .Some(_) { out.push(" $name=true") } }
@@ -314,7 +314,7 @@ pub fn Document.forms(mut d: Document) -> str {
         let .Some(node) = d.tree.node(form) else { continue }
         // Without an action, a form goes to the page itself and not to the `<base>`.
         let target = attribute(node, "action").trim()
-        let from = if target == "" { d.url.clone() } else { base_of(d.tree, d.url) }
+        let from = if target == "" { d.url.clone() } else { document_base(d.tree, d.url) }
         let action: str = match try from.resolve(target) { .Ok(u) => u.text.clone(), .Err(_) => "" }
         let method: str = if attribute(node, "method").trim().eq_ignore_ascii_case("post") { "post" } else { "get" }
         if out != "[" { out.push(",\n") }
@@ -350,18 +350,11 @@ priv fn Document.field(d: Document, id: dom.NodeId, at: Option<u64>) -> str {
         out.push(",\"options\":[")
         for i in 0..std.num.min(options.len(), MAX_OPTIONS) {
             if i > 0 { out.push(",") }
-            out.push("{\"value\":${quoted(first_chars(option_value(t, options[i]), MAX_VALUE))},\"text\":${quoted(first_chars(one_line(t.text_content(options[i])), MAX_NAME))}}")
+            out.push("{\"value\":${quoted(first_chars(option_value(t, options[i]), MAX_VALUE))},\"text\":${quoted(first_chars(single_line(t.text_content(options[i])), MAX_NAME))}}")
         }
         out.push("]")
         if options.len() > MAX_OPTIONS { out.push(",\"more_options\":${options.len() - MAX_OPTIONS}") }
     }
     out.push("}")
     out
-}
-
-/// What relative links on the page start from: its first `<base href>`, or its own address.
-priv fn base_of(t: dom.DomTree, address: std.url.Url) -> std.url.Url {
-    let .Ok(.Some(id)) = try selectors.query_selector(t, "base[href]") else { return address.clone() }
-    let .Ok(base) = try address.resolve(href_of(t, id)) else { return address.clone() }
-    if base.text.len() > MAX_ADDRESS { address.clone() } else { base.clone() }
 }

@@ -144,15 +144,15 @@ pub struct Decoder {
     pub dist: [u64; 4]
     pub p1: u8
     pub p2: u8
-    /// Keep what was decoded before a failure. See [[decompress_prefix]].
-    pub keeps_prefix: bool
+    /// More input may come, so running out of it is no error. See [[Stream]].
+    pub streams: bool
     /// How many literals of a run were decoded when the run failed.
     pub cut_run: u64
 }
 
 /// A decoder over a stream that starts writing at byte `base` of its output buffer.
 pub fn Decoder.new(max_out: u64, base: u64) -> Decoder {
-    Decoder { bits: Bits.empty(), window: 0, max_out: max_out, base: base, dist: [4, 11, 15, 16], p1: 0, p2: 0, keeps_prefix: false, cut_run: 0 }
+    Decoder { bits: Bits.empty(), window: 0, max_out: max_out, base: base, dist: [4, 11, 15, 16], p1: 0, p2: 0, streams: false, cut_run: 0 }
 }
 
 @inline
@@ -187,9 +187,15 @@ priv fn read_wbits(input: [u8], mut d: Decoder) -> u64 fails { Error } {
     17
 }
 
-/// A metadata meta-block: a reserved zero bit, a byte-count length, aligned padding, then the
-/// metadata bytes which this decoder skips.
+/// A metadata meta-block: its header, then the metadata bytes, which this decoder skips.
 priv fn read_metadata(input: [u8], mut d: Decoder) -> u64 fails { Error } {
+    let total: u64 = read_metadata_length(input, mut d)?
+    skip_bytes(input, mut d.bits, total)?
+    total
+}
+
+/// The header of a metadata meta-block: a reserved zero bit, a byte-count length and aligned padding.
+priv fn read_metadata_length(input: [u8], mut d: Decoder) -> u64 fails { Error } {
     if take(input, mut d.bits, 1)? != 0 { fail Error.InvalidStream }
     let nbytes: u64 = take(input, mut d.bits, 2)?
     let length: u64 = 0
@@ -199,9 +205,7 @@ priv fn read_metadata(input: [u8], mut d: Decoder) -> u64 fails { Error } {
         length |= b << (i * 8)
     }
     align_checked(input, mut d.bits)?
-    let total: u64 = if nbytes > 0 { length + 1 } else { 0 }
-    skip_bytes(input, mut d.bits, total)?
-    total
+    if nbytes > 0 { length + 1 } else { 0 }
 }
 
 /// An uncompressed meta-block: aligned zeros, then MLEN literal bytes.
@@ -217,13 +221,7 @@ priv fn read_uncompressed(input: [u8], mut d: Decoder, mut out: buf<u8>, len: u6
         left -= 1
     }
     let avail: u64 = if d.bits.at < input.len { input.len - d.bits.at } else { 0 }
-    if avail < left {
-        if d.keeps_prefix && avail > 0 {
-            out.reserve(avail)
-            out.copy_from_slice(out.len(), input, d.bits.at, avail)
-        }
-        fail Error.Truncated
-    }
+    if avail < left { fail Error.Truncated }
     if left > 0 {
         out.reserve(left)
         out.copy_from_slice(out.len(), input, d.bits.at, left)

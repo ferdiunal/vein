@@ -9,10 +9,13 @@ pub fn main() -> u8 {
             .Ok(.Help) => print(USAGE)
             .Ok(.Version) => print("vein $VERSION\n")
             .Ok(.Parse { options, base }) => parse_stdin(options, base)
-            .Ok(.Fetch(o)) => if looks_up_any(o) {
-                provide { wire.Services, wire.Resolver.System } { fetch(o) }
-            } else {
-                provide { wire.Services, Guarded } { fetch(o) }
+            .Ok(.Fetch(o)) => {
+                if use_browser(o) { return browser_fetch(o) }
+                if looks_up_any(o) {
+                    provide { wire.Services, wire.Resolver.System } { fetch(o) }
+                } else {
+                    provide { wire.Services, Guarded } { fetch(o) }
+                }
             }
             .Ok(.Mcp(o)) => if looks_up_any(o) {
                 provide { wire.Services, wire.Resolver.System } { serve(o) }
@@ -59,10 +62,15 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if o.dump is .Json | .Markdown {
+        if page.status >= 400 { return report("the server answered ${page.status}") }
+        if page.broken is .Some(why) { return report("the page is not complete: $why") }
+    }
     if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
     if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
     try {
-        let text = render(page, o)?
+        let Rendered { text, warning } = render(page, o)?
+        if warning is .Some(w) { std.sys.Stdio.eprintln("vein: $w") }
         match o.output { .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?, .None => std.sys.Stdio.write_out(text)? }
         if page.broken is .None { 0 } else { 1 }
     } catch {
@@ -72,12 +80,26 @@ priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs }
     }
 }
 
+priv struct Rendered {
+    text: str
+    warning: Option<str> = .None
+}
+
 /// What to print of a page.
-priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, VisitError } {
+priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorError, VisitError } {
+    if o.dump is .Json && !page.url.userinfo.is_empty() {
+        fail VisitError { message: "JSON output needs a URL without credentials" }
+    }
     // A browser shows anything else than HTML as it is.
     if !is_html(page.content_type) {
         if o.require is .Some(_) { fail VisitError { message: "--require needs an HTML page" } }
-        return encoding.decode_non_html(page.body, page.content_type)
+        let raw = encoding.decode_non_html(page.body, page.content_type)
+        if o.dump is .Json {
+            if (try std.json.Value.parse(raw)) is .Ok(_) { return Rendered { text: "$raw\n" } }
+            let data = DocumentText { title: "", text: raw }
+            return Rendered { text: json_line(data) }
+        }
+        return Rendered { text: raw }
     }
     let t = html.parse_html(encoding.decode_response(page.body, page.content_type))
     if o.require is .Some(css) {
@@ -88,17 +110,39 @@ priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, V
         }
     }
     let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
+    let base = if o.dump is .Links | .Markdown | .Json { document_base(t, page.url) } else { page.url.clone() }
+    if o.dump is .Json | .Markdown {
+        let expected = checked_sku(t, page.url.path)?
+        // The whole page as JSON may still be of use. As Markdown, a verification page could pass for the item.
+        let warning: Option<str> = .None
+        if !item_code(page.url.path).is_empty() && !shows_item(t, expected, base) {
+            if o.dump is .Markdown { fail VisitError { message: "no item in the response. Verification may be required" } }
+            warning = .Some("the page does not show the item from its address. Verification may be required")
+        }
+        if o.dump is .Json || o.select is .None {
+            let data = page_data(t, roots, page.url.text, base, o.dump is .Json)
+            if o.select is .None && page_offer(t, expected, data.jsonld)? is .Some(item) {
+                if o.dump is .Markdown { return Rendered { text: offer_markdown(item) } }
+                return Rendered { text: json_line(OfferPage { offer: item.clone(), data }), warning }
+            }
+            if o.dump is .Json {
+                return Rendered { text: json_line(OrdinaryPage { title: first_text(t, "title"), data }), warning }
+            }
+        }
+    }
     let out: str = ""
     for id in roots {
         match o.dump {
             .Html => out.push(if o.select is .Some(_) { t.outer_html(id) } else { t.inner_html(id) })
             .Text => out.push(visible_text(t, id))
             .Content => out.push(t.text_content(id))
-            .Links => out.push(links_below(t, id, page.url)?)
+            .Links => out.push(links_below(t, id, base)?)
+            .Markdown => if !is_below_hidden(t, id) { out.push(markdown(t, id, base)) }
+            .Json => ()
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }
-    out
+    Rendered { text: out }
 }
 
 /// Whether to parse it. Without a type, it is HTML until something says otherwise.
@@ -110,9 +154,17 @@ priv fn is_html(content_type: Option<str>) -> bool {
 
 priv const LINK: str = "a[href], area[href]"
 
+/// What relative links on the page start from: its first `<base href>`, or its own address. A page can put a
+/// very long base in front of every link, so such a base does not count.
+priv fn document_base(t: dom.DomTree, address: std.url.Url) -> std.url.Url {
+    if (try selectors.query_selector(t, "base[href]")) is .Ok(.Some(id)) {
+        if (try address.resolve(href_of(t, id))) is .Ok(b) && b.text.len() <= MAX_ADDRESS { return b.clone() }
+    }
+    address.clone()
+}
+
 /// The targets of the links in and below `root`, one a line, in the order of the page.
-priv fn links_below(t: dom.DomTree, root: dom.NodeId, address: std.url.Url) -> str fails { selectors.SelectorError } {
-    let base = base_of(t, address)
+priv fn links_below(t: dom.DomTree, root: dom.NodeId, base: std.url.Url) -> str fails { selectors.SelectorError } {
     let out: str = ""
     let targets: Vec<dom.NodeId> = if selectors.matches_selector(t, root, LINK)? { [root] } else { [] }
     for id in selectors.query_selector_all_from(t, root, LINK)? { targets.push(id) }

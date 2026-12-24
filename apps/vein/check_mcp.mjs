@@ -92,7 +92,7 @@ ref=e1-6 button "Bul" role=button
 Merhaba dünya\n\nİstanbul ve istanbul\n\nİkinciagainOutTop\n\nbir\niki\n\nAranan\u0020Bul`)
   same('no budget', await call('browser_snapshot', { max_chars: 0 }), `URL: ${base}/\nTitle: Ana sayfa`)
   has('a small budget', await call('browser_snapshot', { max_chars: 40.0 }), '...(5 more elements: browser_interactive_elements lists them)')
-  same('markdown', await call('browser_markdown'), `# Merhaba dünya\n\nİstanbul ve istanbul\n\n[İkinci](${base}/b?q=1)[again](${base}/b?q=1)[Out](http://other.example/)Top\n\n- bir\n- iki\n\nAranan Bul`)
+  same('markdown', await call('browser_markdown'), `# Merhaba dünya\n\nİstanbul ve istanbul\n\n[İkinci](${base}/b?q=1)[again](${base}/b?q=1)[Out](http://other.example/)[Top](${base}/#top)\n\n- bir\n- iki\n\nAranan Bul`)
   same('links', await call('browser_links'), `{"text":"İkinci","href":"${base}/b?q=1"}\n{"text":"Out","href":"http://other.example/"}\n`)
   same('links inside', await call('browser_links', { internal_only: true }), `{"text":"İkinci","href":"${base}/b?q=1"}\n`)
   same('links with a limit', await call('browser_links', { limit: 1 }), `{"text":"İkinci","href":"${base}/b?q=1"}\n...(there are more links)`)

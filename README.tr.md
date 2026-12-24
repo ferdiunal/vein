@@ -6,12 +6,11 @@
 
 Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresiz (headless) bir tarayıcıdır.
 HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
-2,6 MB'lık tek bir programa derlenir.
+3,0 MB'lık tek bir programa derlenir.
 
-**Vein henüz çok genç.** 0.2 sürümü bir sayfayı indirebilir ya da kaydedilmiş HTML'i standart girdiden
-okuyabilir. HTML, metin veya bağlantı listesi yazdırır; sonucu yazmadan önce bir CSS seçicisinin sayfada
-karşılığı olup olmadığına bakabilir. JavaScript'i henüz çalıştırmaz. Bu yüzden içeriğini tarayıcıda kuran
-sayfalar büyük ölçüde boş gelebilir. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
+Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Sonucu HTML, metin, bağlantı listesi, JSON
+veya Markdown olarak standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
+yazmadan önce eşleşme arayabilirsiniz. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
 
 ```console
 $ vein fetch https://tr.wikipedia.org/wiki/Toplardamar --select '#firstHeading, .mw-heading2 h2' --dump text
@@ -27,9 +26,9 @@ indirin. OpenSSL 3 ve en az glibc 2.34 ister; yani Ubuntu 22.04, Debian 12, Fedo
 sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de gerekir.
 
 ```sh
-sha256sum -c vein-0.2.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.2.0-linux-x86_64.tar.gz
-./vein-0.2.0/vein --version
+sha256sum -c vein-0.4.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.4.0-linux-x86_64.tar.gz
+./vein-0.4.0/vein --version
 ```
 
 Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -38,6 +37,7 @@ clang ve OpenSSL 3 başlık dosyaları (`openssl-devel` veya `libssl-dev`) gerek
 ```sh
 git clone https://github.com/ferdiunal/vein && cd vein
 blood build vein.main --release -o vein
+cp apps/vein/vein-browser.py .  # isteğe bağlı, sayfayı Chrome ile açmak için
 ```
 
 ## Kullanım
@@ -57,13 +57,17 @@ Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kul
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`--dump`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile çalışır. Diğer seçenekler yalnızca `fetch`
-içindir. Sayfaya gömülü JSON-LD verisini okumak için
+`--dump`, `--json`, `--markdown`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile çalışır. Diğer
+seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okumak için
 `--select 'script[type="application/ld+json"]' --dump content` kullanın.
 
 | Seçenek | Ne yapar |
 |---|---|
 | `--dump html\|text\|content\|links` | Ayrıştırılmış HTML (varsayılan), görünen metin, DOM `textContent` veya bağlantılar |
+| `--json` | Sayfayı tek bir JSON değeri olarak yazdırır. `--dump json` ile aynıdır |
+| `--markdown` | Markdown yazdırır. `--dump markdown` ile aynıdır |
+| `--no-browser` | Yalnızca Vein'in kendi HTTP istemcisini kullanır; Chrome ve Python gerekmez |
+| `--show-browser` | JSON veya Markdown alırken doğrulamayı elle yapabilmeniz için Chrome'u gösterir |
 | `--select CSS` | Yalnızca eşleşen öğeleri yazdırır |
 | `--require CSS` | Eşleşen öğe yoksa hiçbir şey yazmadan hata verir |
 | `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
@@ -80,11 +84,59 @@ Vein başarılı olduğunda 0, hata olduğunda veya sayfa eksik geldiğinde 1, k
 HTTP durum kodu tek başına başarıyı göstermez; örneğin bir giriş sayfası da 200 döndürebilir. Beklediğiniz
 içeriğin geldiğinden emin olmak için `--require` kullanın.
 
+## JSON ve Markdown
+
+İki biçimden birini seçin. Sonuç standart çıktıya, hata iletileri standart hataya yazılır. Aşağıdaki
+örnekler doğrudan terminale yazar.
+
+```sh
+vein fetch 'https://httpbin.org/html' --json
+vein fetch 'https://httpbin.org/html' --markdown --no-browser
+vein fetch 'https://httpbin.org/html' --json --select h1 | jq '.headings'
+printf '%s\n' '<h1>İlk ışık</h1><p><a href="/more">Devamını</a> okuyun.</p>' |
+  vein parse https://example.com/ --markdown
+```
+
+HTML için `--json`; sayfanın adresini, başlığını ve okunabilir bütün metnini içeren tek bir nesne yazar.
+Metni ve listeleri eşleşen öğelerle sınırlamak için `--select` kullanın; adres ve belge başlığı yine
+gelir. Bir API'den gelen JSON yanıtı olduğu gibi aktarılır.
+
+| Alan | İçeriği |
+|---|---|
+| `url`, `title`, `text` | Sayfanın adresi, başlığı ve belge sırasıyla okunabilir metni |
+| `headings` | Her başlık için `level` ve `text` |
+| `links`, `images` | Bağlantılar `href` ve `text`, görseller `src` ve `alt` ile. Göreli adresler sayfanın temel adresine göre tamamlanır |
+| `tables` | Belge sırasıyla tablolar; her biri hücre metinlerinden oluşan satırlar içerir |
+| `meta` | Her etiketin `name` ve `content` değeri; yinelenen adlar da korunur |
+| `jsonld` | 2 MiB'a kadar her geçerli JSON-LD bloğu için bir nesne veya dizi; `@graph` girdileri korunur |
+
+Sayfanın tamamı tek bir ürünü anlatıyorsa `title` ürünün adını taşır. Nesneye `price`, `availability` ve
+`seller` da eklenir. Stok veya satıcı bilgisi yoksa değeri `null` olur. Yalnızca ürün alanlarını almak için sonucu `jq '{title, price, availability, seller}'` komutuna aktarın.
+
+Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Vein'in kendi istemcisi sunucunun
+gönderdiği HTML'i okur, stil dosyalarını ve JavaScript'i işlemez. Markdown başlıkları, listeleri,
+bağlantıları, kodu ve basit tabloları korur. Fiyatı olan bir üründe `--markdown` kısa bir özet yazar.
+Gövdenin tamamını Markdown olarak almak için `--select body` kullanın.
+
+JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein normalde HTML'i doğrudan indirir. Yolunda
+`/dp/` veya `/gp/product/` ve on karakterli bir kod bulunan HTTPS adreslerinde ise varsayılan olarak Chrome'u
+penceresiz çalıştırır. Kendi istemcisinde kalmak için `--no-browser` ekleyin; site doğrulama sayfası
+gönderirse bu kipte veri gelmeyebilir. HTTP hatalarında ve tanınan doğrulama sayfalarında Vein sonuç
+yazmaz ve sıfırdan farklı bir kodla çıkar. Böyle bir adresteki sayfa ürünü göstermiyorsa `--markdown` da hata
+verir; `--json` ise sayfayı yazar ve standart hataya bir uyarı ekler. Başka bir ürünü gösteren sayfa iki
+biçimde de hatadır.
+
+Chrome ile açmak için programın yanında `vein-browser.py`, ayrıca Google Chrome, Python 3.11+ ve Python için
+Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüstünde kendiniz tamamlamak için
+`--show-browser` kullanın. Chrome'un bağlantıları yardımcının içindeki bir vekil sunucudan geçer; o da
+yalnızca herkese açık adreslere ve 443 numaralı porta izin verir. `--obey-robots` dahil özel ağ seçenekleri
+verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
+
 ## Yapay zekâ asistanıyla kullanım
 
 `vein mcp`, Claude gibi asistanların sayfa açıp okumasını sağlar. Bunun için
 [Model Context Protocol](https://modelcontextprotocol.io) kullanır ve programı asistan kendisi başlatır.
-0.2.0 sürümünde bu komut henüz yok, bu yüzden Vein'i kaynaktan derleyin. Claude Code için:
+0.4.0 sürümünde bu komut henüz yok, bu yüzden Vein'i kaynaktan derleyin. Claude Code için:
 
 ```sh
 claude mcp add vein -- /path/to/vein mcp
@@ -115,15 +167,18 @@ kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, 
 
 ## Bilmekte fayda var
 
-- **Varsayılan kullanıcı aracısı `Vein/0.2.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+- **Varsayılan kullanıcı aracısı `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
 - **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.
   `--browser-headers` ile birlikte sayfaya hem Vein için hem de gönderilen kullanıcı aracısı için izin
   verilmiş olmalıdır.
-- **Özel ağ adresleri, siz izin vermedikçe reddedilir.** Bu, yönlendirmeden sonra ve herkese açık bir ad
+- **Vein'in kendi HTTP istemcisi, siz izin vermedikçe özel ağ adreslerini reddeder.** Bu, yönlendirmeden sonra ve herkese açık bir ad
   özel bir adresi gösterdiğinde de geçerlidir. Yani bir sayfa Vein'i modeminize veya bulut sunucunuzun
   kimlik servisine yönlendiremez. Proxy kullanırken adları proxy çözer ve bu denetim onun işidir.
+- **Kimlik bilgileri, adını verdiğiniz sitede kalır.** Yönlendirme başka bir origin'e (şema, ad ve port
+  üçlüsü) giderse Vein, `--header` ile verilen `Authorization`, `Cookie` ve `Proxy-Authorization`
+  başlıklarını göndermez. Diğer başlıklar gitmeye devam eder.
 - **Sertifikalar her zaman denetlenir.** Bunu kapatan bir seçenek yoktur.
 
 ## Neler çalışıyor
@@ -135,8 +190,7 @@ kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, 
 | Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
 | Çerezler, `robots.txt`, yönlendirmeler | Tamam |
 | Yapay zekâ asistanları için MCP sunucusu | Sayfa okumak için tamam. Tıklama ve yazma JavaScript bekliyor |
-| TLS 1.2 ve 1.3 üzerinden HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
-| HTTP/2 | Protokol hazır, TLS'e henüz bağlanmadı |
+| TLS 1.2 ve 1.3 üzerinden HTTP/2 ve HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
 | JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
 | Chrome DevTools Protokolü, ekran görüntüsü, sayfa düzeni | Planlandı |
 
@@ -151,6 +205,7 @@ blood test pkg/html apps/vein                 # bazı paketlerin testleri
 blood test                                    # hepsi; pkg/v8 için V8 başlık dosyaları gerekir
 node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
 node apps/vein/check_mcp.mjs ./vein           # aynısı, vein mcp için
+python3 apps/vein/browser_test.py ./vein      # aynısını vein-browser.py için Chrome ile yapar
 ```
 
 [docs/DESIGN.md](docs/DESIGN.md) paketleri, uydukları kuralları ve bilinen sınırları anlatır. Kapağı

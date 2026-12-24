@@ -1,9 +1,9 @@
 /// The command line.
 namespace vein
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.4.0"
 /// What a site sees by default. It says who is calling and where to read about it.
-priv const AGENT: str = "Vein/0.2.0 (+https://github.com/ferdiunal/vein)"
+priv const AGENT: str = "Vein/0.4.0 (+https://github.com/ferdiunal/vein)"
 
 priv const USAGE: str = """
 vein - written in Blood, flows like a vein
@@ -16,32 +16,43 @@ parse reads up to 100 MiB of HTML from standard input. It uses the URL for links
 mcp lets an AI client open and read pages. The client starts it and talks to it over standard input and
 output (Model Context Protocol).
 
-  --dump html|text|content|links
-                            Parsed HTML (default), visible text, all text including scripts, or links
+fetch and parse:
+  --dump html|text|content|links|json|markdown
+                            Output format. The default is parsed HTML. Content includes script text
+  --json                    Print page text, headings, links, images, tables, metadata and JSON-LD
+                            as one JSON object, including any offer (same as --dump json)
+  --markdown                Print Markdown (same as --dump markdown)
   --select CSS              Only the elements that match a selector
   --require CSS             Fail without writing output unless the page has a match
   --output FILE, -o FILE    Write to a file and not to the terminal
   --help, --version
 
 fetch only:
+  --no-browser              Use Vein's HTTP client alone
+  --show-browser            Show a browser window for JSON or Markdown
   --header "Name: value"    Send one more header. Can be repeated
 
 fetch and mcp:
   --timeout SECONDS         For everything a page takes together. Default: 30
-  --browser-headers         Send Chrome's user agent and navigation headers for this system
-  --user-agent TEXT         Say something else than Vein/0.2.0
+  --browser-headers         Send browser headers (automatic for JSON and Markdown)
+  --user-agent TEXT         Say something else than Vein/0.4.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
   --obey-robots             Do not fetch what the site's robots.txt forbids
   --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
   --verbose                 Say on standard error what happens
 
-Exit status: 0 for a complete page, whatever its HTTP status, 1 on failure (including --require),
-2 for a command line error.
+JSON and Markdown may use a headless browser for product links. Browser rendering needs
+Python 3.11+, Playwright and Chrome. Explicit header, proxy, robots and private network
+options keep the request in Vein's HTTP client.
+
+Exit status: 0 on success, 1 on failure, 2 for a command line error.
+JSON and Markdown treat HTTP errors as failures. Other formats can still print the error page.
+
 """
 
 @derive(Copy, Eq)
-pub enum Dump { Html, Text, Content, Links }
+pub enum Dump { Html, Text, Content, Links, Json, Markdown }
 
 pub struct Options {
     pub url: str = ""
@@ -53,6 +64,8 @@ pub struct Options {
     pub headers: Vec<(str, str)> = []
     pub user_agent: str = AGENT
     pub browser_headers: bool = false
+    pub no_browser: bool = false
+    pub show_browser: bool = false
     pub proxy: Option<str> = .None
     pub obey_robots: bool = false
     pub allow_private: bool = false
@@ -61,7 +74,13 @@ pub struct Options {
     pub max_body: u64 = 104_857_600
 }
 
-pub enum Command { Fetch(Options), Parse { options: Options, base: std.url.Url }, Mcp(Options), Help, Version }
+pub enum Command {
+    Fetch(Options)
+    Parse { options: Options, base: std.url.Url }
+    Mcp(Options)
+    Help
+    Version
+}
 
 /// What is wrong with the command line.
 pub struct UsageError { pub message: str }
@@ -78,6 +97,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     if !offline && !serves && command != "fetch" { fail UsageError { message: "unknown command: $command" } }
     let o = Options {}
     let explicit_agent = false
+    let explicit_format = false
     let at: u64 = 1
     while at < args.len() {
         let name: str = args[at].clone()
@@ -89,10 +109,25 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             continue
         }
         if offline && is_for_requests(name) { fail UsageError { message: "$name is only for fetch" } }
-        // A header may be a secret for one site, and a client of mcp can open any.
-        if serves && (is_for_output(name) || name == "--header") { fail UsageError { message: "$name is not for mcp" } }
+        if serves && !is_for_server(name) && (is_for_output(name) || is_for_requests(name)) { fail UsageError { message: "$name is not for mcp" } }
+        if name == "--dump" || name == "--json" || name == "--markdown" {
+            if explicit_format { fail UsageError { message: "choose one output format with --dump, --json or --markdown" } }
+            explicit_format = true
+        }
         match name {
-            "--browser-headers" => { o.browser_headers = true; continue }
+            "--json" => { o.dump = .Json; continue }
+            "--markdown" => { o.dump = .Markdown; continue }
+            "--no-browser" | "--show-browser" => {
+                if o.no_browser || o.show_browser { fail UsageError { message: "choose --no-browser or --show-browser only once" } }
+                o.no_browser = name == "--no-browser"
+                o.show_browser = name == "--show-browser"
+                continue
+            }
+            "--browser-headers" => {
+                if o.browser_headers { fail UsageError { message: "use --browser-headers only once" } }
+                o.browser_headers = true
+                continue
+            }
             "--obey-robots" => { o.obey_robots = true; continue }
             "--allow-private-network" => { o.allow_private = true; continue }
             "--verbose" | "-v" => { o.verbose = true; continue }
@@ -107,7 +142,9 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
                 "text" => .Text
                 "content" => .Content
                 "links" => .Links
-                _ => fail UsageError { message: "--dump takes html, text, content or links, not $value" }
+                "json" => .Json
+                "markdown" => .Markdown
+                _ => fail UsageError { message: "--dump takes html, text, content, links, json or markdown, not $value" }
             }
             "--select" => o.select = .Some(value)
             "--require" => o.require = .Some(value)
@@ -136,6 +173,14 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         o.url = base.text.clone()
         return .Parse { options: o, base }
     }
+    let structured = o.dump is .Json | .Markdown
+    if o.show_browser && !structured { fail UsageError { message: "--show-browser needs JSON or Markdown output" } }
+    // An external browser cannot apply Vein's request policy.
+    if explicit_agent || o.browser_headers || !o.headers.is_empty() || o.proxy is .Some(_) || o.obey_robots || o.allow_private {
+        if o.show_browser { fail UsageError { message: "--show-browser cannot use custom headers, a proxy, --obey-robots or --allow-private-network" } }
+        o.no_browser = true
+    }
+    if structured { o.browser_headers = true }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
     // --header wins, including for the agent whose robots.txt rules apply.
     for (name, value) in o.headers {
@@ -147,12 +192,17 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
 }
 
 priv fn is_for_output(name: str) -> bool {
-    match name { "--select" | "--require" | "--dump" | "--output" | "-o" => true, _ => false }
+    match name { "--select" | "--require" | "--dump" | "--json" | "--markdown" | "--output" | "-o" => true, _ => false }
+}
+
+/// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here.
+priv fn is_for_server(name: str) -> bool {
+    match name { "--header" | "--no-browser" | "--show-browser" => false, _ => is_for_requests(name) }
 }
 
 priv fn is_for_requests(name: str) -> bool {
     match name {
-        "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
+        "--no-browser" | "--show-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
             | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
         _ => false
     }

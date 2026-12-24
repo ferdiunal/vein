@@ -1,0 +1,44 @@
+/// Only the optional rendered-page path needs a helper. Native requests and offline parsing
+/// do not launch other processes.
+namespace vein
+
+priv fn use_browser(o: Options) -> bool needs { std.sys.Env } {
+    if o.no_browser || !(o.dump is .Json | .Markdown) { return false }
+    if o.show_browser { return true }
+    // Chrome never opens private addresses.
+    if ssrf.env_allows_private_network() { return false }
+    let .Ok(url) = try std.url.parse(o.url) else { return false }
+    url.scheme == "https" && !item_code(url.path).is_empty()
+}
+
+priv fn browser_fetch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Ok(url) = try std.url.parse(o.url) else { return report("invalid URL") }
+    if url.scheme != "https" || !url.userinfo.is_empty() {
+        return report("Chrome needs a public HTTPS link without credentials")
+    }
+    let executable = std.sys.Process.self_path() ?? ""
+    let directory = std.path.parent(executable) ?? ""
+    if !std.path.is_abs(directory) { return report("cannot locate the vein executable") }
+    let helper = std.path.join(directory, "vein-browser.py")
+    if !(std.sys.Fs.exists(helper) ?? false) { return report("put vein-browser.py next to vein or use --no-browser") }
+    let args: Vec<str> = ["-P", helper, url.text.clone(), "${o.timeout_s}"]
+    if o.show_browser { args.push("--show-browser") }
+    if o.verbose { std.sys.Stdio.eprintln("vein: opening ${url.text} in Chrome") }
+    // The helper keeps the time itself and says what it waited for. This limit is for a helper that hangs.
+    let cmd = std.sys.Command { args, stdout: .Capture, stderr: .Inherit, timeout_ns: (o.timeout_s + 5) * 1_000_000_000,
+        ..std.sys.command("python3") }
+    let result = match move try std.sys.Process.run_status(cmd) {
+        .Ok(r) => move r
+        .Err(e) => return report(if e.kind is .TimedOut { "the browser hangs. Try --no-browser" } else { "cannot start Python 3.11+. Try --no-browser" })
+    }
+    if !(result.status is .Code { code: 0 }) { return 1 }
+    // The first line is the final URL. Relative links in the DOM resolve against it.
+    let end = result.stdout.find_byte_in(0, result.stdout.len(), '\n')
+    if end + 1 >= result.stdout.len() { return report("the browser returned no HTML") }
+    let .Ok(final_url) = try std.url.parse(result.stdout[..end]) else { return report("invalid browser URL") }
+    if final_url.scheme != "https" || !final_url.userinfo.is_empty() { return report("the browser ended up at an address that is not public HTTPS") }
+    let code = item_code(url.path)
+    if !code.is_empty() && item_code(final_url.path) != code { return report("the page identifies a different item") }
+    output(Page { url: final_url.clone(), status: 200, content_type: .Some("text/html; charset=utf-8"),
+        body: std.bytes.of_str(result.stdout[end + 1..]) }, o)
+}

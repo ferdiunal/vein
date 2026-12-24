@@ -126,6 +126,6 @@ test "a small page cannot fill the memory" {
         let d = document_of("$page x</p>${std.text.repeat("<p>x</p>", 3_000)}")?
         assert d.broken == .Some("it has too many elements, so only the first part was read") && d.tree.len() < 1_100_000
         let base = document_of("<base href='/${std.text.repeat("a", 100_000)}/'><a href=x>l</a>")?
-        assert base_of(base.tree, base.url).text == base.url.text
+        assert document_base(base.tree, base.url).text == base.url.text
     }
 }

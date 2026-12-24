@@ -1,0 +1,522 @@
+/// HTTP/2: many requests on one connection, from several tasks.
+///
+/// Nobody owns the connection for good. Of the requests that wait on it, one at a time *drives*: it reads and
+/// writes the socket for all, puts what arrives into the mailbox of the request it belongs to, and rings that
+/// one's bell. When it has what it wanted, it leaves, and rings for another one that waits to take over. A
+/// request that does not wait never holds the others up.
+namespace wire
+
+/// One request and its answer.
+priv linear struct Http2 {
+    session: Shared<Mutex<Session>>
+    /// Which mailbox is its own.
+    seat: u64
+    /// An event that wakes the task of this request.
+    bell: std.os.Fd
+}
+
+/// A connection with everybody on it. No one keeps it locked while waiting.
+priv linear struct Session {
+    conn: Conn
+    engine: h2.H2Conn
+    mail: Vec<Mail>
+    seats: u64
+    /// The seat of the one that drives, or 0.
+    driver: u64
+    /// Some answer has arrived, so the server does speak HTTP/2 with us.
+    proven: bool
+    /// How many bytes of replies were queued since the server last had read everything.
+    replies: u64
+    /// The server stopped reading. It may still have something to say.
+    deaf: bool
+    /// It is of no use any more, because of an error or because the server closed it.
+    dead: bool
+    /// When something last came from the server.
+    read_at: u64
+    /// A request was given up, and nothing had come from the server since this time. The way to it may be cut,
+    /// and nobody would say so.
+    silent_since: Option<u64>
+    /// When the last request left.
+    since: u64
+}
+
+priv struct Mail {
+    seat: u64
+    bell: i32
+    /// Its task sleeps, or is about to.
+    waiting: bool
+    /// The number of its stream, or 0 while the server takes no more requests at once.
+    stream: u32
+    /// It may go out a second time if this connection, which had already given an answer, closes without one.
+    /// Chrome does that for every method, Firefox never does. An order placed twice is worse than an error.
+    may_repeat: bool
+    /// When it went out.
+    sent_at: u64
+    /// Something came for this request.
+    heard: bool
+    head: Option<Head>
+    /// Decrypted, but not read by the caller. The server may send no more than [[STREAM_WINDOW]] ahead.
+    data: Vec<u8>
+    ended: bool
+    failure: Option<Error>
+    /// The body of the request, sent up to `queued`.
+    upload: Vec<u8>
+    queued: u64
+}
+
+/// How far a server may run ahead of the caller, for each request. It bounds the memory that a body nobody
+/// reads can take, and at 50 ms to the server and back it still allows 20 MB/s.
+priv const STREAM_WINDOW: u32 = 1_048_576
+/// How often one turn at the socket reads or writes before it looks at the clock.
+priv const TURN_STEPS: u64 = 8
+priv const FRAME: u64 = 16_384
+
+/// Asks the server for a sign of life. The engine takes no notice of the answer, but [[take_turn]] does.
+priv const PING_FRAME: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 'v', 'e', 'i', 'n', 'p', 'i', 'n', 'g']
+/// How long a server may say nothing after a request before new ones go elsewhere. The time before the
+/// [[PING_FRAME]] counts too: one more handshake costs less than another request that waits in vain.
+priv const MAX_SILENCE: u64 = 1_000_000_000
+
+/// What a request waits for.
+priv enum Want {
+    /// A place among the requests that the server takes at once.
+    Slot { fields: Vec<h2.H2Field> }
+    Head
+    Body
+}
+
+priv enum Step {
+    Done
+    Failed { error: Error }
+    Again
+    /// Someone else drives and will ring.
+    Sleep
+    /// Wait for the socket.
+    Drive { socket: i32, writing: bool }
+}
+
+priv fn new_session(move conn: Conn) -> Session needs { Native, std.sys.Clock } {
+    let config = h2.H2Config {
+        max_header_list: MAX_HEAD_BYTES, max_header_fields: MAX_HEAD_FIELDS, initial_stream_window: STREAM_WINDOW,
+        // The engine gives this credit back as soon as something arrives. So a body that nobody reads uses
+        // up the credit of its own stream, and not that of the others.
+        connection_window: 16_777_216, loose_answers: true, ..h2.H2Config.streaming(),
+    }
+    let out = std.bytes.Bytes.new()
+    // The engine sorts streams by a keyed hash. We number them ourselves, so nobody can make them collide.
+    let engine = h2.H2Conn.open(.Client, config, mut out)
+    let s = Session {
+        conn, engine, mail: [], seats: 0, driver: 0, proven: false, replies: 0, deaf: false, dead: false,
+        read_at: std.sys.Clock.now(), silent_since: .None, since: std.sys.Clock.now(),
+    }
+    emit(mut s, out)
+    s
+}
+
+priv fn close_session(move s: Session) needs { std.sys.Net, Native } {
+    let out = std.bytes.Bytes.new()
+    if !s.dead { s.engine.drain(mut out) }
+    emit(mut s, out)
+    if (try flush(mut s.conn)) is .Err(_) { s.conn.out.clear() }
+    let Session { conn, .. } = s
+    close_conn(move conn)
+}
+
+/// Sends a request, once the server has room for it. An error with `resend` means that it never went out.
+priv fn start_http2(move session: Shared<Mutex<Session>>, move bell: std.os.Fd, req: Request, mut w: Waiter) -> Http2 needs { Services } fails { Error } {
+    let raw = raw_fd(bell)
+    let seat = session.with_mutex { mut s =>
+        s.seats += 1
+        s.mail.push(Mail {
+            seat: s.seats, bell: raw, waiting: false, stream: 0, may_repeat: is_repeatable(req), sent_at: 0, heard: false,
+            head: .None, data: [], ended: false,
+            // The connection may have closed since somebody looked.
+            failure: if s.dead { .Some(never_sent("the server closed the connection")) } else { .None },
+            upload: req.body.clone(), queued: 0,
+        })
+        s.seats
+    }
+    let x = Http2 { session, seat, bell }
+    match try settle(x, .Slot { fields: h2_fields(req) }, mut w) {
+        .Ok(_) => x
+        .Err(e) => {
+            close_http2(move x, mut w)
+            fail e.clone()
+        }
+    }
+}
+
+/// Waits for the head of the answer.
+priv fn next_head(x: Http2, mut w: Waiter) -> Head needs { Services } fails { Error } {
+    settle(x, .Head, mut w)?
+    let head = x.session.with_mutex { mut s =>
+        let i = place(s, x.seat)
+        std.mem.replace(mut s.mail[i].head, .None)
+    }
+    if move head is .Some(h) { return h }
+    fail protocol("the server ended its answer before the headers")
+}
+
+/// Appends what has come of the body to `into`, also before a failure. False at the end.
+priv fn next_data(x: Http2, mut into: Vec<u8>, mut w: Waiter) -> bool needs { Services } fails { Error } {
+    let waited = try settle(x, .Body, mut w)
+    let got = x.session.with_mutex { mut s =>
+        let i = place(s, x.seat)
+        let data = std.mem.replace(mut s.mail[i].data, [])
+        if !data.is_empty() && !s.mail[i].ended {
+            let out = std.bytes.Bytes.new()
+            // It fails only for more than there was, and that cannot be.
+            if (try s.engine.release_stream_capacity_lazy(s.mail[i].stream, data.len(), mut out)) is .Ok(_) { emit(mut s, out) }
+            deliver_output(mut s)
+        }
+        data
+    }
+    into.push_bytes(got)
+    waited?
+    !got.is_empty()
+}
+
+/// Leaves the connection. An answer that has not ended is called off, which stops only its own stream.
+priv fn close_http2(move x: Http2, mut w: Waiter) needs { Services } {
+    let Http2 { session, seat, bell } = x
+    session.with_mutex { mut s =>
+        let i = place(s, seat)
+        let stream = s.mail[i].stream
+        let sent_at = s.mail[i].sent_at
+        let over = s.mail[i].ended && s.mail[i].queued == s.mail[i].upload.len()
+        s.mail.retain { m => m.seat != seat }
+        if stream != 0 && !over && !s.dead {
+            let out = std.bytes.Bytes.new()
+            // The way can also be cut in the middle of an answer.
+            if s.read_at <= sent_at || std.sys.Clock.now() >= s.read_at + MAX_SILENCE {
+                let quiet = std.num.max(sent_at, s.read_at)
+                if s.silent_since is .None { out.push_bytes(PING_FRAME) }
+                s.silent_since = .Some(std.num.min(s.silent_since ?? quiet, quiet))
+            }
+            s.engine.cancel(stream, mut out)
+            emit(mut s, out)
+            deliver_output(mut s)
+        }
+        ring_for_slot(s)
+        leave(mut s, seat)
+        s.since = std.sys.Clock.now()
+    }
+    unwatch(mut w, raw_fd(bell))
+    std.sys.Net.close_quiet(move bell)
+    release_session(move session)
+}
+
+priv fn release_session(move session: Shared<Mutex<Session>>) needs { std.sys.Net, Native } {
+    Shared.release_mutex_with(move session) { move s => close_session(move s) }
+}
+
+/// Works or sleeps until `want` is there. It fails when the request did.
+priv fn settle(x: Http2, want: Want, mut w: Waiter) needs { Services } fails { Error } {
+    let socket = x.session.with_mutex { mut s => raw_fd(s.conn.fd) }
+    let result = try work(x, want, mut w)
+    x.session.with_mutex { mut s => leave(mut s, x.seat) }
+    // While this one does something else, the socket is no concern of its own.
+    unwatch(mut w, socket)
+    result?
+}
+
+priv fn work(x: Http2, want: Want, mut w: Waiter) needs { Services } fails { Error } {
+    watch(mut w, raw_fd(x.bell), false)?
+    let eight: [u8; 8] = [0; 8]
+    loop {
+        check_time(w)?
+        // Before the look, so that a ring after it is not lost. It fails when nobody rang.
+        if (try x.bell.read(mut eight)) is .Err(e) && e.code != std.os.EAGAIN { fail wait_error(std.sys.io_of(e.code, "")) }
+        match x.session.with_mutex({ mut s => look(mut s, x.seat, want) }) {
+            .Done => return
+            .Failed { error } => fail error.clone()
+            .Again => {}
+            .Sleep => pause(mut w, .None)?
+            .Drive { socket, writing } => {
+                watch(mut w, socket, writing)?
+                pause(mut w, .None)?
+            }
+        }
+    }
+}
+
+priv fn look(mut s: Session, seat: u64, want: Want) -> Step needs { std.sys.Net, Native, std.sys.Clock } {
+    let i = place(s, seat)
+    s.mail[i].waiting = false
+    if outcome_of(mut s, i, want) is .Some(step) { return step.clone() }
+    // Everybody on it has heard why by now. Waiting for its socket would never end.
+    if s.dead { return .Failed { error: protocol("the connection closed before the whole answer came") } }
+    if s.driver == 0 { s.driver = seat }
+    if s.driver != seat {
+        s.mail[i].waiting = true
+        return .Sleep
+    }
+    let more = take_turn(mut s)
+    if outcome_of(mut s, i, want) is .Some(step) { return step.clone() }
+    if more { .Again } else { .Drive { socket: raw_fd(s.conn.fd), writing: !s.conn.out.is_empty() } }
+}
+
+/// How the wait ends, or `None` if it goes on.
+priv fn outcome_of(mut s: Session, i: u64, want: Want) -> Option<Step> needs { std.sys.Net, Native, std.sys.Clock } {
+    let there = match want {
+        .Slot { fields } => {
+            if s.mail[i].stream == 0 && s.mail[i].failure is .None { take_slot(mut s, i, fields) }
+            s.mail[i].stream != 0
+        }
+        .Head => s.mail[i].head is .Some(_)
+        .Body => !s.mail[i].data.is_empty()
+    }
+    if there { return .Some(.Done) }
+    if s.mail[i].failure is .Some(e) { return .Some(.Failed { error: e.clone() }) }
+    if s.mail[i].ended { .Some(.Done) } else { .None }
+}
+
+/// Stops driving, and finds someone else for it.
+priv fn leave(mut s: Session, seat: u64) needs { Native } {
+    for m in mut s.mail { if m.seat == seat { m.waiting = false } }
+    if s.driver == seat { s.driver = 0 }
+    if s.driver != 0 { return }
+    for m in s.mail {
+        if m.waiting { return Native.event_raise(m.bell) }
+    }
+}
+
+/// Sends the request if the server takes one more.
+priv fn take_slot(mut s: Session, i: u64, fields: Vec<h2.H2Field>) needs { std.sys.Net, Native, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    match try s.engine.open_stream(fields.clone(), s.mail[i].upload.is_empty(), mut out) {
+        .Ok(stream) => {
+            s.mail[i].stream = stream
+            s.mail[i].may_repeat = s.mail[i].may_repeat && s.proven
+            s.mail[i].sent_at = std.sys.Clock.now()
+            emit(mut s, out)
+            if send_uploads(mut s) || !s.conn.out.is_empty() { ring_driver(s) }
+            ring_for_slot(s)
+        }
+        .Err(e) => {
+            if !(e.code is .RefusedStream) {
+                s.mail[i].failure = .Some(error(.Invalid, "the request has headers that HTTP/2 or this server does not take"))
+            } else if s.engine.draining() {
+                s.mail[i].failure = .Some(never_sent("the server is closing the connection"))
+            }
+        }
+    }
+}
+
+/// One turn at the socket for everybody. True when there may be more to do at once.
+priv fn take_turn(mut s: Session) -> bool needs { std.sys.Net, Native, std.sys.Clock } {
+    if s.dead { return false }
+    let more = send_uploads(mut s)
+    for _ in 0..TURN_STEPS {
+        let pulled = try pull(mut s.conn)
+        if pulled is .Ok(.Data | .Busy) {
+            s.read_at = std.sys.Clock.now()
+            s.silent_since = .None
+        }
+        match pulled {
+            .Ok(.Data) => take_frames(mut s)
+            .Ok(.Busy) => {}
+            // What came may have given new credit, or asked for a reply.
+            .Ok(.Blocked) => return send_uploads(mut s) || more
+            .Ok(.Closed) => lose(mut s, error(.Reset, UNANSWERED))
+            .Err(e) => lose(mut s, e)
+        }
+        if s.dead { return false }
+    }
+    true
+}
+
+/// Sends what is queued, and the bodies of all requests in turns of one frame. True when it stopped only
+/// to let others have a look.
+priv fn send_uploads(mut s: Session) -> bool needs { std.sys.Net, Native } {
+    for _ in 0..TURN_STEPS {
+        if s.dead || s.deaf || !send_queued(mut s) { return false }
+        let out = std.bytes.Bytes.new()
+        for i in 0..s.mail.len() {
+            let left = s.mail[i].upload.len() - s.mail[i].queued
+            if left == 0 || s.mail[i].stream == 0 || s.mail[i].failure is .Some(_) { continue }
+            let credit = s.engine.send_credit(s.mail[i].stream)
+            if credit <= 0 { continue }
+            let n = std.num.min(std.num.min(left, credit.to_u64()), FRAME)
+            let from = s.mail[i].queued
+            let piece = s.mail[i].upload.view_of()[from..from + n].to_vec()
+            if (try s.engine.send_data(s.mail[i].stream, piece, n == left, mut out)) is .Err(_) {
+                s.mail[i].failure = .Some(protocol("the request could not be sent to its end"))
+            }
+            s.mail[i].queued = from + n
+        }
+        if out.is_empty() { return false }
+        emit(mut s, out)
+    }
+    true
+}
+
+/// True when the socket took everything. A server that stopped reading may have said why before that.
+priv fn send_queued(mut s: Session) -> bool needs { std.sys.Net } {
+    match try flush(mut s.conn) {
+        .Ok(all) => {
+            if all { s.replies = 0 }
+            all
+        }
+        .Err(_) => {
+            s.deaf = true
+            s.conn.out.clear()
+            s.conn.sent = 0
+            false
+        }
+    }
+}
+
+/// Sends what a request queued while it does not drive itself.
+priv fn deliver_output(mut s: Session) needs { std.sys.Net, Native } {
+    if !s.dead && !s.deaf && !send_queued(mut s) { ring_driver(s) }
+}
+
+priv fn emit(mut s: Session, out: std.bytes.Bytes) needs { Native } {
+    if out.is_empty() || s.dead || s.deaf { return }
+    if (try push(mut s.conn, out.view_of())) is .Err(e) { lose(mut s, e) }
+}
+
+priv fn take_frames(mut s: Session) needs { std.sys.Net, Native } {
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    loop {
+        match move try s.engine.receive_stream(s.conn.input.view_of(), mut at, mut out) {
+            .Ok(.Some(event)) => take_event(mut s, move event)
+            .Ok(.None) => break
+            .Err(e) => {
+                let why = protocol(match (e.code, e.stream == 0) {
+                    (.EnhanceYourCalm, true) => "the server keeps the connection busy with nothing"
+                    (.EnhanceYourCalm, false) => "the response headers are too long, or too many"
+                    _ => "the server broke the rules of HTTP/2"
+                })
+                if e.stream == 0 {
+                    // The engine has said goodbye. Whether that still arrives does not matter.
+                    emit(mut s, out)
+                    if !send_queued(mut s) { s.conn.out.clear() }
+                    return lose(mut s, why)
+                }
+                if mail_of(s, e.stream) is .Some(i) { fail_mail(mut s.mail[i], why) }
+            }
+        }
+    }
+    s.conn.input.clear()
+    emit(mut s, out)
+    // A PING takes 17 bytes and wants as many back. The answers would pile up if the server never read them.
+    s.replies += out.len()
+    // Uploads wait in the same queue, so its length alone says nothing.
+    if std.num.min(s.replies, s.conn.out.len() - s.conn.sent) > MAX_UNREAD_ANSWERS { return lose(mut s, unread_answers()) }
+    ring_for_slot(s)
+}
+
+priv fn take_event(mut s: Session, move event: h2.H2StreamEvent) needs { Native } {
+    match move event {
+        .Informational { stream, .. } => if mail_of(s, stream) is .Some(i) { s.mail[i].heard = true }
+        .Headers { stream, headers, end_stream } => {
+            s.proven = true
+            let .Some(i) = mail_of(s, stream) else { return }
+            s.mail[i].heard = true
+            s.mail[i].head = .Some(head_of_fields(headers))
+            s.mail[i].ended = end_stream
+            ring(s.mail[i])
+        }
+        .Data { stream, bytes, end_stream } => {
+            let .Some(i) = mail_of(s, stream) else { return }
+            s.mail[i].data.push_bytes(bytes)
+            s.mail[i].ended = end_stream
+            ring(s.mail[i])
+        }
+        .Trailers { stream, .. } => {
+            let .Some(i) = mail_of(s, stream) else { return }
+            s.mail[i].ended = true
+            ring(s.mail[i])
+        }
+        .Reset { stream, code } => {
+            let .Some(i) = mail_of(s, stream) else { return }
+            let heard = s.mail[i].heard
+            fail_mail(mut s.mail[i], match code {
+                REFUSED_STREAM => never_sent("the server refused the request")
+                HTTP_1_1_REQUIRED => Error { resend: .OverHttp1, ..error(.Reset, "the server wants HTTP/1.1 for this") }
+                _ => error(if heard { .Protocol } else { .Reset }, "the server broke off the answer (HTTP/2 code $code)")
+            })
+        }
+        .GoAway { last, .. } => for m in mut s.mail {
+            if m.stream > last { fail_mail(mut m, never_sent("the server is closing the connection")) }
+        }
+    }
+}
+
+/// Codes of RFC 9113 that mean something for sending a request again.
+priv const REFUSED_STREAM: u32 = 7
+priv const HTTP_1_1_REQUIRED: u32 = 13
+
+priv fn head_of_fields(fields: Vec<h2.H2Field>) -> Head {
+    let status: u16 = 0
+    let headers = Headers.new()
+    for f in fields {
+        if f.named(":status") {
+            status = h2.parse_status_bytes(f.value.view_of()) ?? 0
+        } else if !is_about_connection(f.name.view_of()) {
+            // HTTP/1.1 has no blanks around a value either.
+            push_field(mut headers, std.text.from_utf8_lossy(f.name.view_of()), std.bytes.trim_ascii(f.value.view_of()).to_vec())
+        }
+    }
+    Head { status, old: false, headers, sloppy: false }
+}
+
+/// Headers that some servers pass on from HTTP/1.1. They mean nothing here.
+priv fn is_about_connection(name: [u8]) -> bool {
+    for one in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+        if std.bytes.eq(name, std.bytes.of_str(one)) { return true }
+    }
+    false
+}
+
+priv const UNANSWERED: str = "the server closed the connection without an answer"
+
+/// The connection is over for everybody whose answer has not ended.
+priv fn lose(mut s: Session, why: Error) needs { Native } {
+    s.dead = true
+    for m in mut s.mail {
+        if m.stream == 0 {
+            fail_mail(mut m, never_sent(why.message))
+        } else if !(why.kind is .Reset) {
+            fail_mail(mut m, why)
+        } else if m.heard {
+            fail_mail(mut m, protocol("the connection closed before the whole answer came"))
+        } else {
+            // Whether its last words arrive before the end is a matter of luck, so they do not count.
+            fail_mail(mut m, Error { resend: if m.may_repeat { .Again } else { .No }, ..error(.Reset, UNANSWERED) })
+        }
+    }
+}
+
+/// The first reason stays. After its end nothing can go wrong with an answer.
+priv fn fail_mail(mut m: Mail, why: Error) needs { Native } {
+    if m.ended || m.failure is .Some(_) { return }
+    m.failure = .Some(why.clone())
+    ring(m)
+}
+
+/// The server has not acted on the request, so it can go out again whatever its method.
+priv fn never_sent(why: str) -> Error { Error { resend: .Again, ..error(.Reset, why) } }
+
+priv fn ring(m: Mail) needs { Native } { if m.waiting { Native.event_raise(m.bell) } }
+
+/// The one that drives sleeps on the socket. This makes it look again.
+priv fn ring_driver(s: Session) needs { Native } {
+    for m in s.mail { if m.seat == s.driver { Native.event_raise(m.bell) } }
+}
+
+/// Lets the oldest request without a place try again. If it gets one, it rings for the next. It may be the
+/// one that drives, and then it sleeps on the socket, where a free place makes no noise.
+priv fn ring_for_slot(s: Session) needs { Native } {
+    for m in s.mail {
+        if m.stream == 0 { return Native.event_raise(m.bell) }
+    }
+}
+
+priv fn mail_of(s: Session, stream: u32) -> Option<u64> { s.mail.find_index({ m => m.stream == stream }) }
+
+/// Where the mailbox of a seat is. It stays until its request leaves.
+priv fn place(s: Session, seat: u64) -> u64 { s.mail.find_index({ m => m.seat == seat }) ?? 0 }

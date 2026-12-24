@@ -110,6 +110,8 @@ priv enum Act {
     Wait { ms: i64 }
     /// Reads so many bytes, and notes them as numbers.
     Want { bytes: u64 }
+    /// Waits for the request on this HTTP/2 stream.
+    Stream { id: u32 }
     /// Passes everything on to another server until one side hangs up, as a proxy does.
     Relay { port: u16 }
     /// Reads until the client hangs up.
@@ -136,6 +138,10 @@ priv fn perform(listener: std.os.Fd, script: Vec<Vec<Act>>) -> Vec<str> needs { 
                     if !hear(mut p, bytes) { break }
                     heard.push(numbers(p.input.view_of()[..bytes]))
                     p.input.consume(bytes)
+                }
+                .Stream { id } => {
+                    while !has_stream(p.input.view_of(), id) { if !hear(mut p, p.input.len() + 1) { break } }
+                    if !has_stream(p.input.view_of(), id) { break }
                 }
                 .Relay { port } => relay(mut p, port)
                 .Listen => while hear(mut p, p.input.len() + 1) {}

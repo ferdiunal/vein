@@ -2,7 +2,7 @@
 Package {
     name: "vein"
     entry: "vein.main"
-    caps: [.Net, .Stdio, .Env, .Clock, .Random, .Fs]
+    caps: [.Net, .Stdio, .Env, .Clock, .Random, .Fs, .Process]
     // It has no C code of its own, but one of its layers calls the C code of `wire`.
     ffi: Ffi { symbols: [] }
     deps: [

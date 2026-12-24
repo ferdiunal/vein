@@ -42,6 +42,14 @@ priv fn six(last: u8) -> std.sys.IpAddr {
     .V6(std.sys.Ipv6Addr.from_octets(octets))
 }
 
+test "a name server that does not answer costs a limited number of threads" {
+    provide { TlsRig } {
+        let script = "d=$$(mktemp -d) && cc -O1 -pthread -o \"$$d/check\" pkg/wire/testdata/lookup_check.c && \"$$d/check\"; code=$$?; rm -r \"$$d\"; exit $$code"
+        let done = std.sys.Process.run_status(std.sys.Command { args: ["-c", script], ..std.sys.command("sh") })?
+        assert "${done.stdout}${done.stderr}" == "" && done.status == .Code(0)
+    }
+}
+
 test "addresses take turns, starting with the kind of the best" {
     let text = ""
     for ip in interleave([six(1), six(2), six(3), local(1), local(2)]) { text.push("${ip.text()} ") }
@@ -76,6 +84,28 @@ test "an address that refuses costs nothing, and one that never answers a quarte
             }
         }
         assert heard.len() == 6
+    }
+}
+
+test "what was sent leaves memory, even if the queue never runs empty" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let most: u64 = 0
+        let heard = against(s.listener, [[.Wait { ms: 50 }, .Listen]]) {
+            let w = new_waiter(.Some(std.time.seconds(10)), .None)?
+            defer close_waiter(move w)
+            let c = new_conn(dial([local(1)], s.port, .None, mut w)?)
+            defer close_conn(move c)
+            // More than the kernel takes at once is always waiting.
+            let block = Vec.zeroed_u8(1_000_000)
+            for _ in 0..40 {
+                while c.out.len() - c.sent < 8_000_000 { push(mut c, block)? }
+                if !flush(mut c)? { wait(c, mut w)? }
+                most = std.num.max(most, c.out.len())
+            }
+        }
+        assert heard.len() == 1 && most <= 9_000_000
     }
 }
 

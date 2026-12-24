@@ -13,6 +13,11 @@ const articleData = '{"article":{"title":"Güneş  & <Ay>","year":2026}}'
 const heading = 'h1[data-section=astronomy]'
 const interstitial = '<h1>Güvenlik</h1><iframe src="/check"></iframe>'
 const saved = '<h1 data-section="astronomy">Güneş Sistemi</h1><p class="author">Işık</p><a href="notes">Notlar</a>'
+const offer = { '@type': 'Product', name: 'Bir Çay', sku: '5078', offers: {
+  '@type': 'Offer', price: '420.90', priceCurrency: 'TRY', availability: 'https://schema.org/InStock',
+  seller: { name: 'Dükkan' },
+} }
+const ld = data => `<script type="application/ld+json">${JSON.stringify(data)}</script>`
 let hits = []
 let robotsWithBrowserHeaders = false
 
@@ -39,7 +44,15 @@ const site = {
   '/two': () => to('three?x=1', 307, { 'set-cookie': 'd=4' }),
   '/three?x=1': (r) => html(`<p>cookie: ${r.headers.cookie}</p><p>agent: ${r.headers['user-agent']}</p><p>x: ${r.headers['x-test']}</p>`),
   '/latest': () => to('/article'),
+  '/near': () => to('/secrets'),
+  '/away': () => to(`${origin(elsewhere)}/secrets`),
+  '/there-and-back': () => to(`${origin(elsewhere)}/return`),
+  '/return': () => to(`${origin(server)}/secrets`),
+  '/secrets': ({ headers: h }) => html(`<p>${h.authorization} ${h['proxy-authorization']} ${h.cookie} ${h['x-test']}</p>`),
   '/article': article,
+  '/bir-cay-p-5078': ({ headers }) => hasBrowserHeaders(headers)
+    ? html('<h1>Bir Çay 40 g</h1>' + ld({ '@graph': [offer] })) : [403, {}, 'refused'],
+  '/dp/0123456789': () => html('<form action="/validateCaptcha"><button>Continue</button></form>'),
   '/interstitial': () => html(interstitial),
   '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
   '/loop': () => to('/loop'),
@@ -52,7 +65,9 @@ const site = {
   '/private': () => html('<p>private</p>'),
 }
 
-const server = http.createServer((request, response) => {
+const origin = (s) => `http://127.0.0.1:${s.address().port}`
+
+function answer(request, response) {
   hits.push(request.url)
   if (request.url === '/robots.txt') robotsWithBrowserHeaders = hasBrowserHeaders(request.headers)
   const [status, headers, body, end] = (site[request.url] ?? site['/missing'])(request)
@@ -60,7 +75,11 @@ const server = http.createServer((request, response) => {
   if (end !== 'cut') return response.end(body)
   response.write(body)
   setTimeout(() => response.destroy(), 100)
-})
+}
+
+const server = http.createServer(answer)
+// The same site on another port, which makes it another origin.
+const elsewhere = http.createServer(answer)
 
 const run = (args, env = {}, input = '') =>
   new Promise((done, reject) => {
@@ -82,8 +101,18 @@ function has(what, got, part) {
   console.log(`FAIL ${what}\n  got ${JSON.stringify(got)}\n  without ${JSON.stringify(part)}`)
 }
 
-server.listen(0, '127.0.0.1', async () => {
-  const base = `http://127.0.0.1:${server.address().port}`
+function checkJSON(what, result, expected) {
+  same(`${what} status`, `${result.code} ${result.err}`, '0 ')
+  const page = JSON.parse(result.out)
+  for (const [key, value] of Object.entries(expected)) {
+    same(`${what} ${key}`, JSON.stringify(page[key]), JSON.stringify(value))
+  }
+  return page
+}
+
+for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '127.0.0.1', ready))
+{
+  const base = origin(server)
   const open = (path, ...more) => run(['fetch', base + path, '--allow-private-network', ...more])
   const parse = (input, ...more) => run(['parse', base + '/science/article', ...more], {}, input)
 
@@ -97,6 +126,127 @@ server.listen(0, '127.0.0.1', async () => {
   same('select', (await open('/', '--select', 'h1, b')).out, '<h1>Merhaba  dünya</h1>\n<b>iki</b>\n')
   same('windows-1254', (await open('/turkish', '--dump', 'text')).out, 'Şehir ışığı\n')
   same('json stays as it is', (await open('/data')).out, '{"a":"<b>ş</b>"}')
+  same('valid non-HTML JSON passes through', (await open('/data', '--json')).out.trim(), '{"a":"<b>ş</b>"}')
+
+  // The default output is stdout. No helper, display or files are needed for these requests.
+  r = await open('/bir-cay-p-5078', '--json', '--no-browser')
+  const item = { title: 'Bir Çay 40 g', price: '420,90 TL', availability: 'Stokta var', seller: 'Dükkan' }
+  const product = checkJSON('offer on stdout', r, {
+    ...item, url: base + '/bir-cay-p-5078', text: item.title, headings: [{ level: 1, text: item.title }],
+  })
+  same('offer keeps the original graph', product.jsonld[0]['@graph'][0].offers.price, '420.90')
+  r = await open('/bir-cay-p-5078', '--markdown', '--no-browser')
+  same('offer Markdown', r.out, '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n')
+  same('plain Markdown', (await parse(saved, '--dump', 'markdown')).out, `# Güneş Sistemi\n\nIşık\n\n[Notlar](${base}/science/notes)\n`)
+  same('selected Markdown', (await open('/based', '--markdown', '--select', '.l')).out, `[x](https://cdn.example/dir/x)\n`)
+  checkJSON('page JSON', await parse('<title>Kitap</title><p>İki</p>', '--json'), {
+    title: 'Kitap', text: 'İki', url: base + '/science/article',
+    headings: [], links: [], images: [], meta: [], jsonld: [], tables: [],
+  })
+  checkJSON('an array of offers', await parse(ld([{ ...offer, offers: [offer.offers] }]), '--json'),
+    { ...item, title: offer.name })
+  checkJSON('final URL after a redirect', await open('/latest', '--dump', 'json'),
+    { url: base + '/article', text: 'Gökyüzü', jsonld: [] })
+  const noOffer = { price: undefined, availability: undefined, seller: undefined }
+  checkJSON('article with a numeric suffix', await run(['parse', base + '/guide-p-123', '--json'], {},
+    '<title>Kılavuz</title><h1>Başlangıç</h1>'), { ...noOffer, title: 'Kılavuz', text: 'Başlangıç' })
+  same('Markdown of an article with a numeric suffix',
+    (await run(['parse', base + '/guide-p-123', '--markdown'], {}, '<h1>Başlangıç</h1><p>Adımlar</p>')).out, '# Başlangıç\n\nAdımlar\n')
+  const tea = (name, price) => ({ ...offer, name, sku: undefined, offers: { ...offer.offers, price } })
+  const teas = '<title>Çaylar</title><h1>Çaylar</h1><p>Siyah, yeşil</p>' + ld(tea('Siyah', '10')) + ld({ '@graph': [tea('Yeşil', '20')] })
+  checkJSON('a list of products has no offer of its own', await parse(teas, '--json'), { ...noOffer, title: 'Çaylar' })
+  same('Markdown keeps a list of products', (await parse(teas, '--markdown')).out, '# Çaylar\n\nSiyah, yeşil\n')
+  checkJSON('one product described twice', await parse(ld(tea('Siyah', '10')).repeat(2), '--json'), { ...item, title: 'Siyah', price: '10 TL' })
+  checkJSON('the named item wins over one without a code',
+    await run(['parse', base + '/cup-p-5078', '--json'], {}, ld([tea('Siyah', '10'), offer])), { ...item, title: offer.name })
+  checkJSON('a product with several types', await parse(ld({ ...offer, '@type': ['Product', 'Vehicle'] }), '--json'), { ...item, title: offer.name })
+  const soldOut = '<h1 id="productTitle">Fincan</h1><p>Tükendi</p>'
+  same('Markdown of an item without a price',
+    (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
+  const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
+  checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
+    { ...noOffer, title: 'Ana' })
+  same('a related product is not the item as Markdown', (await run(['parse', base + '/main-p-5078', '--markdown'], {}, related)).out, '# Ana\n')
+  same('Markdown of an item known by its code', (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {},
+    '<h1>Fincan</h1>' + ld({ '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' }))).out, '# Fincan\n')
+  const human = '<title>Dur</title><h1>Bir dakika</h1><p>Basılı tutun</p>'
+  for (const more of [[], ['--select', 'h1']]) {
+    r = await run(['parse', base + '/dp/ABCDEF1234', '--markdown', ...more], {}, human)
+    same(`Markdown refuses a page without the item ${more}`, `${r.code} ${r.out}`, '1 ')
+    r = await run(['parse', base + '/dp/ABCDEF1234', '--json', ...more], {}, human)
+    same(`JSON warns about a page without the item ${more}`,
+      `${r.code} ${JSON.parse(r.out).title} ${r.err.includes('does not show the item')}`, '0 Dur true')
+  }
+  // Comparing each name with all before it would take minutes here, and `run` waits half of one.
+  const crowd = Array.from({ length: 300_000 }, (_, i) => ({ '@type': 'Product', name: 'Çay ' + i }))
+  const crowded = Array.from({ length: 10 }, (_, i) => ld(crowd.slice(i * 30_000, (i + 1) * 30_000))).join('')
+  same('many products take no longer than their size', (await parse('<p>Çok</p>' + crowded, '--markdown')).out, 'Çok\n')
+  same('Markdown skips a match below a hidden element',
+    (await parse('<div hidden><p class=x>Gizli</p></div><p class=x>Açık</p>', '--markdown', '--select', '.x')).out, 'Açık\n')
+  const unpriced = { '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' }
+  checkJSON('matching product without offers', await run(['parse', base + '/dp/ABCDEF1234', '--json'], {},
+    '<h1>Fincan</h1>' + ld(unpriced)), { ...noOffer, text: 'Fincan', jsonld: [unpriced] })
+  for (const path of ['/dp/ABCDEF1234', '/gp/product/ABCDEF1234/', '/cup-p-ABCDEF1234/']) {
+    const args = ['parse', base + path, '--json']
+    const matching = { ...offer, name: 'Fincan', sku: 'ABCDEF1234' }
+    const found = await run(args, {}, ld([offer, matching]))
+    checkJSON('select matching item ' + path, found, { ...item, title: 'Fincan' })
+    const wrong = await run(args, {}, ld(offer))
+    same('refuse mismatched item ' + path, `${wrong.code} ${wrong.out}`, '1 ')
+  }
+
+  // A visible page can have more than one value for a metadata key or more than one JSON-LD script.
+  const graph = { '@graph': [{ name: 'Başlık' }] }
+  const notes = [{ name: 'Gözlem' }, { year: 2026 }]
+  const document = `<title>Arşiv</title><base href="https://cdn.example/docs/">
+    <meta name="author" content="Işık"><meta property="tag" content="a"><meta property="tag" content="b">
+    ${ld(graph)}<script type="application/ld+json">invalid</script>
+    <h1>Güneş</h1><a href="../index">Dizin</a><img src="/logo.png" alt="Logo">
+    <div hidden><h3>Gizli</h3><img src="secret"><a href="secret">Gizli</a>${ld({ secret: true })}</div>
+    <script>secret()</script><style>.secret{}</style><a href="javascript:secret()"></a><img src="javascript:secret()">
+    <main><meta itemprop="category" content="Bilim">${ld(notes)}
+      <h2>Ay <em>ışığı</em></h2><a href="a?q=1&amp;p=2#b">Detay <b>oku</b></a>
+      <img src="" data-src="moon.png" alt="Ay">
+      <table><tr><th>Gün<th>Saat<tr><td>Pazartesi<td>10:30<tr hidden><td>Gizli</table>
+    </main><table><tr><td>Son</table>`
+  const inside = {
+    title: 'Arşiv', headings: [{ level: 2, text: 'Ay ışığı' }],
+    links: [{ href: 'https://cdn.example/docs/a?q=1&p=2#b', text: 'Detay oku' }],
+    images: [{ src: 'https://cdn.example/docs/moon.png', alt: 'Ay' }],
+    meta: [{ name: 'category', content: 'Bilim' }], jsonld: [notes],
+    tables: [[['Gün', 'Saat'], ['Pazartesi', '10:30']]],
+  }
+  const full = checkJSON('whole document', await parse(document, '--dump', 'json'), {
+    title: inside.title, headings: [{ level: 1, text: 'Güneş' }, ...inside.headings],
+    links: [{ href: 'https://cdn.example/index', text: 'Dizin' }, ...inside.links],
+    images: [{ src: 'https://cdn.example/logo.png', alt: 'Logo' }, ...inside.images],
+    meta: [{ name: 'author', content: 'Işık' }, { name: 'tag', content: 'a' }, { name: 'tag', content: 'b' }, ...inside.meta],
+    jsonld: [graph, notes], tables: [...inside.tables, [['Son']]],
+  })
+  same('only visible text', /Gizli|secret|invalid|Gözlem/.test(full.text), false)
+  has('visible table text', full.text, 'Pazartesi 10:30')
+  const subtree = checkJSON('selected subtree', await parse(document, '--json', '--select', 'main'), inside)
+  checkJSON('selected roots', await parse(document, '--json', '--select', 'main > *'), inside)
+  checkJSON('overlapping matches appear once', await parse(document, '--json', '--select', 'main, main > *'),
+    { ...inside, text: subtree.text })
+  checkJSON('selection skips the offer', await parse('<title>Belge</title>' + saved + ld(offer), '--json', '--select', 'h1'),
+    { title: 'Belge', text: 'Güneş Sistemi', price: undefined, jsonld: [], links: [] })
+  const nested = '<table><tr><td>Dış<table><tr><td>İç</table><td>Son</table>'
+  checkJSON('independent nested tables', await parse(nested, '--json'), { tables: [[['Dış', 'Son']], [['İç']]] })
+  for (const marker of ['<form action="/validateCaptcha"></form>', '<input id="ASIN" value="WRONG12345">']) {
+    r = await run(['parse', base + '/dp/ABCDEF1234', '--json', '--select', 'h1'], {}, '<h1>Fincan</h1>' + marker)
+    same(`selection cannot hide ${marker}`, `${r.code} ${r.out}`, '1 ')
+  }
+  r = await run(['parse', 'https://account:secret@docs.example/test', '--json', '--select', 'h1'], {}, saved)
+  same('reject credentials in JSON URL', r.code !== 0 && !r.out && !/account|secret/.test(r.err), true)
+  r = await parse(document, '--json', '--require', '.absent')
+  same('JSON requires a match before output', `${r.code} ${r.out}`, '1 ')
+  for (const path of ['/missing', '/cut', '/dp/0123456789']) {
+    for (const flag of ['--json', '--markdown']) {
+      const result = await open(path, flag, '--no-browser')
+      same(`reject ${path} ${flag}`, `${result.code} ${result.out} ${!!result.err}`, '1  true')
+    }
+  }
 
   hits = []
   r = await open('/article', '--dump', 'text')
@@ -115,8 +265,16 @@ server.listen(0, '127.0.0.1', async () => {
   }
 
   r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
-  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.2.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
+  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.4.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
   same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
+  const secrets = ['--header', 'Authorization: Bearer key', '--header', 'proxy-authorization: Basic key', '--header', 'COOKIE: id=key', '--header', 'X-Test: yes']
+  for (const [path, reached] of [
+    ['/near', 'Bearer key Basic key id=key yes'],
+    ['/away', 'undefined undefined undefined yes'],
+    ['/there-and-back', 'undefined undefined undefined yes'],
+  ]) {
+    same(`credentials after ${path}`, (await open(path, '--dump', 'text', ...secrets)).out, `${reached}\n`)
+  }
   hits = []
   r = await open('/loop')
   same('endless redirects', `${r.code} ${r.err} ${hits.length}`, '1 vein: more than 20 redirects\n 21')
@@ -152,6 +310,8 @@ server.listen(0, '127.0.0.1', async () => {
   r = await run(['fetch', 'http://127.0.0.1/', '--proxy', base])
   has('private behind a proxy', r.err, 'is on a private network')
   same('nobody was asked', hits.length, 0)
+  r = await run(['fetch', 'https://127.0.0.1:1/dp/ABCDEF1234', '--json'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })
+  same('the environment keeps product links in the native client', `${r.code} ${r.err.includes('Chrome')}`, '1 false')
   same('allowed by the environment', (await run(['fetch', base + '/zipped', '--select', 'p'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })).out, '<p>zip</p>\n')
 
   r = await open('/', '--select', '..')
@@ -178,11 +338,10 @@ server.listen(0, '127.0.0.1', async () => {
   same('parse never requests the base URL', hits.length, 0)
   r = await run([])
   has('help', r.out, 'Usage: vein fetch URL')
-  same('version', (await run(['--version'])).out, 'vein 0.2.0\n')
+  same('version', (await run(['--version'])).out, 'vein 0.4.0\n')
   same('wrong usage', (await run(['fetch'])).code, 2)
 
   console.log(failed ? `${failed} checks failed` : 'every check passed')
-  server.closeAllConnections()
-  server.close()
+  for (const s of [server, elsewhere]) { s.closeAllConnections(); s.close() }
   process.exitCode = failed ? 1 : 0
-})
+}

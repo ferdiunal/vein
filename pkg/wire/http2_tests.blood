@@ -1,0 +1,453 @@
+/// Tests of HTTP/2 against Node's server, in `testdata/node.mjs`.
+namespace wire
+
+priv fn start_node() -> Front needs { std.sys.Process } fails { std.sys.IoError } { start_node_for(200)? }
+
+/// A server that takes so many requests at once.
+priv fn start_node_for(streams: u64) -> Front needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["pkg/wire/testdata/node.mjs", "pkg/wire/testdata/good.pem", "$streams"]
+    start_program("node", args)?
+}
+
+test "HTTP/2 is used when the server has it, and a request is these fields" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let (status, tries, body, problem) = outcome(c, get("$base/raw?a=b|c")?)
+        assert told(problem) == "fine" && status == 200 && tries == 1
+        assert body.starts_with("[\":method\",\"GET\",\":authority\",\"good.test:${f.port}\",\":scheme\",\"https\",\":path\",\"/raw?a=b|c\",\"accept\",\"*/*\",\"accept-encoding\",\"gzip, deflate, br, zstd\"] 0 ")
+        assert outcome(c, get("$base/packed")?).2.ends_with("line 4998\nline 4999\n")
+    }
+}
+
+/// How many connections the server has seen.
+priv fn sessions(c: Client, base: str) -> str needs { Services, Resolver } fails { std.Malformed } { outcome(c, get("$base/sessions")?).2 }
+
+priv fn shown(o: (u16, u32, str, Option<Error>)) -> str { "${o.0} ${o.1} ${o.2} ${told(o.3)}" }
+
+test "requests that start together share one connection, and none waits for another" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let targets: Vec<Request> = []
+        for _ in 0..12 { targets.push(get("$base/slow?300")?) }
+        let start = std.sys.Clock.now()
+        let answers = std.tasks.par_map(targets) { req => shown(outcome(c, req)) }
+        assert answers.len() == 12
+        for a in answers { assert a == "200 1 slow fine" }
+        assert elapsed_ms(start) < 900
+        assert sessions(c, base)? == "1"
+    }
+}
+
+test "more requests than the server takes at once wait for their turn" {
+    provide { TlsRig } {
+        let f = start_node_for(20)?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        // Its settings allow 20 at once. They have to be here before the crowd is.
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        // Answers that nobody reads take their places.
+        let held: Vec<Response> = Vec.new_linear()
+        defer close_all_responses(move held)
+        for _ in 0..20 {
+            match move try c.send(get("$base/part")?) { .Ok(r) => held.push_linear(move r), .Err(_) => {} }
+        }
+        assert held.len_linear() == 20
+        let late = get("$base/hello")?
+        late.timeout = .Some(std.time.millis(150))
+        assert shown(outcome(c, late)) == "0 1  ErrorKind.Timeout: the request took too long"
+        // One that already waits, and nothing comes from the server to wake it.
+        let start = std.sys.Clock.now()
+        let next = get("$base/hello")?
+        scope {
+            let waits = fork { outcome(c, next).0 }
+            wait_for_seats(c, 21)
+            for _ in 0..2 { match move try held.pop_linear() { .Ok(r) => r.close(), .Err(_) => {} } }
+            assert std.tasks.Task.join_ok(move waits) == 200
+        }
+        assert elapsed_ms(start) < 1500
+        // Node counts the one that just left for a moment longer, so this can take a second try.
+        let (status, _, body, problem) = outcome(c, get("$base/hello")?)
+        assert status == 200 && body == "hello" && told(problem) == "fine"
+        assert sessions(c, base)? == "1"
+    }
+}
+
+/// Waits until so many requests are on the only connection, for two seconds at the most.
+priv fn wait_for_seats(c: Client, n: u64) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while elapsed_ms(start) < 2000 {
+        let taken = c.pool.with_mutex { mut p => p.sessions.view_linear()[0].session.with_mutex { mut s => s.mail.len() } }
+        if taken == n { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn close_all_responses(move held: Vec<Response>) needs { Services } { held.drain_with { move r => r.close() } }
+
+test "a body that nobody reads holds up only itself" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let slow = c.send(get("$base/big")?)?
+        defer Response.close(move slow)
+        let other = c.send(get("$base/big")?)?
+        defer Response.close(move other)
+        let start = std.sys.Clock.now()
+        for _ in 0..20 { assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine" }
+        // This one is longer than the credit of the whole connection would be, if unread bodies used it.
+        for _ in 0..5 { assert outcome(c, get("$base/big")?).2.len() == 4_194_304 }
+        assert elapsed_ms(start) < 3000
+        let held = c.pool.with_mutex { mut p => p.sessions.view_linear()[0].session.with_mutex { mut s => s.mail[0].data.len() } }
+        assert held > 0 && held <= STREAM_WINDOW.to_u64()
+        let body: Vec<u8> = []
+        slow.read_all(mut body)?
+        assert body.len() == 4_194_304
+        assert sessions(c, base)? == "1"
+    }
+}
+
+test "a long body goes up whole while others are answered" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let req = Request.new("POST", std.url.parse("$base/raw")?)
+        for i in 0u64..600_000 { req.body.push_str("$i,") }
+        req.headers.append("X-Mixed-Case", " padded ")?
+        for (name, value) in [("Connection", "close, x-a"), ("Keep-Alive", "timeout=5"), ("Transfer-Encoding", "chunked"), ("Upgrade", "h2c"), ("TE", "gzip"), ("Content-Length", "3"), ("Host", "other.test")] {
+            req.headers.append(name, value)?
+        }
+        let quick = get("$base/hello")?
+        scope {
+            let up = fork { shown(outcome(c, req)) }
+            let beside = fork { shown(outcome(c, quick)) }
+            let answer = std.tasks.Task.join_ok(move up)
+            assert std.tasks.Task.join_ok(move beside) == "200 1 hello fine"
+            let fields = "[\":method\",\"POST\",\":authority\",\"other.test\",\":scheme\",\"https\",\":path\",\"/raw\",\"content-length\",\"${req.body.len()}\",\"x-mixed-case\",\"padded\",\"accept\",\"*/*\",\"accept-encoding\",\"gzip, deflate, br, zstd\"]"
+            assert answer == "200 1 $fields ${req.body.len()} ${hex_sum(req.body)} fine"
+        }
+        assert sessions(c, base)? == "1"
+    }
+}
+
+priv fn hex_sum(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in std.crypto.sha256(b) { out.push_hex(x.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+test "a deadline, a cancellation and a limit stop one stream, and give what had come" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let part = get("$base/part")?
+        part.timeout = .Some(std.time.millis(150))
+        assert shown(outcome(c, part)) == "200 1 part ErrorKind.Timeout: the request took too long"
+        // What came while the caller did something else is still there after the deadline.
+        let left = c.send(part)?
+        let start = std.sys.Clock.now()
+        while elapsed_ms(start) < 200 { if outcome(c, get("$base/hello") ?? part).0 != 200 { break } }
+        let late: Vec<u8> = []
+        let result = try left.read_all(mut late)
+        left.close()
+        assert text_of(late) == "part" && result is .Err(e) && e.kind is .Timeout
+        let never = get("$base/slow?5000")?
+        never.timeout = .Some(std.time.millis(100))
+        assert shown(outcome(c, never)) == "0 1  ErrorKind.Timeout: the request took too long"
+        let short = get("$base/hello")?
+        short.max_body = 2
+        assert shown(outcome(c, short)) == "200 1 he ErrorKind.TooLarge: the body is longer than 2 bytes"
+        let cancel = Cancel.new()?
+        defer Cancel.close(move cancel)
+        let open = get("$base/part")?
+        let body: Vec<u8> = []
+        let kind: Option<ErrorKind> = .None
+        scope {
+            let stopper = fork { cancel_soon(cancel) }
+            match move try c.send_with(open, cancel) {
+                .Ok(r) => {
+                    if (try r.read_all(mut body)) is .Err(e) { kind = .Some(e.kind) }
+                    r.close()
+                }
+                .Err(e) => kind = .Some(e.kind)
+            }
+            std.tasks.Task.join_ok(move stopper)
+        }
+        assert kind == .Some(.Cancelled) && text_of(body) == "part"
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        assert sessions(c, base)? == "1"
+    }
+}
+
+test "a request that the server refused or left behind goes out again, whatever its method" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        for (path, want) in [("/refuse", "second time"), ("/leave", "on a new connection")] {
+            for method in ["POST", "GET"] {
+                let req = Request.new(method, std.url.parse("$base$path?$method$path")?)
+                req.retry = false
+                assert shown(outcome(c, req)) == "200 1 $want fine"
+                assert outcome(c, get("$base/seen?$method$path")?).2 == "2"
+            }
+        }
+        assert sessions(c, base)? == "3"
+    }
+}
+
+test "an answer that breaks off is an error with its first part, and is not repeated" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        assert shown(outcome(c, get("$base/gone")?)) == "200 1 part ErrorKind.Protocol: the server broke off the answer (HTTP/2 code 2)"
+        let long = Request.new("POST", std.url.parse("$base/early")?)
+        long.body = Vec.zeroed_u8(5_000_000)
+        assert shown(outcome(c, long)) == "413 1 too much fine"
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        assert sessions(c, base)? == "1"
+    }
+}
+
+test "hints, trailers, HEAD, many headers and long ones" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        assert shown(outcome(c, get("$base/hints")?)) == "200 1 after hints fine"
+        assert shown(outcome(c, get("$base/trailers")?)) == "200 1 body fine"
+        assert shown(outcome(c, Request.new("HEAD", std.url.parse("$base/hello")?))) == "200 1  fine"
+        assert shown(outcome(c, get("$base/none")?)) == "404 1  fine"
+        let r = c.send(get("$base/headers?220000")?)?
+        defer Response.close(move r)
+        assert r.headers.values("set-cookie").len() == 2 && r.headers.get("X-399") == .Some("399")
+        assert (r.headers.get("x-long") ?? "").len() == 220_000
+        // More than 256 KiB ends this one answer, and the others go on.
+        let (_, _, _, problem) = outcome(c, get("$base/headers?250000")?)
+        assert told(problem) == "ErrorKind.Protocol: the response headers are too long, or too many"
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        assert sessions(c, base)? == "1"
+    }
+}
+
+test "an idle HTTP/2 connection expires, and without a pool it closes at once" {
+    provide { TlsRig } {
+        for (idle, want) in [(std.time.Duration { ns: 0 }, 0u64), (std.time.Duration { ns: 1 }, 1), (std.time.seconds(60), 1)] {
+            let f = start_node()?
+            defer stop_front(move f)
+            let c = Client.open(Config { pool_idle: idle, ..trusting()? })?
+            defer Client.close(move c)
+            let base = "https://good.test:${f.port}"
+            assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+            assert c.pool.with_mutex({ mut p => p.sessions.len_linear() }) == want
+            assert sessions(c, base)? == if idle.ns > 1 { "1" } else { "2" }
+        }
+    }
+}
+
+test "an upload that the server does not read stops nobody else" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        let stuck = Request.new("POST", std.url.parse("$base/unread")?)
+        stuck.body = Vec.zeroed_u8(2_000_000)
+        stuck.timeout = .Some(std.time.millis(400))
+        let quick = get("$base/hello")?
+        scope {
+            let a = fork { shown(outcome(c, stuck)) }
+            let b = fork { repeat_shown(c, quick, 30) }
+            assert std.tasks.Task.join_ok(move b) == 30
+            assert std.tasks.Task.join_ok(move a) == "0 1  ErrorKind.Timeout: the request took too long"
+        }
+        assert sessions(c, base)? == "1"
+    }
+}
+
+priv fn repeat_shown(c: Client, req: Request, n: u64) -> u64 needs { Services, Resolver } {
+    let good: u64 = 0
+    for _ in 0..n { if shown(outcome(c, req)) == "200 1 hello fine" { good += 1 } }
+    good
+}
+
+test "when the one that drives leaves, another takes over" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let base = "https://good.test:${f.port}"
+        assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+        // It waits first, so it drives, and it gives up while the others still wait.
+        let first = get("$base/slow?5000")?
+        first.timeout = .Some(std.time.millis(150))
+        let others: Vec<Request> = []
+        for i in 0u64..6 { others.push(get("$base/slow?${250 + i * 20}")?) }
+        let start = std.sys.Clock.now()
+        scope {
+            let a = fork { shown(outcome(c, first)) }
+            let rest = fork { later_all(c, others) }
+            assert std.tasks.Task.join_ok(move a) == "0 1  ErrorKind.Timeout: the request took too long"
+            assert std.tasks.Task.join_ok(move rest) == 6
+        }
+        assert elapsed_ms(start) < 1000
+        assert sessions(c, base)? == "1"
+    }
+}
+
+/// Starts them all a little later. Returns how many went well.
+priv fn later_all(c: Client, reqs: Vec<Request>) -> u64 needs { Services, Resolver, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(50))
+    let good: u64 = 0
+    let answers = std.tasks.par_map(reqs) { req => shown(outcome(c, req)) }
+    for a in answers { if a == "200 1 slow fine" { good += 1 } }
+    good
+}
+
+test "HTTP/2 goes through proxies, also inside the TLS of an https proxy" {
+    provide { TlsRig } {
+        let node = start_node()?
+        defer stop_front(move node)
+        let target = "https://good.test:${node.port}/hello"
+        let opened: Act = .Say { text: "HTTP/1.1 200 OK\r\n\r\n" }
+        let http = through("http://", target, [.Hear, opened.clone(), .Relay { port: node.port }], trusting()?)?
+        assert http[http.len() - 1] == "200 hello fine"
+        let five = through("socks5h://", target, [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 16 }, .Bytes { bytes: [5, 0, 0, 1, 0, 0, 0, 0, 0, 0] }, .Relay { port: node.port }], trusting()?)?
+        assert five[five.len() - 1] == "200 hello fine"
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let f = start_front("good", s.port, "relay")?
+        defer stop_front(move f)
+        let c = Client.open(Config { proxy: .Some(Proxy.parse("https://good.test:${f.port}")?), pool_idle: std.time.millis(0), ..trusting()? })?
+        defer Client.close(move c)
+        let heard = against(s.listener, [[.Hear, opened, .Relay { port: node.port }]]) {
+            assert shown(outcome(c, get(target)?)) == "200 1 hello fine"
+        }
+        assert heard.len() == 2
+    }
+}
+
+test "many tasks mix everything on one connection" {
+    provide { TlsRig } {
+        let f = start_node()?
+        defer stop_front(move f)
+        let base = "https://good.test:${f.port}"
+        let open = open_descriptors()
+        mix_everything(base)?
+        assert open_descriptors() == open
+    }
+}
+
+priv fn mix_everything(base: str) needs { Services, Resolver, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } fails { Error, std.Malformed, std.sys.IoError } {
+    let c = Client.open(trusting()?)?
+    defer Client.close(move c)
+    assert shown(outcome(c, get("$base/hello")?)) == "200 1 hello fine"
+    let jobs: Vec<Request> = []
+    for i in 0u64..160 {
+        let req = match i % 5 {
+            0 => get("$base/big")?
+            1 => get("$base/slow?${i % 7}")?
+            2 => get("$base/part")?
+            3 => Request.new("POST", std.url.parse("$base/raw")?)
+            _ => get("$base/hello")?
+        }
+        if i % 5 == 2 { req.timeout = .Some(std.time.millis(i.to_i64() % 30 + 1)) }
+        if i % 5 == 3 { req.body = Vec.zeroed_u8(i * 1000) }
+        jobs.push(req)
+    }
+    let answers = std.tasks.par_map(jobs) { req =>
+        let (status, _, body, problem) = outcome(c, req)
+        "$status ${body.len()} ${told(problem)}"
+    }
+    let wrong = ""
+    for i in 0u64..160 {
+        let a = answers[i]
+        let good = match i % 5 {
+            0 => a == "200 4194304 fine"
+            1 => a == "200 4 fine"
+            2 => a.ends_with("ErrorKind.Timeout: the request took too long")
+            3 => a.starts_with("200 ") && a.ends_with(" fine")
+            _ => a == "200 5 fine"
+        }
+        if !good { wrong.push("$i: $a; ") }
+    }
+    assert wrong == ""
+    assert sessions(c, base)? == "1"
+    // Everybody has left, and nobody holds the wheel.
+    let left = c.pool.with_mutex { mut p => p.sessions.view_linear()[0].session.with_mutex { mut s => s.mail.len() + s.driver + s.engine.active() } }
+    assert left == 0
+}
+
+test "a host without HTTP/2 answers many at once, after the first has shown what it speaks" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "slow")?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        let answer = "200 1 TLSv1.3 good.test http/1.1 fine"
+        assert shown(outcome(c, req)) == answer
+        let start = std.sys.Clock.now()
+        let crowd: Vec<Request> = [req.clone(), req.clone(), req.clone(), req.clone(), req.clone(), req.clone()]
+        for a in std.tasks.par_map(crowd, { one => shown(outcome(c, one)) }) { assert a == answer }
+        // One after another they would take 1200.
+        assert elapsed_ms(start) < 900
+    }
+}
+
+test "one that waits for the connection of another keeps its own deadline" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "silent")?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let long = get("https://good.test:${f.port}/")?
+        long.timeout = .Some(std.time.millis(600))
+        let short = long.clone()
+        short.timeout = .Some(std.time.millis(100))
+        let late = "0 1  ErrorKind.Timeout: the request took too long"
+        scope {
+            let opens = fork { shown(outcome(c, long)) }
+            wait_for_opening(c)
+            let start = std.sys.Clock.now()
+            assert shown(outcome(c, short)) == late
+            assert elapsed_ms(start) < 400
+            assert std.tasks.Task.join_ok(move opens) == late
+        }
+        assert c.pool.with_mutex({ mut p => p.opening.len() + p.sessions.len_linear() }) == 0
+    }
+}
+
+/// Waits until someone opens a connection, for two seconds at the most.
+priv fn wait_for_opening(c: Client) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while c.pool.with_mutex({ mut p => p.opening.is_empty() }) && elapsed_ms(start) < 2000 { std.sys.Clock.sleep(std.time.millis(1)) }
+}

@@ -1,5 +1,4 @@
-/// Tests of [[decompress_prefix]], which this copy adds. The lengths are what the C library gives for the
-/// same cut.
+/// Tests of [[Stream]], which this copy adds. The lengths are what the C library gives for the same cut.
 namespace brotli
 
 priv const PAGE: [u8; 165] = [
@@ -34,14 +33,44 @@ priv const STORED_YIELDS: [u64; 65] = [
     45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 60,
 ]
 
+/// Decodes `packed` in pieces of `step` bytes. Returns the output and what went wrong after it. Not one call
+/// may give more than a slice and a dictionary word.
+priv fn streamed(packed: [u8], step: u64) -> (Vec<u8>, Option<Error>) {
+    let s = Stream.new()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let finished = false
+    loop {
+        let before = out.len()
+        let progress = try s.step(mut out)
+        assert out.len() - before <= SLICE_CHUNK + 64
+        match progress {
+            .Err(e) => return (out, .Some(e))
+            .Ok(.Done) => return (out, .None)
+            .Ok(.More) => {}
+            .Ok(.Hungry) => {
+                assert !finished
+                if at == packed.len {
+                    s.finish()
+                    finished = true
+                } else {
+                    let end = std.num.min(at + step, packed.len)
+                    s.feed(packed[at..end])
+                    at = end
+                }
+            }
+        }
+    }
+}
+
 priv fn check_every_cut(packed: [u8], yields: [u64]) fails { Error } {
     let whole = decompress(packed, 10_000)?
     for at in 0..packed.len + 1 {
-        let out: Vec<u8> = [7]
-        let why = decompress_prefix(packed[..at], 10_000, mut out)
-        assert out.len() - 1 == yields[at]
-        assert out[0] == 7 && out[1..] == whole[..yields[at]]
-        assert if at == packed.len { why is .None } else { why is .Some(e) && e == .Truncated }
+        for step in [1u64, 7, 1000] {
+            let (out, why) = streamed(packed[..at], step)
+            assert out.len() == yields[at] && out == whole.view_of()[..yields[at]]
+            assert if at == packed.len { why is .None } else { why is .Some(e) && e == .Truncated }
+        }
     }
 }
 
@@ -52,14 +81,154 @@ test "a stream cut anywhere yields all that came before the cut" {
 
 test "the output is whole when bytes follow the stream" {
     let packed: Vec<u8> = PAGE.to_vec()
-    packed.push(0)
-    let out: Vec<u8> = []
-    let why = decompress_prefix(packed, 10_000, mut out)
-    assert why == .Some(.TrailingGarbage) && out == decompress(PAGE, 10_000)?
+    packed.push_str("more")
+    for step in [1u64, 1000] {
+        let (out, why) = streamed(packed, step)
+        assert why is .None && out == decompress(PAGE, 10_000)?
+    }
 }
 
-test "a prefix keeps to the limit" {
+priv fn samples() -> Vec<Vec<u8>> {
+    [
+        EMPTY_Q11_BR.to_vec(), ONE_Q0_BR.to_vec(), HELLO_Q11_BR.to_vec(), SMALL_Q11_BR.to_vec(), PROSE_Q11_BR.to_vec(), JS_Q9_BR.to_vec(),
+        JSON_Q6_BR.to_vec(), HTML_Q11_BR.to_vec(), WIN10_Q6_BR.to_vec(), WIN24_Q11_BR.to_vec(), NOISE_Q0_BR.to_vec(), ELF_Q9_BR.to_vec(),
+        BIG_Q6_BR.to_vec(), BIG_Q11_BR.to_vec(), BOMB_Q11_BR.to_vec(), MULTI1_BR.to_vec(), METADATA_BR.to_vec(), DICT24_BR.to_vec(),
+        CHUNK_TREE_Q11_BR.to_vec(), CHUNK_BLOCKS_Q11_BR.to_vec(),
+    ]
+}
+
+test "in pieces of any size a stream gives the same as at once" {
+    for packed in samples() {
+        let whole = decompress(packed, 10_000_000)?
+        for step in [1u64, 2, 23, 24, 25, 1000, 100_000] {
+            if step < 23 && whole.len() > 1_000_000 { continue }
+            let (out, why) = streamed(packed, step)
+            assert why is .None && out == whole
+        }
+    }
+}
+
+test "a damaged stream never gives more than a whole decoder would, and always ends" (seed: u64) {
+    let dice: u64 = seed * 7919 + 1
+    let all = samples()
+    for _ in 0..400 {
+        dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+        let bad = all[dice / 7 % all.len()].clone()
+        for _ in 0..dice / 3 % 3 + 1 {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            bad[dice / 7 % bad.len()] = (dice / 1000 % 256).to_u8()
+        }
+        let step = dice / 23 % 5000 + 20
+        let (out, why) = streamed(bad, step)
+        // Bytes after the end do not count in a stream.
+        match try decompress(bad, std.u64.MAX) {
+            .Ok(whole) => assert why is .None && out == whole
+            .Err(.TrailingGarbage) => assert why is .None
+            .Err(e) => assert why == .Some(e)
+        }
+    }
+}
+
+/// Writes numbers of a few bits each, the lowest bit first.
+priv struct BitWriter { out: Vec<u8>, held: u64, n: u64 }
+
+priv fn BitWriter.put(mut w: BitWriter, v: u64, n: u64) {
+    w.held |= v << w.n
+    w.n += n
+    while w.n >= 8 {
+        w.out.push((w.held & 255).to_u8())
+        w.held >>= 8
+        w.n -= 8
+    }
+}
+
+/// Writes a prefix code in which each of `size` symbols has a length of k or k + 1.
+priv fn BitWriter.full_code(mut w: BitWriter, size: u64) {
+    let k: u64 = 0
+    while (2u64 << k) <= size { k += 1 }
+    let short = (2u64 << k) - size
+    let mixed = short < size
+    w.put(0, 2)
+    // First the code for the lengths. It is over once it is complete.
+    let space: u64 = 32
+    for symbol in [1u64, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if space == 0 { break }
+        if symbol == k || (mixed && symbol == k + 1) {
+            w.put(7, 4)
+            space -= 16
+        } else {
+            w.put(0, 2)
+        }
+    }
+    if mixed { for i in 0..size { w.put(if i < short { 0 } else { 1 }, 1) } }
+}
+
+/// A stream of one meta-block with 256 block types and 256 codes of each kind: the longest header there is,
+/// more or less. The C library accepts it.
+priv fn longest_tables() -> Vec<u8> {
+    let w = BitWriter { out: [], held: 0, n: 0 }
+    w.put(0, 1)
+    w.put(0, 1)
+    w.put(0, 2)
+    w.put(0, 16)
+    w.put(0, 1)
+    for _ in 0u64..3 {
+        w.put(2047, 11)
+        w.full_code(258)
+        w.full_code(26)
+        w.put(0, 6)
+    }
+    w.put(63, 6)
+    for _ in 0u64..256 { w.put(0, 2) }
+    for contexts in [64u64, 4] {
+        w.put(2047, 11)
+        w.put(0, 1)
+        w.full_code(256)
+        for _ in 0..contexts * 256 { w.put(0, 8) }
+        w.put(0, 1)
+    }
+    for size in [256u64, 704, 520] { for _ in 0u64..256 { w.full_code(size) } }
+    w.put(0, 8)
+    w.put(0, 8)
+    w.out.clone()
+}
+
+test "long tables that arrive byte by byte are not read again for every byte" {
+    let packed = longest_tables()
+    assert packed.len() > 59_000
+    let start = packed.len() - 2000
+    let s = Stream.new()
     let out: Vec<u8> = []
-    let why = decompress_prefix(PAGE, 100, mut out)
-    assert why == .Some(.OutputTooLarge) && out.len() <= 100
+    s.feed(packed.view_of()[..start])
+    let tries: u64 = 0
+    let at = start
+    while !(s.phase is .Commands) && at < packed.len() {
+        // The next limit moves whenever the tables were tried.
+        let limit = s.retry_at
+        while s.step(mut out)? is .More {}
+        if s.retry_at != limit { tries += 1 }
+        s.feed(packed.view_of()[at..at + 1])
+        at += 1
+    }
+    assert tries == 1
+    // The end of the input is a reason to try, however little came since.
+    s.finish()
+    while s.phase is .Tables { assert s.step(mut out)? is .More }
+    assert s.phase is .Commands
+}
+
+test "short tables are not tried for ever either" {
+    let packed = longest_tables()
+    let s = Stream.new()
+    let out: Vec<u8> = []
+    let tries: u64 = 0
+    // Four thousand bytes of the header, one by one. They never are the whole of it.
+    for i in 0u64..4000 {
+        s.feed(packed.view_of()[i..i + 1])
+        let before = s.vain
+        while s.step(mut out)? is .More {}
+        tries += s.vain - before
+    }
+    assert s.phase is .Tables
+    assert tries > MAX_VAIN && tries < MAX_VAIN + 50
 }

@@ -1,0 +1,402 @@
+/// Deflate (RFC 1951) as it comes, with or without a zlib header (RFC 1950). Blood's own decoder wants the
+/// whole body at once, and a body made to be slow could then keep it busy long after the deadline. This one
+/// works in small steps, and gives everything that came before any damage.
+namespace wire
+
+priv struct Inflater {
+    phase: InflatePhase
+    /// Input that is not used yet, from `at` on.
+    input: Vec<u8>
+    at: u64
+    /// Bits that are read but not used, the next one lowest.
+    bits: u64
+    count: u64
+    /// The output, as far back as a match may reach.
+    made: Vec<u8>
+    zlib: bool
+    /// Adler-32 of the output, if there is a header.
+    sum: u32
+    /// The block at hand is the last.
+    last: bool
+    /// How much of a stored block is left.
+    left: u64
+    literals: Codes
+    distances: Codes
+}
+
+@derive(Copy, Eq)
+priv enum InflatePhase { Start, Block, Stored, Symbols, Trailer, Whole }
+
+/// What a step ended with.
+@derive(Copy, Eq, Show)
+priv enum Inflated {
+    More
+    Hungry
+    Whole
+    Broken
+}
+
+/// A prefix code. Short codes are looked up, and the few long ones are found bit by bit, so that a table is
+/// quick to make: a hostile body may bring a new one every ten bytes.
+priv struct Codes {
+    /// `symbol * 16 + length` for the next [[LOOKUP_BITS]] bits, or 0 if the code is longer.
+    short: [u16; 512]
+    /// How many codes each length has.
+    counts: [u16; 16]
+    /// The symbols in the order of their codes.
+    symbols: [u16; 288]
+}
+
+priv const LOOKUP_BITS: u64 = 9
+priv const DEFLATE_WINDOW: u64 = 32_768
+/// The most output of one step, and the most blocks, since a block may hold nothing.
+priv const INFLATE_STEP: u64 = 65_536
+priv const INFLATE_BLOCKS: u64 = 256
+priv const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+priv const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+]
+priv const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+/// The order in which a block gives the lengths of the code for its lengths.
+priv const LENGTHS_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+priv fn new_inflater() -> Inflater {
+    Inflater {
+        phase: .Start, input: [], at: 0, bits: 0, count: 0, made: [], zlib: false, sum: 1, last: false, left: 0,
+        literals: no_codes(), distances: no_codes(),
+    }
+}
+
+priv fn no_codes() -> Codes { Codes { short: [0u16; 512], counts: [0u16; 16], symbols: [0u16; 288] } }
+
+priv fn feed_inflater(mut f: Inflater, piece: [u8]) {
+    // The bits may still give some bytes back.
+    let used = f.at - std.num.min(f.at, 8)
+    f.input.drop_front(used)
+    f.at -= used
+    f.input.push_bytes(piece)
+}
+
+/// Decodes a little, onto the end of `out`. `closing` says that no more input will come: only then are two
+/// bytes too few to tell whether there is a header.
+priv fn inflate_step(mut f: Inflater, closing: bool, mut out: Vec<u8>) -> Inflated {
+    let start = f.made.len()
+    let result: Inflated = .More
+    let blocks: u64 = 0
+    while result is .More && f.made.len() - start < INFLATE_STEP && blocks < INFLATE_BLOCKS {
+        if f.phase is .Block { blocks += 1 }
+        result = inflate_part(mut f, closing, f.made.len() - start)
+    }
+    let fresh = f.made.view_of()[start..]
+    if f.zlib { f.sum = std.compress.deflate.adler32_from(f.sum, fresh) }
+    out.push_bytes(fresh)
+    let made = fresh.len()
+    if f.made.len() > 4 * DEFLATE_WINDOW { f.made.drop_front(f.made.len() - DEFLATE_WINDOW) }
+    // The sum has to cover what this step made before the trailer is compared with it.
+    if made > 0 && !(result is .Broken) { .More } else { result }
+}
+
+/// Decodes one part: a header, a piece of a stored block, or symbols until the step is over or the input is
+/// used up.
+priv fn inflate_part(mut f: Inflater, closing: bool, made: u64) -> Inflated {
+    match f.phase {
+        .Start => {
+            if f.input.len() < 2 && !closing { return .Hungry }
+            f.zlib = has_zlib_header(f.input)
+            if f.zlib { f.at = 2 }
+            f.phase = .Block
+            .More
+        }
+        .Block => {
+            let start = place_of(f)
+            let result = begin_block(mut f)
+            // The header of a block is short, so it is read again when more of it has come.
+            if result is .Hungry { go_back(mut f, start) }
+            result
+        }
+        .Stored => {
+            let n = std.num.min(std.num.min(f.left, f.input.len() - f.at), INFLATE_STEP - made)
+            if n == 0 { return .Hungry }
+            f.made.push_bytes(f.input.view_of()[f.at..f.at + n])
+            f.at += n
+            f.left -= n
+            if f.left == 0 { end_deflate_block(mut f) }
+            .More
+        }
+        .Symbols => inflate_symbols(mut f, INFLATE_STEP - made)
+        .Trailer => {
+            // What a step made is not in the sum before its end.
+            if made > 0 { return .Hungry }
+            if !f.zlib {
+                f.phase = .Whole
+                return .Whole
+            }
+            if f.input.len() - f.at < 4 { return .Hungry }
+            if std.bytes.load_u32_be(f.input, f.at) != f.sum { return .Broken }
+            f.phase = .Whole
+            .Whole
+        }
+        .Whole => .Whole
+    }
+}
+
+/// Where the reader is: `at`, `bits` and `count`.
+priv fn place_of(f: Inflater) -> (u64, u64, u64) { (f.at, f.bits, f.count) }
+
+priv fn go_back(mut f: Inflater, place: (u64, u64, u64)) {
+    f.at = place.0
+    f.bits = place.1
+    f.count = place.2
+}
+
+/// Takes up to 32 bits, or none if there are not so many.
+priv fn take_bits(mut f: Inflater, n: u64) -> Option<u64> {
+    if !want_bits(mut f, n) { return .None }
+    let value = f.bits & ((1u64 << n) - 1)
+    f.bits >>= n
+    f.count -= n
+    .Some(value)
+}
+
+/// Whether `n` bits are there, up to 56.
+priv fn want_bits(mut f: Inflater, n: u64) -> bool {
+    while f.count < n {
+        if f.at == f.input.len() { return false }
+        f.bits |= f.input[f.at].to_u64() << f.count
+        f.at += 1
+        f.count += 8
+    }
+    true
+}
+
+/// Whole bytes come next. The bits give back those that they hold.
+priv fn align_inflater(mut f: Inflater) {
+    f.at -= f.count / 8
+    f.bits = 0
+    f.count = 0
+}
+
+priv fn end_deflate_block(mut f: Inflater) {
+    f.phase = .Block
+    if !f.last { return }
+    align_inflater(mut f)
+    f.phase = .Trailer
+}
+
+priv fn begin_block(mut f: Inflater) -> Inflated {
+    let .Some(head) = take_bits(mut f, 3) else { return .Hungry }
+    let last = head & 1 == 1
+    match head >> 1 {
+        0 => {
+            align_inflater(mut f)
+            if f.input.len() - f.at < 4 { return .Hungry }
+            let len = std.bytes.load_u16_le(f.input, f.at).to_u64()
+            if std.bytes.load_u16_le(f.input, f.at + 2).to_u64() != 65_535 - len { return .Broken }
+            f.at += 4
+            f.left = len
+            f.last = last
+            f.phase = .Stored
+            if len == 0 { end_deflate_block(mut f) }
+        }
+        1 => {
+            let lengths: [u8; 320] = [8u8; 320]
+            for i in 144u64..256 { lengths[i] = 9 }
+            for i in 256u64..280 { lengths[i] = 7 }
+            let fives: [u8; 30] = [5u8; 30]
+            // The distances leave two patterns without a meaning, and the format says so.
+            if make_codes(mut f.literals, lengths[..288]) != 0 || make_codes(mut f.distances, fives) < 0 { return .Broken }
+            f.last = last
+            f.phase = .Symbols
+        }
+        2 => {
+            let result = read_codes(mut f)
+            if !(result is .More) { return result }
+            f.last = last
+            f.phase = .Symbols
+        }
+        _ => return .Broken
+    }
+    .More
+}
+
+/// Reads the two codes that a block brings along.
+priv fn read_codes(mut f: Inflater) -> Inflated {
+    let .Some(sizes) = take_bits(mut f, 14) else { return .Hungry }
+    let literals = (sizes & 31) + 257
+    let distances = ((sizes >> 5) & 31) + 1
+    if literals > 286 || distances > 30 { return .Broken }
+    let lengths: [u8; 320] = [0u8; 320]
+    for i in 0..(sizes >> 10) + 4 {
+        let .Some(n) = take_bits(mut f, 3) else { return .Hungry }
+        lengths[LENGTHS_ORDER[i].to_u64()] = n.to_u8()
+    }
+    // The literals' table is free until its own code is known.
+    if make_codes(mut f.literals, lengths[..19]) != 0 { return .Broken }
+    let all = literals + distances
+    lengths = [0u8; 320]
+    let i: u64 = 0
+    while i < all {
+        let symbol = match next_symbol(mut f, false) { .Symbol { value } => value, .Hungry => return .Hungry, .Broken => return .Broken }
+        if symbol < 16 {
+            lengths[i] = symbol.to_u8()
+            i += 1
+            continue
+        }
+        let (extra, least): (u64, u64) = match symbol { 16 => (2u64, 3u64), 17 => (3u64, 3u64), _ => (7u64, 11u64) }
+        if symbol == 16 && i == 0 { return .Broken }
+        let same = if symbol == 16 { lengths[i - 1] } else { 0 }
+        let .Some(more) = take_bits(mut f, extra) else { return .Hungry }
+        let end = i + least + more
+        if end > all { return .Broken }
+        while i < end {
+            lengths[i] = same
+            i += 1
+        }
+    }
+    // Without a code for its end, a block could not end.
+    if lengths[256] == 0 { return .Broken }
+    let free = make_codes(mut f.literals, lengths[..literals])
+    if !is_usable_code(f.literals, free) { return .Broken }
+    free = make_codes(mut f.distances, lengths[literals..all])
+    if is_usable_code(f.distances, free) { .More } else { .Broken }
+}
+
+/// Makes a code from the lengths of its symbols. Returns how many bit patterns are left without a meaning, or
+/// less than 0 if there are more codes than patterns.
+priv fn make_codes(mut c: Codes, lengths: [u8]) -> i64 {
+    c.counts = [0u16; 16]
+    c.short = [0u16; 512]
+    for n in lengths { c.counts[n.to_u64()] += 1 }
+    c.counts[0] = 0
+    // Where the symbols of each length start, and the first code of each length.
+    let starts: [u16; 16] = [0u16; 16]
+    let codes: [u32; 16] = [0u32; 16]
+    let free: i64 = 1
+    let used: u64 = 0
+    for n in 1u64..16 {
+        let count = c.counts[n]
+        free = free * 2 - count.to_i64()
+        if free < 0 { return free }
+        starts[n] = used.to_u16()
+        used += count.to_u64()
+        if n < 15 { codes[n + 1] = (codes[n] + count.to_u32()) * 2 }
+    }
+    for symbol in 0..lengths.len() {
+        let n = lengths[symbol].to_u64()
+        if n == 0 { continue }
+        c.symbols[starts[n].to_u64()] = symbol.to_u16()
+        starts[n] += 1
+        let code = codes[n].to_u64()
+        codes[n] += 1
+        if n > LOOKUP_BITS { continue }
+        // Codes come with their highest bit first.
+        let at: u64 = 0
+        for k in 0..n { at |= ((code >> k) & 1) << (n - 1 - k) }
+        while at < 512 {
+            c.short[at] = (symbol * 16 + n).to_u16()
+            at += 1u64 << n
+        }
+    }
+    free
+}
+
+/// zlib refuses a code with patterns that mean nothing, except when it has a single code of one bit, or none,
+/// which is fine as long as it is never used.
+priv fn is_usable_code(c: Codes, free: i64) -> bool {
+    if free <= 0 { return free == 0 }
+    let used: u64 = 0
+    for n in c.counts { used += n.to_u64() }
+    used == 0 || (used == 1 && c.counts[1] == 1)
+}
+
+@derive(Copy)
+priv enum Symbol {
+    Symbol { value: u64 }
+    Hungry
+    Broken
+}
+
+priv fn next_symbol(mut f: Inflater, distance: bool) -> Symbol {
+    // At the end of the input there may be fewer bits than the longest code has.
+    let enough = want_bits(mut f, 15)
+    let (bits, count) = (f.bits, f.count)
+    let entry = if distance { f.distances.short[bits & 511] } else { f.literals.short[bits & 511] }
+    let (value, n) = if entry != 0 {
+        ((entry >> 4).to_u64(), (entry & 15).to_u64())
+    } else {
+        if distance { find_long(f.distances, bits) } else { find_long(f.literals, bits) }
+    }
+    if n > count { return .Hungry }
+    if n == 0 { return if enough { .Broken } else { .Hungry } }
+    f.bits >>= n
+    f.count -= n
+    .Symbol { value }
+}
+
+/// Finds a code bit by bit. The length is 0 when no code fits.
+priv fn find_long(c: Codes, bits: u64) -> (u64, u64) {
+    let code: u64 = 0
+    let first: u64 = 0
+    let before: u64 = 0
+    for n in 1u64..16 {
+        code = code * 2 + ((bits >> (n - 1)) & 1)
+        first *= 2
+        let count = c.counts[n].to_u64()
+        if code < first + count { return (c.symbols[before + code - first].to_u64(), n) }
+        before += count
+        first += count
+    }
+    (0, 0)
+}
+
+/// Decodes symbols until `room` is used up, or a match more.
+priv fn inflate_symbols(mut f: Inflater, room: u64) -> Inflated {
+    let end = f.made.len() + room
+    while f.made.len() < end {
+        let start = place_of(f)
+        let symbol = match next_symbol(mut f, false) { .Symbol { value } => value, .Hungry => return .Hungry, .Broken => return .Broken }
+        if symbol < 256 {
+            f.made.push(symbol.to_u8())
+            continue
+        }
+        if symbol == 256 {
+            end_deflate_block(mut f)
+            return .More
+        }
+        match read_match(mut f, symbol - 257) {
+            .Match { length, distance } => {
+                if distance > f.made.len() { return .Broken }
+                let from = f.made.len() - distance
+                for i in 0..length { f.made.push(f.made[from + i]) }
+            }
+            .Hungry => {
+                go_back(mut f, start)
+                return .Hungry
+            }
+            .Broken => return .Broken
+        }
+    }
+    .More
+}
+
+@derive(Copy)
+priv enum Match {
+    Match { length: u64, distance: u64 }
+    Hungry
+    Broken
+}
+
+priv fn read_match(mut f: Inflater, code: u64) -> Match {
+    if code >= 29 { return .Broken }
+    let .Some(more) = take_bits(mut f, LENGTH_EXTRA[code].to_u64()) else { return .Hungry }
+    let symbol = match next_symbol(mut f, true) { .Symbol { value } => value, .Hungry => return .Hungry, .Broken => return .Broken }
+    if symbol >= 30 { return .Broken }
+    let .Some(further) = take_bits(mut f, DISTANCE_EXTRA[symbol].to_u64()) else { return .Hungry }
+    .Match { length: LENGTH_BASE[code].to_u64() + more, distance: DISTANCE_BASE[symbol].to_u64() + further }
+}

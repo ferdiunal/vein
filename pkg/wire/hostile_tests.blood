@@ -135,10 +135,3 @@ test "answers that both browsers read" {
         assert wrong == ""
     }
 }
-
-test "a compressed body that cannot be stopped halfway has a limit of its own" {
-    let d = new_decoder(.Deflate, std.u64.MAX / 2)
-    let piece = Vec.zeroed_u8(MAX_HELD / 4)
-    for _ in 0..4 { feed_decoder(mut d, piece)? }
-    assert (try feed_decoder(mut d, b"x")) is .Err(e) && e.kind is .TooLarge
-}

@@ -497,6 +497,33 @@ priv fn h2_meta(id: u32, fields: Vec<H2Field>, kind: H2Section, limit: u64, max_
     meta
 }
 
+/// Reads the head or the trailers of an answer as browsers do, for `H2Config.loose_answers`. The RFC wants the
+/// stream to fail for a header that belongs to HTTP/1.1 or a wrong `content-length`. Servers send both, the
+/// frames say where everything ends, and so nobody is misled. What could not be a header at all still fails.
+priv fn h2_loose_meta(id: u32, fields: Vec<H2Field>, head_only: bool, in_trailers: bool, limit: u64, max_fields: u64) -> H2Meta fails { H2Error } {
+    if fields.len() > max_fields { fail h2_error(id, .EnhanceYourCalm) }
+    let meta = H2Meta {}
+    let ctl = H2Control {}
+    let regular = false
+    let size: u64 = 0
+    for idx in 0u64..fields.len() {
+        let f: H2Field = fields[idx]
+        size += hpack_size(f)
+        if size > limit { fail h2_error(id, .EnhanceYourCalm) }
+        if !h2_value(std.bytes.trim_ascii(f.value.view_of())) { fail h2_error(id, .Protocol) }
+        let ok = if f.name.len() > 0 && f.name[0u64] == ':' {
+            !in_trailers && !regular && h2_pseudo(f, idx, .Response(head_only), mut ctl, mut meta)
+        } else {
+            regular = true
+            h2_name(f.name.view_of())
+        }
+        if !ok { fail h2_error(id, .Protocol) }
+    }
+    if !in_trailers && meta.status == 0 { fail h2_error(id, .Protocol) }
+    meta.no_content = head_only || !has_representation(meta.status)
+    meta
+}
+
 @inline(always)
 priv fn h2_check_length(id: u32, meta: H2Meta, actual: u64, final: bool) fails { H2Error } {
     if meta.no_content {

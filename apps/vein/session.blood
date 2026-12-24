@@ -57,7 +57,7 @@ pub fn Session.run(mut s: Session, name: str, arguments: str) -> str
         "browser_markdown" => {
             let d = s.page()?
             let max_chars = args.count("max_chars", DEFAULT_CHARS)?
-            clipped(markdown(d.tree, body_of(d.tree), d.url, MAX_MARKDOWN), std.num.min(max_chars, MAX_ANSWER))
+            clipped(markdown(d.tree, body_of(d.tree), document_base(d.tree, d.url), MAX_MARKDOWN), std.num.min(max_chars, MAX_ANSWER))
         }
         "browser_links" => links(s.page()?, args.count("limit", 100)?, args.flag("internal_only")?)?
         "browser_interactive_elements" => controls(s.page()?, args.count("limit", 100)?)
@@ -274,7 +274,7 @@ priv fn add_line(mut out: str, line: str) -> bool {
 
 /// Each address once, with the text of its first link.
 priv fn links(d: Document, limit: u64, internal_only: bool) -> str needs { std.sys.Random } fails { ToolError } {
-    let base = base_of(d.tree, d.url)
+    let base = document_base(d.tree, d.url)
     let made = try std.SecureMap.new<str, ()>()
     let .Ok(seen) = move made else { fail ToolError { message: "the system has no random numbers" } }
     let out: str = ""
@@ -368,7 +368,7 @@ priv fn add_value(mut out: str, value: str) fails { ToolError } {
 
 priv fn content_of(t: dom.DomTree, id: dom.NodeId, attr: str, mut steps: u64) -> str fails { ToolError } {
     if attr != "" { return match t.node(id) { .Some(node) => read_attribute_of(t, node, attr), .None => "" } }
-    let text = read_text(t, id, mut steps, false).trim()
+    let text = read_text(t, id, mut steps, .All).trim()
     if steps == 0 { fail ToolError { message: TOO_MUCH } }
     text
 }
@@ -425,7 +425,7 @@ priv fn find_in(text: str, query: str, is_exact: bool, limit: u64, around: u64) 
         let after = place.text
         for _ in 0..std.num.min(around, text.len() - after) { if after < text.len() { after += std.text.decode_char(text, after).len } }
         size += after - before
-        found.push("{\"offset\":$start,\"snippet\":${quoted(one_line(text[before..after]))}}")
+        found.push("{\"offset\":$start,\"snippet\":${quoted(single_line(text[before..after]))}}")
     }
     (count, found)
 }

@@ -1,0 +1,239 @@
+/// Decoding a stream as it comes. Unlike [[decompress]], which wants all of it at once, this gives the output
+/// in small steps, so a caller can stop between any two of them. It keeps no more than the stream's window,
+/// and a stream that is cut off still yields everything that came before the cut.
+///
+/// Not in Blood's own package: this copy adds it.
+namespace brotli
+
+/// How often short tables are tried again as soon as anything comes.
+priv const MAX_VAIN: u64 = 100
+
+/// What [[Stream.step]] wants next.
+@derive(Eq, Show, Copy)
+pub enum Progress {
+    /// Another call.
+    More,
+    /// More input, or to hear that there is none.
+    Hungry,
+    /// Nothing, the stream is whole. Bytes after its end are ignored.
+    Done,
+}
+
+@derive(Eq, Copy)
+priv enum Phase { Window, Header, Tables, Commands, Stored, Metadata, End, Whole }
+
+pub struct Stream {
+    priv phase: Phase
+    priv d: Decoder
+    /// The input from a little before the bit reader on.
+    priv input: Vec<u8>
+    /// The output that later parts may refer to.
+    priv made: Vec<u8>
+    /// The meta-block at hand: how long it is, or how much of it is left, and whether it is the last.
+    priv len: u64
+    priv last: bool
+    priv tables: BlockTables
+    /// How much input there has to be before the tables are worth another try.
+    priv retry_at: u64
+    /// How often tables were tried in vain, in the whole stream.
+    priv vain: u64
+    priv st: ChunkState
+    /// Kept until the output from before it is handed over.
+    priv failure: Option<Error>
+    priv sc: HuffScratch
+    priv pool: buf<u16>
+    priv cmd_pool: buf<u64>
+    priv lit_cache: buf<u16>
+    priv ctx_cache: buf<u32>
+}
+
+/// The bit reader may hold this many bytes that count as read.
+priv const READ_AHEAD: u64 = 8
+/// The stream keeps its literal tables from step to step, so none is made for a single call.
+priv const NO_LITERALS: [u16; 1] = [0]
+/// How much output more than the window is kept, at most. With less, moving it would take longer than decoding.
+priv const MAX_SLACK: u64 = 4_194_304
+
+pub fn Stream.new() -> Stream {
+    let d = Decoder.new(std.u64.MAX, 0)
+    d.streams = true
+    let tables = BlockTables {
+        mb: MetaBlocks { mlen: 0, lblk: block_state_empty(), iblk: block_state_empty(), dblk: block_state_empty(), npostfix: 0, ndirect: 0 },
+        modes: std.buf.new<u8>(), luniform: std.buf.new<u32>(), cmap_l_off: std.buf.new<u32>(), cmd_off: std.buf.new<u32>(),
+        cmap_d_off: std.buf.new<u32>(),
+    }
+    let st = chunk_state_new(d, tables.mb, 0)
+    Stream {
+        phase: .Window, d, input: [], made: [], len: 0, last: false, tables: move tables, retry_at: 0, vain: 0, st, failure: .None,
+        sc: huff_scratch_new(), pool: std.buf.new<u16>(), cmd_pool: std.buf.new<u64>(), lit_cache: std.buf.new<u16>(),
+        ctx_cache: std.buf.new<u32>(),
+    }
+}
+
+/// Adds the next piece of input. It is best to decode until [[Progress.Hungry]] first, because what waits
+/// takes memory.
+pub fn Stream.feed(mut s: Stream, piece: [u8]) {
+    let at = if s.phase is .Commands { s.st.b.at } else { s.d.bits.at }
+    if at > READ_AHEAD {
+        s.input.drop_front(at - READ_AHEAD)
+        if s.phase is .Commands { s.st.b.at = READ_AHEAD } else { s.d.bits.at = READ_AHEAD }
+    }
+    s.input.push_bytes(piece)
+}
+
+/// Says that no more input will come. What is left comes out, and then a stream that is not whole fails with
+/// [[Error.Truncated]].
+pub fn Stream.finish(mut s: Stream) { s.d.streams = false }
+
+/// Decodes a little, onto the end of `out`: 64 KiB at the most, or a dictionary word more. It never takes
+/// longer than a few milliseconds, whatever the input.
+pub fn Stream.step(mut s: Stream, mut out: Vec<u8>) -> Progress fails { Error } {
+    if s.failure is .Some(e) { fail e }
+    let start = s.made.len()
+    let bits = s.d.bits
+    let in_tables = s.phase is .Tables
+    if in_tables && s.d.streams && s.input.len() - bits.at < s.retry_at { return .Hungry }
+    let progress = match try step_phase(mut s) {
+        .Ok(p) => p
+        // Only the commands take back what they began by themselves.
+        .Err(.Truncated) if s.d.streams => {
+            s.d.bits = bits
+            // The tables are read from their start each time. If that happened for every byte that arrives, long
+            // ones would take quadratic time. Short ones may be tried often, but not in every block.
+            if in_tables {
+                let have = s.input.len() - bits.at
+                s.vain += 1
+                s.retry_at = have + 1 + if have < 4096 && s.vain < MAX_VAIN { 0 } else { have / 8 }
+            }
+            Progress.Hungry
+        }
+        .Err(e) => {
+            s.failure = .Some(e)
+            Progress.More
+        }
+    }
+    if s.made.len() == start { return progress }
+    out.push_bytes(s.made.view_of()[start..])
+    let window = s.d.window
+    let slack = std.num.max(std.num.min(window, MAX_SLACK), SLICE_CHUNK)
+    if s.made.len() > window + slack { s.made.drop_front(s.made.len() - window) }
+    progress
+}
+
+priv fn step_phase(mut s: Stream) -> Progress fails { Error } {
+    match s.phase {
+        .Window => {
+            s.d.window = (1u64 << read_wbits(s.input, mut s.d)?) - 16
+            s.phase = .Header
+        }
+        .Header => step_header(mut s)?
+        .Tables => {
+            s.tables = read_block_tables(s.input, mut s.d, s.len, mut s.sc, mut s.pool, mut s.cmd_pool)?
+            if s.tables.mb.iblk.current >= s.tables.cmd_off.len() { fail Error.InvalidStream }
+            s.st = chunk_state_new(s.d, s.tables.mb, s.made.len())
+            s.phase = .Commands
+        }
+        .Commands => return step_commands(mut s)?
+        .Stored | .Metadata => {
+            let n = std.num.min(std.num.min(s.len, s.input.len() - s.d.bits.at), SLICE_CHUNK)
+            if n == 0 { fail Error.Truncated }
+            if s.phase is .Stored { s.made.push_bytes(s.input.view_of()[s.d.bits.at..s.d.bits.at + n]) }
+            s.d.bits.at += n
+            s.len -= n
+            if s.len == 0 {
+                if s.phase is .Stored { sync_context(mut s.d, s.made.items) }
+                end_block(mut s)
+            }
+        }
+        .End => {
+            align_checked(s.input, mut s.d.bits)?
+            s.phase = .Whole
+        }
+        .Whole => return .Done
+    }
+    .More
+}
+
+/// Reads the header of a meta-block. It fails before it changes anything but the bit reader.
+priv fn step_header(mut s: Stream) fails { Error } {
+    match read_meta_header(s.input, mut s.d.bits)? {
+        .EmptyLast => s.phase = .End
+        .Compressed { mlen, islast } => {
+            s.len = mlen
+            s.last = islast
+            s.phase = .Tables
+            s.retry_at = 0
+        }
+        .Uncompressed { mlen } => {
+            align_checked(s.input, mut s.d.bits)?
+            begin_bytes(mut s, .Stored, mlen, false)
+        }
+        .Metadata { islast } => {
+            let n = read_metadata_length(s.input, mut s.d)?
+            begin_bytes(mut s, .Metadata, n, islast)
+        }
+    }
+}
+
+/// `len` whole bytes come next. The bit reader gives back those that it took already.
+priv fn begin_bytes(mut s: Stream, phase: Phase, len: u64, last: bool) {
+    s.d.bits = Bits { at: s.d.bits.at - s.d.bits.count / 8, buffer: 0, count: 0 }
+    s.len = len
+    s.last = last
+    s.phase = phase
+    if len == 0 { end_block(mut s) }
+}
+
+priv fn end_block(mut s: Stream) { s.phase = if s.last { .End } else { .Header } }
+
+/// Runs commands for one slice of output, as [[decode_commands]] does for a whole meta-block.
+priv fn step_commands(mut s: Stream) -> Progress fails { Error } {
+    let mlen = s.tables.mb.mlen
+    let start = s.made.len()
+    let grow = std.num.min(mlen - s.st.made, SLICE_CHUNK)
+    append_zeroed(mut s.made, grow)
+    s.st.pos = start
+    let dst: [u8] = s.made.items.slice_u8_mut(0, start + grow)
+    let result = try decode_chunk(
+        s.input, mut s.d, mut s.tables.mb, s.pool.view_of(), s.cmd_pool.view_of(),
+        s.tables.modes.view_of(), s.tables.luniform.view_of(), s.tables.cmap_l_off.view_of(), s.tables.cmd_off.view_of(),
+        s.tables.cmap_d_off.view_of(), mut dst, 0, std.u64.MAX, mut s.st, NO_LITERALS[0..0], mut s.lit_cache, mut s.ctx_cache,
+    )
+    let pos = s.st.pos
+    s.made.truncate(pos)
+    if result is .Err(e) { fail e }
+    match s.st.exit {
+        .Done => {}
+        .NeedLit => return .More
+        .NeedInput => return if pos > start { .More } else { .Hungry }
+        .NeedMatch => copy_part(mut s, pos, SLICE_CHUNK - (pos - start))
+        .NeedDict => {
+            let maxdist = std.num.min(pos, s.d.window)
+            let end = decode_dict_word(mut s.d, mut s.made, pos, 0, std.u64.MAX, mlen, s.st.made, s.st.p_dist, maxdist, s.st.p_clen)?
+            s.st.p1 = s.d.p1
+            s.st.p2 = s.d.p2
+            s.st.made += end - pos
+        }
+    }
+    if s.st.made < mlen { return .More }
+    s.d.bits = s.st.b
+    s.d.p1 = s.st.p1
+    s.d.p2 = s.st.p2
+    end_block(mut s)
+    .More
+}
+
+/// Copies the start of a match that does not fit into the slice, `room` bytes at the most. The next step does
+/// the rest.
+priv fn copy_part(mut s: Stream, pos: u64, room: u64) {
+    let n = std.num.min(s.st.p_clen, room)
+    append_zeroed(mut s.made, n)
+    let dst: [u8] = s.made.items.slice_u8_mut(0, pos + n)
+    copy_match_cold(mut dst, pos, s.st.p_dist, n)
+    let (p1, p2) = load_prev2(dst, pos + n, 0)
+    s.st.p1 = p1
+    s.st.p2 = p2
+    s.st.made += n
+    s.st.p_clen -= n
+    s.st.pending = if s.st.p_clen > 0 { .Match } else { .None }
+}

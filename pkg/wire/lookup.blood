@@ -24,6 +24,9 @@ pub layer Resolver.System: Resolver needs { Native, std.sys.Poll, std.sys.Clock 
 
 /// Asks the machine's resolver, but not for longer than the request may take.
 pub fn lookup(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> needs { Native, std.sys.Poll, std.sys.Clock } fails { Unresolved } {
+    // An address needs no name server, and must not wait in line behind names that do.
+    let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if address is .Some(ip) { return [ip] }
     let job = Native.lookup_start(host)
     if job == 0 { fail Unresolved { message: "the name is not valid, or no resources are left" } }
     defer Native.lookup_end(job)

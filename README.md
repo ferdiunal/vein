@@ -5,12 +5,11 @@
 <p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
 
 Vein is a headless browser written in [Blood](https://github.com/anomalyco/blood). It has its own HTML
-parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 2.6 MB program.
+parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 3.0 MB program.
 
-**Vein is young.** Version 0.2 can fetch a page or read saved HTML from standard input. It prints
-HTML, text or links and can check that a CSS selector matches before writing the result. It does
-not run JavaScript yet, so pages that build themselves in the browser can come out mostly empty.
-See [what works](#what-works).
+Vein fetches a page or reads HTML from standard input. It prints HTML, text, links, JSON or
+Markdown to standard output. Use a CSS selector to narrow the result or require a match
+before printing. See [what works](#what-works).
 
 ```console
 $ vein fetch https://en.wikipedia.org/wiki/Vein --select '#firstHeading, .shortdescription' --dump text
@@ -25,9 +24,9 @@ It needs OpenSSL 3 and glibc 2.34 or newer, so it runs on Ubuntu 22.04, Debian 1
 and anything newer. A bare container also needs the `ca-certificates` package.
 
 ```sh
-sha256sum -c vein-0.2.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.2.0-linux-x86_64.tar.gz
-./vein-0.2.0/vein --version
+sha256sum -c vein-0.4.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.4.0-linux-x86_64.tar.gz
+./vein-0.4.0/vein --version
 ```
 
 To build it yourself, you need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -36,6 +35,7 @@ clang, and the OpenSSL 3 headers (`openssl-devel` or `libssl-dev`):
 ```sh
 git clone https://github.com/ferdiunal/vein && cd vein
 blood build vein.main --release -o vein
+cp apps/vein/vein-browser.py .  # optional, for Chrome rendering
 ```
 
 ## Use
@@ -55,13 +55,17 @@ and uses the URL to resolve links. It makes no network requests.
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`fetch` and `parse` accept `--dump`, `--select`, `--require` and `--output`. The other options apply to
-`fetch` only. To read JSON-LD embedded in a page, use
+`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--select`, `--require` and `--output`.
+The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 `--select 'script[type="application/ld+json"]' --dump content`.
 
 | Option | What it does |
 |---|---|
 | `--dump html\|text\|content\|links` | Parsed HTML (default), visible text, DOM `textContent` or links |
+| `--json` | Print the page as a single JSON value. Same as `--dump json` |
+| `--markdown` | Print Markdown. Same as `--dump markdown` |
+| `--no-browser` | Use Vein's HTTP client only, without Chrome or Python |
+| `--show-browser` | Show Chrome for manual verification with JSON or Markdown |
 | `--select CSS` | Print only the elements that match |
 | `--require CSS` | Fail before writing output if the HTML has no matching element |
 | `--output FILE`, `-o` | Write to a file |
@@ -78,11 +82,62 @@ Vein exits with 0 on success, 1 on failure or a partial page, and 2 for a comman
 HTTP status alone does not determine success. A sign-in page can return 200, for example.
 Use `--require` to check that the expected content is present.
 
+## JSON and Markdown
+
+Choose one format. The result goes to stdout and diagnostics go to stderr. These examples
+print directly to the terminal.
+
+```sh
+vein fetch 'https://httpbin.org/html' --json
+vein fetch 'https://httpbin.org/html' --markdown --no-browser
+vein fetch 'https://httpbin.org/html' --json --select h1 | jq '.headings'
+printf '%s\n' '<h1>First light</h1><p>Read <a href="/more">more</a>.</p>' |
+  vein parse https://example.com/ --markdown
+```
+
+For HTML, `--json` prints one object with the page URL, title and all readable text.
+Use `--select` to limit the text and collections to matching elements. The URL and
+document title stay available. A JSON response from an API passes through unchanged.
+
+| Field | Contents |
+|---|---|
+| `url`, `title`, `text` | Page address, title and readable text in document order |
+| `headings` | One `level` and `text` pair per heading |
+| `links`, `images` | Links with `href` and `text`, images with `src` and `alt`. Relative addresses resolve against the page base |
+| `tables` | Tables in document order, each containing rows of cell text |
+| `meta` | Each tag's `name` and `content`, including repeated names |
+| `jsonld` | One object or array per valid JSON-LD block up to 2 MiB, preserving `@graph` entries |
+
+When the full page is about one product, `title` holds the product name.
+The object also includes `price`, `availability` and `seller`. Missing availability
+or seller is `null`. For just the offer fields, pipe the result through
+`jq '{title, price, availability, seller}'`.
+
+The text skips scripts, styles and elements with the `hidden` attribute. The native
+client reads the HTML the server sends and does not evaluate stylesheets or JavaScript.
+Markdown keeps headings, lists, links, code and simple tables. For a product with a price,
+`--markdown` prints a short summary. Use `--select body` for the whole body in Markdown.
+
+JSON and Markdown requests use browser headers. Vein normally fetches the HTML directly.
+For HTTPS paths containing `/dp/` or `/gp/product/` and a ten-character code, Vein uses
+headless Chrome by default. Add `--no-browser` to stay in the native client. A verification
+page can leave this mode without usable data. HTTP errors and detected verification pages
+produce a nonzero exit status and no result. If a page at such an address does not show the
+item, `--markdown` fails too, and `--json` prints the page with a warning on stderr. A page
+that names a different item is an error in both formats.
+
+Chrome rendering needs `vein-browser.py` next to the executable, Google Chrome,
+Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Use
+`--show-browser` on a desktop to complete verification yourself. Chrome's connections go
+through a proxy inside the helper, which only allows public addresses on port 443. Custom
+network options, including `--obey-robots`, keep requests in the native client. Offline
+`parse` never launches Chrome.
+
 ## Use it from an AI assistant
 
 `vein mcp` lets assistants such as Claude open and read pages, through the
 [Model Context Protocol](https://modelcontextprotocol.io). The assistant starts the program itself.
-Version 0.2.0 does not have this command yet, so build Vein from source. For Claude Code:
+Version 0.4.0 does not have this command yet, so build Vein from source. For Claude Code:
 
 ```sh
 claude mcp add vein -- /path/to/vein mcp
@@ -113,14 +168,16 @@ ends. Assistants that share one running server also share its active tab.
 
 ## Good to know
 
-- **The default user agent is `Vein/0.2.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
+- **The default user agent is `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
   different pages depending on the request headers. `--browser-headers` changes HTTP headers only.
   Vein keeps its own TLS stack and reports a 403 without retrying.
 - **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own.
   With `--browser-headers`, the page must be allowed for both Vein and the user agent sent.
-- **Private addresses are refused** unless you allow them, also after a redirect and also when a public
+- **The native HTTP client refuses private addresses** unless you allow them, also after a redirect and also when a public
   name points to one. So a page cannot send Vein to your router or to a cloud's metadata service. With a
   proxy, the proxy looks names up, and that check is its job.
+- **Credentials stay with the site you name.** When a redirect leads to another origin, Vein drops
+  `Authorization`, `Cookie` and `Proxy-Authorization` headers given with `--header`. Other headers go along.
 - **Certificates are always checked.** There is no option to turn that off.
 
 ## What works
@@ -132,8 +189,7 @@ ends. Assistants that share one running server also share its active tab.
 | Character encodings | Done. All 39 of the web, found out as browsers do |
 | Cookies, `robots.txt`, redirects | Done |
 | MCP server for AI assistants | Done for reading pages. Clicking and typing need JavaScript |
-| HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
-| HTTP/2 | The protocol is there, not yet connected to TLS |
+| HTTP/2 and HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
 | JavaScript (V8) | Scripts, values and callbacks work inside `pkg/v8`. No web APIs yet |
 | Chrome DevTools Protocol, screenshots, layout | Planned |
 
@@ -147,6 +203,7 @@ blood test pkg/html apps/vein                 # the tests of some packages
 blood test                                    # all of them; pkg/v8 needs the V8 headers
 node apps/vein/check.mjs ./vein               # the program against a small local site
 node apps/vein/check_mcp.mjs ./vein           # the same for vein mcp
+python3 apps/vein/browser_test.py ./vein      # the same with Chrome, for vein-browser.py
 ```
 
 [docs/DESIGN.md](docs/DESIGN.md) explains the packages, the rules they follow, and the known limits. The

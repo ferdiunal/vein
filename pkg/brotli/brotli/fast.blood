@@ -3,7 +3,7 @@ namespace brotli
 
 /// Why [[decode_chunk]] returned from a chunked output slice.
 @derive(Eq, Copy)
-priv enum ChunkExit { Done, NeedLit, NeedMatch, NeedDict }
+priv enum ChunkExit { Done, NeedLit, NeedMatch, NeedDict, NeedInput }
 
 /// Which stage of an in-flight command [[decode_chunk_slow_one]] resumes.
 @derive(Eq, Copy)
