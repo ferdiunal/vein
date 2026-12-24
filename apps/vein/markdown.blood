@@ -5,12 +5,17 @@ priv struct Markdown {
     out: str = ""
     breaks: u64 = 0
     space: bool = false
-    /// Wait for the first word before writing a bullet, heading or inline delimiter.
+    /// Wait for the first word before writing a bullet or a heading.
     bullet: str = ""
     heading: str = ""
-    pending: Vec<str> = []
-    /// The text of a link is being written. It stays on one line, since a blank one would end the link.
-    in_link: bool = false
+    /// The marks and links around the current text, outermost first.
+    inlines: Vec<Inline> = []
+    /// Everything stays on one line: always in a table cell, and in a heading once it has begun.
+    is_cell: bool = false
+    in_heading: bool = false
+    /// The heading inside a link that gets the link, and where it leads.
+    linked: Option<dom.NodeId> = .None
+    address: str = ""
     /// Zero for a bullet list, the next item number otherwise.
     lists: Vec<u64> = []
     indent: u64 = 0
@@ -18,33 +23,60 @@ priv struct Markdown {
     /// How long `out` may grow, and how many bytes of addresses were read. Either can end the walk.
     max: u64
     read: u64 = 0
+    /// Cells that were added so that others stay in their column.
+    padding: u64 = 0
+}
+
+/// A mark around text, such as `**`, or a link. It is written with the first word and closed at the end of the
+/// line, because Markdown ends both there. A mark starts again on the next line.
+priv struct Inline {
+    open: str
+    close: str
+    is_link: bool = false
+    is_open: bool = false
+    /// The link was written.
+    is_done: bool = false
+    /// The link has words. Images before them stay outside.
+    waits: bool = false
 }
 
 priv enum MarkdownStep {
     Enter(dom.NodeId)
     Leave(dom.NodeId)
-    Close(str)
+    /// The end of the innermost [[Inline]].
+    Close
 }
 
-/// An explicit stack keeps the depth of the page off the call stack.
-///
+/// What comes next in the output.
+@derive(Copy, Eq)
+priv enum Piece {
+    Words
+    Image
+    /// A line that has to stand as it is: of code, of a table or a rule.
+    Line
+}
+
 /// It ends soon after `max` bytes. Quotes and links can make the output much longer than the page.
 priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 = std.u64.MAX) -> str {
     let m = Markdown { max }
-    // For copies of a text. Once it is used up, they stay.
+    // For looking ahead. Once it is used up, copies of a text stay and tables are read through.
     let steps = MAX_STEPS
+    m.walk(t, root, base, mut steps)
+    m.out
+}
+
+/// An explicit stack keeps the depth of the page off the call stack. Only a table cell starts another walk, and
+/// that one reads through any table in the cell.
+priv fn Markdown.walk(mut m: Markdown, t: dom.DomTree, root: dom.NodeId, base: std.url.Url, mut steps: u64) {
     let todo: Vec<MarkdownStep> = [.Enter(root)]
     while todo.try_pop() is .Some(step) {
-        if m.out.len() > max { break }
-        if max < std.u64.MAX && m.read > MAX_STEPS {
+        if m.out.len() > m.max { break }
+        if m.max < std.u64.MAX && m.read > MAX_STEPS {
             m.out.push("\n...(the page goes on, but its links are too long to read them all)")
             break
         }
         match step {
-            .Close(mark) => if m.pending.try_pop() is .None {
-                m.out.push(mark)
-                if mark.starts_with("](") { m.in_link = false }
-            }
+            .Close => if m.inlines.try_pop() is .Some(inline) && inline.is_open { m.out.push(inline.close) }
             .Leave(id) => if t.node(id) is .Some(n) && n.as_element() is .Some(name) { m.leave(name.local) }
             .Enter(id) => {
                 let .Some(node) = t.node(id) else { continue }
@@ -53,32 +85,58 @@ priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 =
                     let name = q.local
                     if is_unseen(name) || is_hidden(node) { continue }
                     if id != root && is_second_copy(t, node, root, mut steps) { continue }
+                    if name == "table" && !m.is_one_line() && !m.is_linking() && !is_layout(t, node, mut steps) {
+                        m.table(t, id, base, mut steps)
+                        continue
+                    }
                     match name {
-                        "br" => { m.line(1); continue }
-                        "hr" => { m.line(2); m.begin(); m.out.push("---"); m.line(2); continue }
-                        "code" | "pre" => { m.code(visible_text(t, id), name == "pre"); continue }
-                        "table" if m.in_link || m.pending.contains("[") => {
-                            m.line(2)
-                            m.words(visible_text(t, id))
-                            m.line(2)
+                        "br" => {
+                            // One after the end of a line makes an empty line.
+                            if m.is_linking() { m.space = true } else { m.line(if m.breaks > 0 { 2 } else { 1 }) }
                             continue
                         }
-                        "table" => { m.table(t, id); continue }
-                        "img" => {
-                            if node.get_attribute("alt") is .Some(alt) { m.words(alt) }
+                        "hr" => {
+                            m.line(2)
+                            if !m.is_one_line() { m.begin(.Line); m.out.push("---"); m.line(2) }
                             continue
                         }
-                        "b" | "strong" => { m.pending.push("**"); todo.push(.Close("**")) }
-                        "i" | "em" => { m.pending.push("*"); todo.push(.Close("*")) }
-                        "s" | "del" | "strike" => { m.pending.push("~~"); todo.push(.Close("~~")) }
-                        "a" => if node.get_attribute("href") is .Some(href) && markdown_link(base, href) is .Some(link) {
+                        "code" => { m.code(visible_text(t, id)); continue }
+                        "pre" => {
+                            if m.is_one_line() { m.code(visible_text(t, id)) } else { m.code_block(visible_text(t, id), code_language(t, node)) }
+                            continue
+                        }
+                        "img" => { m.image(node, base); continue }
+                        "b" | "strong" => if m.mark("**", "**") { todo.push(.Close) }
+                        "i" | "em" => if m.mark("*", "*") { todo.push(.Close) }
+                        "s" | "del" | "strike" => if m.mark("~~", "~~") { todo.push(.Close) }
+                        // Markdown has no sign for these, but takes the tags. 10<sup>6</sup> is not 106.
+                        "sup" | "sub" => if !starts_with_link(t, id) && m.mark("<$name>", "</$name>") { todo.push(.Close) }
+                        // There are no links in links. A page can only have them with a table in between.
+                        "a" => if !m.has_link() && node.get_attribute("href") is .Some(href) && markdown_link(base, href) is .Some(link) {
                             m.read += link.len()
-                            m.pending.push("[")
-                            todo.push(.Close("]($link)"))
+                            let (heading, has_words, has_image) = link_content(t, id, mut steps)
+                            if heading is .Some(_) { m.linked = heading; m.address = link.clone() }
+                            else { m.link(link, has_words); todo.push(.Close) }
+                            if !has_words && !has_image {
+                                // An icon. What a screen reader says for it is the best name there is. One that leads to
+                                // a place on this page only marks that place.
+                                if href.trim().starts_with("#") { continue }
+                                for label in ["aria-label", "title"] {
+                                    if node.get_attribute(label) is .Some(text) && !text.trim().is_empty() { m.words(text); break }
+                                }
+                                continue
+                            }
                         }
+                        "td" | "th" => todo.push(.Leave(id))
                         _ => if breaks_around(name) > 0 {
                             m.enter(node, name)
                             todo.push(.Leave(id))
+                            if m.linked is .Some(at) && at == id {
+                                let address = m.address.clone()
+                                m.link(address, true)
+                                todo.push(.Close)
+                                m.linked = .None
+                            }
                         }
                     }
                 }
@@ -90,15 +148,115 @@ priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 =
             }
         }
     }
-    m.out
+}
+
+/// An address that cannot end a link or a table cell early.
+priv fn markdown_address(address: str) -> str {
+    address.replace("(", "%28").replace(")", "%29").replace("|", "%7C")
 }
 
 priv fn markdown_link(base: std.url.Url, href: str) -> Option<str> {
     let .Ok(url) = try base.resolve(href.trim()) else { return .None }
     if url.scheme != "http" && url.scheme != "https" && url.scheme != "mailto" && url.scheme != "tel" { return .None }
     if !url.userinfo.is_empty() { return .None }
-    .Some(url.text.replace("(", "%28").replace(")", "%29"))
+    .Some(markdown_address(url.text))
 }
+
+/// The first heading with text in a link, and whether the link has any words or an image with a description. A
+/// card often is one link around a heading, a picture and a summary.
+priv fn link_content(t: dom.DomTree, link: dom.NodeId, mut steps: u64) -> (Option<dom.NodeId>, bool, bool) {
+    let has_words = false
+    let has_image = false
+    let at = t.next_in_subtree(link, link)
+    while at is .Some(id) {
+        if steps == 0 { break }
+        steps -= 1
+        let .Some(n) = t.node(id) else { break }
+        if n.as_element() is .Some(q) {
+            if is_unseen(q.local) || is_hidden(n) { at = t.next_after_subtree(link, id); continue }
+            if is_heading(q.local) && !read_text(t, id, mut steps, .All).trim().is_empty() { return (.Some(id), true, true) }
+            if q.local == "img" && n.get_attribute("alt") is .Some(alt) { has_image = has_image || !alt.trim().is_empty() }
+        }
+        if n.data is .Text(s) && !s.trim().is_empty() { has_words = true }
+        at = t.next_in_subtree(link, id)
+    }
+    (.None, has_words, has_image)
+}
+
+/// Whether the first thing in an element is a link, as in the number of a footnote.
+priv fn starts_with_link(t: dom.DomTree, root: dom.NodeId) -> bool {
+    let at = t.next_in_subtree(root, root)
+    for _ in 0..8 {
+        let .Some(id) = at else { return false }
+        let .Some(n) = t.node(id) else { return false }
+        if n.is_html("a") { return true }
+        at = t.next_in_subtree(root, id)
+    }
+    false
+}
+
+priv fn is_heading(name: str) -> bool {
+    name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6'
+}
+
+/// Whether a table only arranges the page. Markdown can show a table when each cell fits on a line.
+priv fn is_layout(t: dom.DomTree, table: dom.Node, mut steps: u64) -> bool {
+    if table.get_attribute("role") is .Some(role) && (role == "presentation" || role == "none") { return true }
+    let rows: u64 = 0
+    let columns: u64 = 0
+    let has_columns = false
+    let length: u64 = 0
+    let at = t.next_in_subtree(table.id, table.id)
+    while at is .Some(id) {
+        if steps == 0 { return true }
+        steps -= 1
+        let .Some(n) = t.node(id) else { break }
+        if n.data is .Text(s) {
+            length += s.trim().len()
+            if length > 2_000 { return true }
+        }
+        if n.as_element() is .Some(q) {
+            let name = q.local
+            if is_unseen(name) || is_hidden(n) { at = t.next_after_subtree(table.id, id); continue }
+            if name == "table" || is_heading(name) { return true }
+            if name == "pre" && read_text(t, id, mut steps, .All).contains("\n") { return true }
+            if name == "tr" { columns = 0 }
+            if name == "td" || name == "th" {
+                if columns == 0 { rows += 1 }
+                columns += 1
+                has_columns = has_columns || columns > 1
+                length = 0
+            }
+        }
+        at = t.next_in_subtree(table.id, id)
+    }
+    rows < 2 || !has_columns
+}
+
+/// Starts a mark, unless the same one is around it already.
+priv fn Markdown.mark(mut m: Markdown, open: str, close: str) -> bool {
+    for inline in m.inlines { if inline.open == open { return false } }
+    m.inlines.push(Inline { open: open.clone(), close: close.clone() })
+    true
+}
+
+priv fn Markdown.has_link(m: Markdown) -> bool {
+    for inline in m.inlines { if inline.is_link { return true } }
+    false
+}
+
+priv fn Markdown.link(mut m: Markdown, address: str, has_words: bool) {
+    m.inlines.push(Inline { open: "[", close: "]($address)", is_link: true, waits: has_words })
+}
+
+/// Whether the text of a link comes or has begun.
+priv fn Markdown.is_linking(m: Markdown) -> bool {
+    for inline in m.inlines { if inline.is_link && !inline.is_done { return true } }
+    false
+}
+
+/// Whether nothing can start a line of its own here.
+priv fn Markdown.is_one_line(m: Markdown) -> bool { m.is_cell || m.in_heading || !m.heading.is_empty() }
 
 priv fn Markdown.enter(mut m: Markdown, node: dom.Node, name: str) {
     match name {
@@ -137,8 +295,10 @@ priv fn Markdown.leave(mut m: Markdown, name: str) {
         }
         "li" => { m.indent -= 1; m.bullet.clear(); m.line(1) }
         "blockquote" => { m.quotes -= 1; m.line(2) }
+        // Cells of one row stay on one line.
+        "td" | "th" => m.space = true
         _ => {
-            if name.starts_with("h") && name.len() == 2 { m.heading.clear() }
+            if is_heading(name) { m.heading.clear(); m.in_heading = false }
             m.line(breaks_around(name))
         }
     }
@@ -148,31 +308,55 @@ priv fn Markdown.line(mut m: Markdown, count: u64) {
     if m.bullet.is_empty() && m.heading.is_empty() { m.breaks = std.num.max(m.breaks, count) }
 }
 
-priv fn Markdown.begin(mut m: Markdown) {
-    if m.in_link {
+priv fn Markdown.begin(mut m: Markdown, piece: Piece) {
+    if m.is_cell || m.in_heading {
         m.space = m.space || m.breaks > 0
         m.breaks = 0
         m.bullet.clear()
         m.heading.clear()
     }
     if m.breaks > 0 || m.out.is_empty() {
-        if !m.out.is_empty() { m.out.push(if m.breaks == 2 { "\n\n" } else { "\n" }) }
+        m.end_line()
+        if !m.out.is_empty() {
+            // Two spaces keep the next line apart when it goes on with text. Otherwise both become one line.
+            let goes_on = piece != .Line && m.bullet.is_empty() && m.heading.is_empty()
+            m.out.push(if m.breaks == 2 { "\n\n" } else if goes_on { "  \n" } else { "\n" })
+        }
         // Bound indentation so very deep nesting cannot turn a short page into gigabytes.
-        for _ in 0..std.num.min(m.quotes, 32) { m.out.push("> ") }
         let depth = if m.indent > 0 && !m.bullet.is_empty() { m.indent - 1 } else { m.indent }
-        for _ in 0..std.num.min(depth, 16) { m.out.push("    ") }
+        if !m.is_cell {
+            for _ in 0..std.num.min(m.quotes, 32) { m.out.push("> ") }
+            for _ in 0..std.num.min(depth, 16) { m.out.push("    ") }
+        }
     } else if m.space { m.out.push(" ") }
     m.breaks = 0
     m.space = false
     m.out.push(m.bullet)
     m.bullet.clear()
+    m.in_heading = m.in_heading || !m.heading.is_empty()
     m.out.push(m.heading)
     m.heading.clear()
-    for mark in m.pending {
-        m.out.push(mark)
-        if mark == "[" { m.in_link = true }
+    if piece == .Line { return }
+    for i in 0..m.inlines.len() {
+        if m.inlines[i].waits {
+            if piece == .Image { return }
+            m.inlines[i].waits = false
+        }
+        if m.inlines[i].is_open || m.inlines[i].is_done { continue }
+        m.out.push(m.inlines[i].open)
+        m.inlines[i].is_open = true
     }
-    m.pending.clear()
+}
+
+priv fn Markdown.end_line(mut m: Markdown) {
+    let i = m.inlines.len()
+    while i > 0 {
+        i -= 1
+        if !m.inlines[i].is_open { continue }
+        m.out.push(m.inlines[i].close)
+        m.inlines[i].is_open = false
+        m.inlines[i].is_done = m.inlines[i].is_link
+    }
 }
 
 priv fn Markdown.words(mut m: Markdown, s: str) {
@@ -181,10 +365,25 @@ priv fn Markdown.words(mut m: Markdown, s: str) {
         if std.text.is_ascii_space(s.byte(at)) { m.space = true; at += 1; continue }
         let start = at
         while at < s.len() && !std.text.is_ascii_space(s.byte(at)) { at += 1 }
-        let leading = m.out.is_empty() || m.breaks > 0
-        m.begin()
+        let is_heading = m.in_heading || !m.heading.is_empty()
+        // Number signs at the end of a heading would be left out.
+        let leading = if is_heading { s.byte(start) == '#' } else { !m.is_cell && (m.out.is_empty() || m.breaks > 0) }
+        m.begin(.Words)
         markdown_escape(mut m.out, s[start..at], leading)
     }
+}
+
+/// An image without a description is decoration, or says nothing to a reader of text.
+priv fn Markdown.image(mut m: Markdown, node: dom.Node, base: std.url.Url) {
+    let .Some(raw) = node.get_attribute("alt") else { return }
+    let description = single_line(raw)
+    if description.is_empty() { return }
+    let .Some(source) = image_address(node, base) else { m.words(description); return }
+    m.read += source.len()
+    m.begin(.Image)
+    m.out.push("![")
+    markdown_escape(mut m.out, description, false)
+    m.out.push("](${markdown_address(source)})")
 }
 
 priv fn markdown_escape(mut out: str, text: str, leading: bool) {
@@ -208,84 +407,186 @@ priv fn markdown_escape(mut out: str, text: str, leading: bool) {
     out.push(text[start..])
 }
 
-/// Use a fence longer than any backtick run in the original code.
-priv fn Markdown.code(mut m: Markdown, text: str, block: bool) {
-    if text.is_empty() { return }
-    let width: u64 = if block { 3 } else { 1 }
+/// A fence longer than any backtick run in the code.
+priv fn fence_for(text: str, least: u64) -> str {
+    let width = least
     let run: u64 = 0
     for i in 0..text.len() {
         run = if text.byte(i) == '`' { run + 1 } else { 0 }
         width = std.num.max(width, run + 1)
     }
-    let fence = std.text.repeat("`", width)
-    if block { m.line(2) }
-    m.begin()
-    m.out.push(fence)
-    if block {
-        for line in text.lines() {
-            if m.out.len() > m.max { break }
-            m.line(1)
-            m.begin()
-            m.out.push(line)
-        }
-        m.line(1)
-        m.begin()
-    } else {
-        let pad = text.starts_with("`") || text.ends_with("`")
-        if pad { m.out.push(" ") }
-        m.out.push(text.replace("\n", " "))
-        if pad { m.out.push(" ") }
-    }
-    m.out.push(fence)
-    if block { m.line(2) }
+    std.text.repeat("`", width)
 }
 
-/// The first row with text supplies the headings, one for each column of the widest row. Flatten each cell
-/// to one line.
-priv fn Markdown.table(mut m: Markdown, t: dom.DomTree, table: dom.NodeId) {
+priv fn Markdown.code(mut m: Markdown, text: str) {
+    let line = if m.is_cell { single_line(text).replace("|", "\\|") } else { text.replace("\n", " ") }
+    if line.trim().is_empty() { return }
+    let fence = fence_for(line, 1)
+    let pad = if line.starts_with("`") || line.ends_with("`") { " " } else { "" }
+    m.begin(.Words)
+    m.out.push("$fence$pad$line$pad$fence")
+}
+
+priv fn Markdown.code_block(mut m: Markdown, text: str, language: str) {
+    if text.is_empty() { return }
+    let fence = fence_for(text, 3)
     m.line(2)
-    let lines: Vec<(str, u64)> = []
-    let width: u64 = 0
+    m.begin(.Line)
+    m.out.push("$fence$language")
+    for line in text.lines() {
+        if m.out.len() > m.max { break }
+        m.line(1)
+        m.begin(.Line)
+        m.out.push(line)
+    }
+    m.line(1)
+    m.begin(.Line)
+    m.out.push(fence)
+    m.line(2)
+}
+
+/// The language that a class names on the code, or on the element right around or inside it.
+priv fn code_language(t: dom.DomTree, pre: dom.Node) -> str {
+    let places: Vec<Option<dom.NodeId>> = [.Some(pre.id), pre.first_child, pre.parent]
+    for at in places {
+        let .Some(id) = at else { continue }
+        let .Some(n) = t.node(id) else { continue }
+        let .Some(class) = n.get_attribute("class") else { continue }
+        let after_brush = false
+        for word in std.text.split_whitespace(class) {
+            let name: str = if after_brush { word.replace(";", "") } else { "" }
+            for prefix in ["language-", "lang-", "highlight-source-"] {
+                if word.starts_with(prefix) { name = word[prefix.len()..].clone() }
+            }
+            after_brush = word == "brush:"
+            if is_language(name) { return name }
+        }
+    }
+    ""
+}
+
+priv fn is_language(name: str) -> bool {
+    if name.is_empty() || name.len() > 30 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '+' && b != '#' && b != '.' && b != '_' { return false }
+    }
+    true
+}
+
+/// What is below `root` on one line.
+priv fn Markdown.cell(mut m: Markdown, t: dom.DomTree, root: dom.NodeId, base: std.url.Url, mut steps: u64) -> str {
+    let inner = Markdown { max: m.max, read: m.read, is_cell: true }
+    inner.walk(t, root, base, mut steps)
+    inner.end_line()
+    m.read = inner.read
+    inner.out
+}
+
+priv const MAX_PADDING: u64 = 1_000_000
+
+/// The first row with text supplies the headings, one for each column of the widest row. A cell that spans
+/// rows or columns leaves empty ones, so that all others stay in their column. Titles across the whole table
+/// come before it.
+priv fn Markdown.table(mut m: Markdown, t: dom.DomTree, table: dom.NodeId, base: std.url.Url, mut steps: u64) {
+    m.line(2)
     let rows = t.children(table)
+    for id in rows {
+        if t.node(id) is .Some(n) && n.is_html("caption") && !is_hidden(n) {
+            let caption = m.cell(t, id, base, mut steps)
+            if !caption.is_empty() { m.begin(.Line); m.out.push(caption); m.line(2) }
+        }
+    }
+    let lines: Vec<(str, u64)> = []
+    // The only cell of each row at the start.
+    let titles: Vec<str> = []
+    let size: u64 = 0
+    let width: u64 = 0
+    // For each column, how many more rows a cell from above takes.
+    let taken: Vec<u64> = []
     rows.reverse()
     while rows.try_pop() is .Some(id) {
+        if size > m.max { break }
         let .Some(n) = t.node(id) else { continue }
         if is_hidden(n) { continue }
         if n.is_html("thead") || n.is_html("tbody") || n.is_html("tfoot") {
             let group = t.children(id)
             group.reverse()
             rows.append_copy(group)
+            taken.clear()
             continue
         }
         if !n.is_html("tr") { continue }
         let columns: u64 = 0
         let has_text = false
+        let cells: u64 = 0
+        let title: str = ""
         let row = "|"
         for child in t.children(id) {
             let .Some(cell) = t.node(child) else { continue }
             if !(cell.is_html("th") || cell.is_html("td")) || is_hidden(cell) { continue }
-            let text = visible_text(t, child).replace("\n", " ")
+            while columns < taken.len() && taken[columns] > 0 { taken[columns] -= 1; row.push("  |"); columns += 1; m.padding += 1 }
+            let text = m.cell(t, child, base, mut steps)
             has_text = has_text || !text.is_empty()
-            row.push(" ")
-            markdown_escape(mut row, text, false)
-            row.push(" |")
-            columns += 1
+            if cells == 0 { title = text.clone() }
+            cells += 1
+            row.push(" $text |")
+            let has_room = m.padding < MAX_PADDING && row.len() <= m.max
+            let across = if has_room { span_of(cell, "colspan", 1_000) } else { 1 }
+            let down = if has_room { span_of(cell, "rowspan", 65_534) } else { 1 }
+            for i in 0..across {
+                if i > 0 { row.push("  |"); m.padding += 1 }
+                if columns < taken.len() { taken[columns] = down - 1 } else { taken.push(down - 1) }
+                columns += 1
+            }
         }
+        // Cells from above can also be at the end.
+        let last = taken.len()
+        while last > columns && taken[last - 1] == 0 { last -= 1 }
+        while columns < last {
+            if taken[columns] > 0 { taken[columns] -= 1 }
+            row.push("  |")
+            columns += 1
+            m.padding += 1
+        }
+        if m.padding >= MAX_PADDING { taken.clear() }
         if !has_text { continue }
         width = std.num.max(width, columns)
+        size += row.len()
+        if cells == 1 && columns > 1 && titles.len() == lines.len() { titles.push(title) }
         lines.push((row, columns))
     }
-    for i in 0..lines.len() {
-        let (row, columns) = lines[i]
-        m.line(1)
-        m.begin()
-        m.out.push(row)
-        if i > 0 { continue }
-        for _ in columns..width { m.out.push("  |") }
-        m.line(1)
-        m.begin()
-        m.out.push("|")
-        for _ in 0..width { m.out.push(" --- |") }
+    let first: u64 = 0
+    while first < titles.len() && lines[first].1 == width {
+        m.line(2)
+        m.begin(.Line)
+        m.out.push(titles[first])
+        first += 1
     }
     m.line(2)
+    for i in first..lines.len() {
+        let (row, columns) = lines[i]
+        m.line(1)
+        m.begin(.Line)
+        m.out.push(row)
+        if i > first { continue }
+        for _ in columns..width { m.out.push("  |") }
+        m.line(1)
+        m.begin(.Line)
+        m.out.push("|")
+        for _ in 0..width {
+            if m.out.len() > m.max { break }
+            m.out.push(" --- |")
+        }
+    }
+    m.line(2)
+}
+
+/// Zero rows mean all that follow.
+priv fn span_of(cell: dom.Node, name: str, most: u64) -> u64 {
+    let .Some(text) = cell.get_attribute(name) else { return 1 }
+    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+    let .Some(count) = parsed else { return 1 }
+    if count == 0 { return if name == "rowspan" { most } else { 1 } }
+    std.num.min(count, most)
 }

@@ -1,6 +1,8 @@
 /// Tests of the Markdown renderer.
 namespace vein
 
+priv const PAGES: str = "https://docs.example/guide"
+
 priv fn markdown_of(page: str) -> str fails { std.Malformed } {
     let t = html.parse_html(page)
     markdown(t, t.document(), std.url.parse("https://docs.example/guide/start")?)
@@ -8,7 +10,7 @@ priv fn markdown_of(page: str) -> str fails { std.Malformed } {
 
 test "markdown headings, paragraphs and inline marks" {
     let page = "<h1> Başlık </h1><h3>Alt</h3><p>Bir <strong>iki</strong> <em>üç</em>.<br>Satır</p><p>Son.</p>"
-    assert markdown_of(page)? == "# Başlık\n\n### Alt\n\nBir **iki** *üç*.\nSatır\n\nSon."
+    assert markdown_of(page)? == "# Başlık\n\n### Alt\n\nBir **iki** *üç*.  \nSatır\n\nSon."
     assert markdown_of("<h6>Six</h6><p><b> x </b> y <i></i></p>")? == "###### Six\n\n**x** y"
 }
 
@@ -51,19 +53,82 @@ test "markdown keeps a heading inside its list item" {
     assert markdown_of("<ul><li><h5></h5>Metin</ul>")? == "- Metin"
 }
 
-test "markdown keeps the text of a link on one line" {
-    let page = "<a href='x'><h5>Bulut</h5><div>Ölçek</div><div>Hizmet</div></a><a href='y'>Diğer</a>"
-    assert markdown_of(page)? == "##### [Bulut Ölçek Hizmet](https://docs.example/guide/x)\n[Diğer](https://docs.example/guide/y)"
-    assert markdown_of("<a href='x'>Metin<h5>Başlık</h5><ul><li>Bir</ul></a><p>Son</p>")? == "[Metin Başlık Bir](https://docs.example/guide/x)\n\nSon"
-    let table = "<a href='x'><table><tr><td>Boy<td>10<tr><td>En<td>5</table></a>"
-    assert markdown_of(table)? == "[Boy 10 En 5](https://docs.example/guide/x)"
+test "markdown breaks lines so that they stay apart when it is shown" {
+    assert markdown_of("<div>Bir</div><div>İki</div>")? == "Bir  \nİki"
+    assert markdown_of("<h1>Gurur<br>ve <div>Önyargı</div></h1><p>Metin</p>")? == "# Gurur ve Önyargı\n\nMetin"
+    let page = "<h2>Bir<hr>iki</h2><h2><pre>a\nb</pre></h2><h2><table><tr><td>c<td>d<tr><td>e<td>f</table></h2><p>Son</p>"
+    assert markdown_of(page)? == "## Bir iki\n\n## `a b`\n\n## c d e f\n\nSon"
+    // An empty line parts paragraphs on older pages.
+    assert markdown_of("Bir<br><br>iki<br> <br><br>üç<div>dört<br></div>beş")? == "Bir\n\niki\n\nüç  \ndört  \nbeş"
+    assert markdown_of("<a href='x'>Bir<br>iki</a>")? == "[Bir iki]($PAGES/x)"
+}
+
+test "markdown links the heading of a card, or else its first line" {
+    assert markdown_of("<a href='x'><p>Spor</p><h2>Başlık</h2><p>Özet</p></a><p>Son</p>")? == "Spor\n\n## [Başlık]($PAGES/x)\n\nÖzet\n\nSon"
+    assert markdown_of("<a href='x'><div>Ad</div><div>Fiyat</div></a><a href='y'>Diğer</a>")? == "[Ad]($PAGES/x)  \nFiyat  \n[Diğer]($PAGES/y)"
+    assert markdown_of("<a href='x'><h2 hidden>Gizli</h2><h3> </h3>Ad</a>")? == "[Ad]($PAGES/x)"
+    assert markdown_of("<a href='x'><table><tr><td>Boy<td>10<tr><td>En<td>5</table></a>")? == "[Boy 10]($PAGES/x)  \nEn 5"
+}
+
+test "markdown names a link that only has an icon" {
+    assert markdown_of("<a href='x' aria-label='Bize [yaz]'><svg></svg></a> <a href='y' title=Ev><img src='a.png'></a>")? == "[Bize \\[yaz\\]]($PAGES/x) [Ev]($PAGES/y)"
+    assert markdown_of("<a href='x' aria-label='Uzun ad'>Ad</a><a href='y' title='Ev'><img src='a.png' alt='Logo'></a><a href='z'></a>")? == "[Ad]($PAGES/x)[![Logo]($PAGES/a.png)]($PAGES/y)"
+    // Many pages have a sign next to each heading that leads to the heading itself.
+    assert markdown_of("<h2>Kurulum <a href='#k' aria-label='Bağlantı'><svg></svg></a></h2>")? == "## Kurulum"
+}
+
+test "markdown escapes only what would be read as something else" {
+    assert markdown_of("<h2>1. Giriş</h2><p>1. Giriş</p><h2>C #</h2>")? == "## 1. Giriş\n\n1\\. Giriş\n\n## C \\#"
+    assert markdown_of("<table><tr><td>1.<td>-<tr><td>2.<td>+</table>")? == "| 1. | - |\n| --- | --- |\n| 2. | + |"
+}
+
+test "markdown closes inline marks at the end of a block" {
+    assert markdown_of("<b><p>Bir</p><p>İki</p></b>")? == "**Bir**\n\n**İki**"
+    assert markdown_of("<em>Bir <i>iki</i></em> <b><i>üç</i></b>")? == "*Bir iki* ***üç***"
+    assert markdown_of("10<sup>6</sup> H<sub>2</sub>O<sup><a href='#n'>1</a></sup>")? == "10<sup>6</sup> H<sub>2</sub>O[1]($PAGES/start#n)"
+}
+
+test "markdown shows images that have a description" {
+    assert markdown_of("<p>Bak: <img src='a(1).png' alt=' Su [1] '> son</p>")? == "Bak: ![Su \\[1\\]]($PAGES/a%281%29.png) son"
+    assert markdown_of("<img src='a.png'><img src='b.png' alt=''><img src='data:,x' data-src='c.png' alt='Şema'>")? == "![Şema]($PAGES/c.png)"
+    assert markdown_of("<img src='data:,x' alt='Şema'>")? == "Şema"
+    assert markdown_of("<a href='x'><img src='a.png' alt='Logo'></a>")? == "[![Logo]($PAGES/a.png)]($PAGES/x)"
+    // With other text, the link goes there and the image stands before it.
+    assert markdown_of("<a href='x'><b><img src='a.png' alt='Logo'> Ad</b></a>")? == "![Logo]($PAGES/a.png) [**Ad**]($PAGES/x)"
+}
+
+test "markdown names the language of code" {
+    assert markdown_of("<pre><code class='hljs language-rust'>fn</code></pre>")? == "```rust\nfn\n```"
+    assert markdown_of("<div class='highlight highlight-source-shell'><pre>ls</pre></div>")? == "```shell\nls\n```"
+    assert markdown_of("<pre class='brush: js notranslate'>x</pre>")? == "```js\nx\n```"
+    assert markdown_of("<pre class='language- lang-a`b'>x</pre>")? == "```\nx\n```"
+}
+
+test "markdown keeps links, marks and code in table cells" {
+    let page = "<table><tr><th>Ad<th>Kod<tr><td><a href='x|y'>Bir</a> <b>iki</b><br>üç<td><code>a|b</code><tr><td><ul><li>c<li>d</ul><td><img src='a.png' alt='e'></table>"
+    assert markdown_of(page)? == "| Ad | Kod |\n| --- | --- |\n| [Bir]($PAGES/x%7Cy) **iki** üç | `a\\|b` |\n| c d | ![e]($PAGES/a.png) |"
+    let captioned = "<table><caption>Tablo <b>1</b></caption><tr><td>a<td>b<tr><td>c<td>d</table>"
+    assert markdown_of(captioned)? == "Tablo **1**\n\n| a | b |\n| --- | --- |\n| c | d |"
+}
+
+test "markdown keeps cells in their column" {
+    let page = "<table><tr><th colspan=2>A<th>B<tr><td rowspan=2>1<td>2<td rowspan=2>3<tr><td>4<tr><td>5<td>6<td>7</table>"
+    assert markdown_of(page)? == "| A |  | B |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n|  | 4 |  |\n| 5 | 6 | 7 |"
+}
+
+test "markdown reads through tables that only arrange the page" {
+    assert markdown_of("<table><tr><td><table><tr><td>1<td><a href='x'>Haber</a></table><tr><td><h2>Alt</h2></table>")? == "1 [Haber]($PAGES/x)\n\n## Alt"
+    assert markdown_of("<table role=presentation><tr><td>a<td>b<tr><td>c<td>d</table>")? == "a b  \nc d"
+    assert markdown_of("<table><tr><td>1<td><pre>a\nb</pre><tr><td>2<td>c</table>")? == "1\n\n```\na\nb\n```\n\n2 c"
+    assert markdown_of("${std.text.repeat("<table><tr><td>", 2_000)}deep")? == "deep"
 }
 
 test "markdown leaves out empty table rows" {
     assert markdown_of("<p>İlk</p><table><tr><td> </table><p>Son</p>")? == "İlk\n\nSon"
     assert markdown_of("<table><tr><td><td><tr><td>A<td>1<tr><td>B<td></table>")? == "| A | 1 |\n| --- | --- |\n| B |  |"
-    let page = "<table><tr><td><td><tr><td colspan=2>Ölçü<tr><td>Boy<td>10</table>"
-    assert markdown_of(page)? == "| Ölçü |  |\n| --- | --- |\n| Boy | 10 |"
+    // A title across the whole table stands before it, so that the next row can head the columns.
+    let page = "<table><tr><td><td><tr><th colspan=2>Ölçü <b>1</b><tr><th>Ad<th>Değer<tr><td>Boy<td>10<tr><td colspan=2>Son</table>"
+    assert markdown_of(page)? == "Ölçü **1**\n\n| Ad | Değer |\n| --- | --- |\n| Boy | 10 |\n| Son |  |"
 }
 
 test "markdown has one copy of a text that comes twice" {
@@ -85,4 +150,12 @@ test "markdown ends soon after its limit" {
     assert markdown(links, links.document(), long, 50_000).len() < 60_000
     let empty = html.parse_html("${std.text.repeat("<a href=x></a>", 14_000)}<p>end")
     assert markdown(empty, empty.document(), long, 50_000).contains("the page goes on")
+    // Every word looks at the marks and links around it, so there must be few.
+    let marked = html.parse_html("${std.text.repeat("<sup>", 20_000)}${std.text.repeat("a ", 60_000)}")
+    assert markdown(marked, marked.document(), base).starts_with("<sup>a a")
+    let nested = html.parse_html("${std.text.repeat("<a href=x><table><tr><td>", 4_000)}${std.text.repeat("a ", 100_000)}")
+    assert markdown(nested, nested.document(), base).starts_with("[a a")
+    let wide = html.parse_html("<table><tr>${std.text.repeat("<td rowspan=0 colspan=1000>a", 100)}${std.text.repeat("<tr><td>b", 20_000)}</table>")
+    assert markdown(wide, wide.document(), base, 50_000).len() < 200_000
+    assert markdown(wide, wide.document(), base).len() < 8_000_000
 }

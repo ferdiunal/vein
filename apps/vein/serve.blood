@@ -81,7 +81,7 @@ priv fn tools() -> Vec<mcp.Tool> {
     [
         acts("browser_navigate", "Open a web page in the active tab. Returns its address and title.", r#"{"type":"object","properties":{"url":{"type":"string","description":"The address, http or https"}},"required":["url"]}"#)
         reads("browser_snapshot", "Read the page: address, title, links and controls with their refs, then the visible text.", MAX_CHARS)
-        reads("browser_markdown", "Read the page as Markdown, with headings, lists, tables, code and links. Better than browser_snapshot for articles and documentation.", MAX_CHARS)
+        reads("browser_markdown", "Read the page as Markdown, with headings, lists, tables, code, links and images. Better than browser_snapshot for articles and documentation.", MAX_CHARS)
         reads("browser_links", "List the links of the page, one JSON object a line: {text, href}. Every href is a full address.", r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Links to return. Default: 100"},"internal_only":{"type":"boolean","description":"Only links to the same origin"}}}"#)
         reads("browser_interactive_elements", "List the links, buttons and fields of the page with their refs. A ref such as e3-7 is good until the tab opens another page.", r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"description":"Elements to return. Default: 100"}}}"#)
         reads("browser_detect_forms", "List the forms of the page as JSON: action, method and each field with its label, value and options.", NO_ARGUMENTS)

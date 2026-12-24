@@ -108,6 +108,14 @@ priv fn page_target(base: std.url.Url, raw: str, image: bool) -> Option<str> {
     .None
 }
 
+/// Pages that load images late keep the address in `data-src`.
+priv fn image_address(n: dom.Node, base: std.url.Url) -> Option<str> {
+    for key in ["src", "data-src"] {
+        if n.get_attribute(key) is .Some(raw) && page_target(base, raw, true) is .Some(address) { return .Some(address.clone()) }
+    }
+    .None
+}
+
 priv fn PageData.collect(mut data: PageData, t: dom.DomTree, n: dom.Node, name: str, base: std.url.Url) {
     match name {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -117,12 +125,9 @@ priv fn PageData.collect(mut data: PageData, t: dom.DomTree, n: dom.Node, name: 
         "a" | "area" => if n.get_attribute("href") is .Some(raw) && page_target(base, raw, false) is .Some(href) {
             data.links.push(Link { href: href.clone(), text: single_line(visible_text(t, n.id)) })
         }
-        "img" => for key in ["src", "data-src"] {
-            if n.get_attribute(key) is .Some(raw) && page_target(base, raw, true) is .Some(src) {
-                let alt: str = match n.get_attribute("alt") { .Some(s) => s.to_owned(), .None => "" }
-                data.images.push(Image { src: src.clone(), alt })
-                break
-            }
+        "img" => if image_address(n, base) is .Some(src) {
+            let alt: str = match n.get_attribute("alt") { .Some(s) => s.to_owned(), .None => "" }
+            data.images.push(Image { src: src.clone(), alt })
         }
         "meta" => if n.get_attribute("content") is .Some(content) {
             for key in ["name", "property", "itemprop"] {
