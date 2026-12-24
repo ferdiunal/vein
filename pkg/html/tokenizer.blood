@@ -137,7 +137,7 @@ priv fn run(mut tk: Tokenizer, mut b: Builder) {
             if std.text.matches_at(tk.input, tk.at, "\u{feff}") { tk.at += 3 }
             tk.skip_bom = false
         }
-        if !step(mut tk, mut b) { return }
+        if !step(mut tk, mut b) || is_full(b) { return }
     }
 }
 

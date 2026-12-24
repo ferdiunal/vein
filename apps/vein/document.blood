@@ -1,0 +1,360 @@
+/// One opened page, ready for questions.
+namespace vein
+
+pub struct Document {
+    pub url: std.url.Url
+    pub status: u16
+    /// Why the page is not complete.
+    pub broken: Option<str>
+    pub title: str
+    pub tree: dom.DomTree
+    /// How much memory the tree takes, counted in nodes.
+    pub weight: u64
+    /// Which page of the session this is. It is part of every ref, so a ref of an older page names nothing
+    /// here.
+    priv number: u64
+    /// What a user could click or fill in, in the order of the page.
+    priv controls: Vec<Control>
+    /// The first `<label for>` of each id.
+    priv labels: std.SecureMap<str, dom.NodeId>
+    /// The first element with each id.
+    priv ids: std.SecureMap<str, dom.NodeId>
+}
+
+@derive(Copy)
+priv struct Control {
+    id: dom.NodeId
+    /// The `<label>` around it.
+    label: Option<dom.NodeId>
+}
+
+/// Why a question about a page has no answer.
+pub struct ToolError { pub message: str }
+
+priv const MAX_NAME: u64 = 80
+priv const MAX_FORMS: u64 = 50
+priv const MAX_OPTIONS: u64 = 100
+/// How much of a value, an address or the text of an option the list of forms shows.
+priv const MAX_VALUE: u64 = 1_000
+/// The list of forms ends at the next field after this many bytes.
+priv const MAX_FORMS_TEXT: u64 = 150_000
+/// How much a page can weigh, as [[html.parse_html_up_to]] counts it. A million nodes take about 300 MB.
+priv const MAX_WEIGHT: u64 = 1_000_000
+/// Longer addresses count as none. A page can put its `<base>` in front of every link.
+priv const MAX_ADDRESS: u64 = 8_000
+
+/// Reads a fetched page. Other text than HTML becomes a page with one `<pre>`, as in a browser.
+priv fn open_document(page: Page, number: u64) -> Document needs { std.sys.Random } fails { ToolError, std.sys.IoError, std.os.Errno } {
+    if page.url.text.len() > MAX_ADDRESS { fail ToolError { message: "the address of the page has more than $MAX_ADDRESS characters" } }
+    let (tree, weight) = if is_html(page.content_type) {
+        html.parse_html_up_to(encoding.decode_response(page.body, page.content_type), std.crypto.SipKey.random()?, MAX_WEIGHT)
+    } else if is_text(page.content_type) {
+        (text_page(encoding.decode_non_html(page.body, page.content_type)), 1u64)
+    } else {
+        fail ToolError { message: "${page.url.text} is ${page.content_type ?? ""}, which Vein cannot show" }
+    }
+    let labels: std.SecureMap<str, dom.NodeId> = std.SecureMap.new()?
+    let ids: std.SecureMap<str, dom.NodeId> = std.SecureMap.new()?
+    let controls = find_controls(tree, mut labels, mut ids)
+    let title = first_chars(title_of(tree), 256)
+    let broken = page.broken.clone()
+    if broken is .None && tree.is_document_incomplete() { broken = .Some("it has too many elements, so only the first part was read") }
+    Document { url: page.url.clone(), status: page.status, broken, title, tree, weight, number, controls, labels, ids }
+}
+
+/// Whether a type that is not HTML can be read as text.
+priv fn is_text(content_type: Option<str>) -> bool {
+    let .Some(text) = content_type else { return true }
+    let kind = std.text.ascii_lower_str(text[..text.find_byte_in(0, text.len(), ';')].trim())
+    if kind.starts_with("text/") { return true }
+    for end in ["json", "xml", "javascript", "yaml", "toml"] { if kind.ends_with(end) { return true } }
+    false
+}
+
+priv fn text_page(text: str) -> dom.DomTree {
+    let t = html.parse_html("<pre></pre>")
+    if (try selectors.query_selector(t, "pre")) is .Ok(.Some(pre)) { t.append_text(pre, text) }
+    t
+}
+
+priv fn title_of(t: dom.DomTree) -> str {
+    let .Ok(found) = try selectors.query_selector_all(t, "title") else { return "" }
+    for id in found {
+        // An SVG picture has titles too.
+        if t.node(id) is .Some(node) && node.is_html("title") { return single_line(t.text_content(id)) }
+    }
+    ""
+}
+
+/// The first `count` characters.
+priv fn first_chars(text: str, count: u64) -> str {
+    if text.len() <= count { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..count {
+        if at >= text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    text[..at].clone()
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+// ---- Controls ----
+
+/// One walk over the page, without what a reader does not see. It also notes the labels and the ids.
+priv fn find_controls(t: dom.DomTree, mut labels: std.SecureMap<str, dom.NodeId>, mut ids: std.SecureMap<str, dom.NodeId>) -> Vec<Control> {
+    let controls: Vec<Control> = []
+    // Each node with the label around it.
+    let todo: Vec<Control> = [Control { id: t.document(), label: .None }]
+    while todo.try_pop() is .Some(at) {
+        let .Some(node) = t.node(at.id) else { continue }
+        let inside = at.label
+        if node.as_element() is .Some(q) {
+            let name: str = q.local.clone()
+            if is_left_out(node, name) { continue }
+            if node.get_attribute("id") is .Some(own) && !ids.contains_str(own) { ids.insert(own.to_owned(), at.id) }
+            if name == "label" {
+                inside = .Some(at.id)
+                if node.get_attribute("for") is .Some(target) && !labels.contains_str(target) { labels.insert(target.to_owned(), at.id) }
+            }
+            if is_control(node, name) { controls.push(at) }
+        }
+        let child = node.last_child
+        while child is .Some(c) {
+            todo.push(Control { id: c, label: inside })
+            child = match t.node(c) { .Some(n) => n.prev_sibling, .None => .None }
+        }
+    }
+    controls
+}
+
+priv fn is_control(node: dom.Node, name: str) -> bool {
+    match name {
+        "button" | "select" | "textarea" => return true
+        "input" => return input_type(node) != "hidden"
+        "a" => if node.get_attribute("href") is .Some(_) { return true }
+        _ => ()
+    }
+    if node.get_attribute("onclick") is .Some(_) { return true }
+    if node.get_attribute("tabindex") is .Some(at) && at.trim() != "-1" { return true }
+    match declared_role(node) {
+        "button" | "link" | "checkbox" | "tab" | "menuitem" | "option" => true
+        _ => false
+    }
+}
+
+/// The type of an `<input>`. An absent one is a text field.
+priv fn input_type(node: dom.Node) -> str {
+    let kind = attribute(node, "type").trim()
+    if kind.is_empty() { "text" } else { std.text.ascii_lower_str(kind) }
+}
+
+priv fn attribute(node: dom.Node, name: str) -> str {
+    match node.get_attribute(name) { .Some(v) => v.to_owned(), .None => "" }
+}
+
+priv fn shown_attribute(node: dom.Node, name: str) -> str { first_chars(attribute(node, name), MAX_VALUE) }
+
+/// The first word of the `role` attribute, when it can be a role at all.
+priv fn declared_role(node: dom.Node) -> str {
+    let .Some(text) = node.get_attribute("role") else { return "" }
+    let word = text.trim()
+    let end: u64 = 0
+    while end < word.len() && std.text.is_ascii_lower(word.byte(end)) { end += 1 }
+    if end > 30 || end < word.len() && word.byte(end) != ' ' { return "" }
+    word[..end].clone()
+}
+
+priv fn role_of(node: dom.Node, name: str) -> str {
+    let declared = declared_role(node)
+    if declared != "" { return declared }
+    match name {
+        "a" => if node.get_attribute("href") is .Some(_) { "link" } else { "generic" }
+        "button" => "button"
+        "select" => if node.get_attribute("multiple") is .Some(_) { "listbox" } else { "combobox" }
+        "textarea" => "textbox"
+        "input" => match input_type(node) {
+            "button" | "submit" | "reset" | "image" | "file" | "color" => "button"
+            "checkbox" => "checkbox"
+            "radio" => "radio"
+            "range" => "slider"
+            "number" => "spinbutton"
+            "search" => "searchbox"
+            _ => "textbox"
+        }
+        _ => "generic"
+    }
+}
+
+/// The name of a control as assistive software builds it, roughly.
+priv fn name_of(d: Document, c: Control) -> str {
+    let t = d.tree
+    let .Some(node) = t.node(c.id) else { return "" }
+    let named_by = std.text.split_whitespace(first_chars(attribute(node, "aria-labelledby"), 256))
+    for i in 0..std.num.min(named_by.len(), 4) {
+        if d.ids.get_cloned_str(named_by[i]) is .Some(id) {
+            let text = name_below(t, id)
+            if text != "" { return text }
+        }
+    }
+    let own = single_line(attribute(node, "aria-label"))
+    if own != "" { return own }
+    let tag: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
+    let is_field = tag == "input" || tag == "select" || tag == "textarea"
+    if tag == "input" {
+        let fallback = match input_type(node) { "submit" => "Submit", "reset" => "Reset", "button" => "", "image" => attribute(node, "alt"), _ => "-" }
+        if fallback != "-" {
+            let value = single_line(attribute(node, "value"))
+            return if value != "" { value } else { fallback }
+        }
+    }
+    if is_field {
+        if d.labels.get_cloned_str(attribute(node, "id")) is .Some(label) {
+            let text = name_below(t, label)
+            if text != "" { return text }
+        }
+        if c.label is .Some(label) {
+            let text = name_below(t, label)
+            if text != "" { return text }
+        }
+        let hint = single_line(attribute(node, "placeholder"))
+        if hint != "" { return hint }
+    } else {
+        let text = name_below(t, c.id)
+        if text != "" { return text }
+    }
+    single_line(attribute(node, "title"))
+}
+
+/// What a field holds. A password stays out.
+priv fn value_of(t: dom.DomTree, id: dom.NodeId) -> str {
+    let .Some(node) = t.node(id) else { return "" }
+    if node.is_html("textarea") { return t.text_content(id) }
+    if node.is_html("input") { return if input_type(node) == "password" { "" } else { attribute(node, "value") } }
+    if !node.is_html("select") { return "" }
+    let options = t.select_options(id) ?? []
+    let chosen: Option<dom.NodeId> = options.get_cloned(0)
+    for o in options { if has_attribute(t, o, "selected") { chosen = .Some(o) } }
+    match chosen { .Some(o) => option_value(t, o), .None => "" }
+}
+
+priv fn option_value(t: dom.DomTree, id: dom.NodeId) -> str {
+    let .Some(node) = t.node(id) else { return "" }
+    match node.get_attribute("value") { .Some(v) => v.to_owned(), .None => single_line(t.text_content(id)) }
+}
+
+priv fn has_attribute(t: dom.DomTree, id: dom.NodeId, name: str) -> bool {
+    match t.node(id) { .Some(n) => n.get_attribute(name) is .Some(_), .None => false }
+}
+
+pub fn Document.control_count(d: Document) -> u64 { d.controls.len() }
+
+/// One line about the control at `at`, such as `ref=e2-7 input "Your name" role=textbox type="text"`.
+pub fn Document.describe(d: Document, at: u64) -> str {
+    let c = d.controls[at]
+    let .Some(node) = d.tree.node(c.id) else { return "" }
+    let tag: str = match node.as_element() { .Some(q) => first_chars(q.local, MAX_NAME), .None => "" }
+    let out = "ref=${ref_of(d, at)} $tag ${quoted(first_chars(name_of(d, c), MAX_NAME))} role=${role_of(node, tag)}"
+    for name in ["type", "name"] {
+        if node.get_attribute(name) is .Some(v) { out.push(" $name=${quoted(first_chars(v.to_owned(), MAX_NAME))}") }
+    }
+    let value = single_line(first_chars(value_of(d.tree, c.id), 4 * MAX_NAME))
+    if value != "" { out.push(" value=${quoted(first_chars(value, MAX_NAME))}") }
+    if is_tickable(node) { out.push(" checked=${node.get_attribute("checked") is .Some(_)}") }
+    for name in ["disabled", "required"] { if node.get_attribute(name) is .Some(_) { out.push(" $name=true") } }
+    for name in ["expanded", "selected", "pressed"] {
+        let state = attribute(node, "aria-$name")
+        if state == "true" || state == "false" { out.push(" $name=$state") }
+    }
+    out
+}
+
+priv fn is_tickable(node: dom.Node) -> bool {
+    if !node.is_html("input") { return false }
+    let kind = input_type(node)
+    kind == "checkbox" || kind == "radio"
+}
+
+priv fn ref_of(d: Document, at: u64) -> str { "e${d.number}-${at + 1}" }
+
+/// The element behind a ref from [[Document.describe]].
+pub fn Document.find_ref(d: Document, name: str) -> dom.NodeId fails { ToolError } {
+    if name.starts_with("e${d.number}-") {
+        let digits: str = name[name.find_byte_in(0, name.len(), '-') + 1..].clone()
+        let at: u64 = (try std.num.parse_u64(digits)).ok() ?? 0
+        if at > 0 && at <= d.controls.len() { return d.controls[at - 1].id }
+    }
+    fail ToolError { message: "$name is not a ref of the page that is open. Call browser_snapshot for the current ones" }
+}
+
+// ---- Forms ----
+
+/// Every form as JSON: where it goes, and its fields without the hidden inputs.
+pub fn Document.forms(mut d: Document) -> str {
+    let places: Map<dom.NodeId, u64> = Map.new()
+    for i in 0..d.controls.len() { places.insert(d.controls[i].id, i) }
+    let found: Vec<dom.NodeId> = (try selectors.query_selector_all(d.tree, "form")).ok() ?? []
+    let out: str = "["
+    let shown: u64 = 0
+    while shown < std.num.min(found.len(), MAX_FORMS) && out.len() < MAX_FORMS_TEXT {
+        let form = found[shown]
+        shown += 1
+        let fields: str = ""
+        let more: u64 = 0
+        for id in d.tree.form_controls(form) ?? [] {
+            if out.len() + fields.len() > MAX_FORMS_TEXT {
+                more += 1
+                continue
+            }
+            let field = d.field(id, places.lookup(id))
+            if field == "" { continue }
+            if fields != "" { fields.push(",") }
+            fields.push(field)
+        }
+        let .Some(node) = d.tree.node(form) else { continue }
+        // Without an action, a form goes to the page itself and not to the `<base>`.
+        let target = attribute(node, "action").trim()
+        let from = if target == "" { d.url.clone() } else { document_base(d.tree, d.url) }
+        let action: str = match try from.resolve(target) { .Ok(u) => u.text.clone(), .Err(_) => "" }
+        let method: str = if attribute(node, "method").trim().eq_ignore_ascii_case("post") { "post" } else { "get" }
+        if out != "[" { out.push(",\n") }
+        out.push("{\"index\":${shown - 1},\"id\":${quoted(shown_attribute(node, "id"))},\"name\":${quoted(shown_attribute(node, "name"))},\"action\":${quoted(first_chars(action, MAX_ADDRESS))},\"method\":\"$method\",\"fields\":[$fields]")
+        if more > 0 { out.push(",\"more_fields\":$more") }
+        out.push("}")
+    }
+    out.push("]")
+    if found.len() > shown { out.push("\n...(${found.len() - shown} more forms)") }
+    out
+}
+
+/// One field of a form as JSON, or nothing for what is not one. `at` is its place among the controls. What
+/// a reader does not see has none.
+priv fn Document.field(d: Document, id: dom.NodeId, at: Option<u64>) -> str {
+    let t = d.tree
+    let .Some(node) = t.node(id) else { return "" }
+    let tag: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
+    let kind: str = match tag {
+        "input" => input_type(node)
+        "select" | "textarea" => tag.clone()
+        "button" => if node.get_attribute("type") is .Some(v) { std.text.ascii_lower_str(v.trim()) } else { "submit" }
+        _ => return ""
+    }
+    if tag == "input" && kind == "hidden" { return "" }
+    let label = match at { .Some(i) => first_chars(name_of(d, d.controls[i]), MAX_NAME), .None => "" }
+    let out = "{\"tag\":\"$tag\",\"type\":${quoted(first_chars(kind, MAX_NAME))},\"name\":${quoted(shown_attribute(node, "name"))},\"value\":${quoted(first_chars(value_of(t, id), MAX_VALUE))},\"label\":${quoted(label)}"
+    if is_tickable(node) { out.push(",\"checked\":${node.get_attribute("checked") is .Some(_)}") }
+    for name in ["required", "disabled"] { if node.get_attribute(name) is .Some(_) { out.push(",\"$name\":true") } }
+    match at { .Some(i) => out.push(",\"ref\":\"${ref_of(d, i)}\""), .None => out.push(",\"hidden\":true") }
+    if tag == "select" {
+        let options = t.select_options(id) ?? []
+        out.push(",\"options\":[")
+        for i in 0..std.num.min(options.len(), MAX_OPTIONS) {
+            if i > 0 { out.push(",") }
+            out.push("{\"value\":${quoted(first_chars(option_value(t, options[i]), MAX_VALUE))},\"text\":${quoted(first_chars(single_line(t.text_content(options[i])), MAX_NAME))}}")
+        }
+        out.push("]")
+        if options.len() > MAX_OPTIONS { out.push(",\"more_options\":${options.len() - MAX_OPTIONS}") }
+    }
+    out.push("}")
+    out
+}

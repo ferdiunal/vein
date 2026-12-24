@@ -9,6 +9,7 @@ Package {
         Dep { name: "dom" }
         Dep { name: "encoding" }
         Dep { name: "html" }
+        Dep { name: "mcp" }
         Dep { name: "net", caps: [.Clock, .Fs, .Random] }
         Dep { name: "selectors" }
         Dep { name: "ssrf", caps: [.Env] }

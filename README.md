@@ -5,7 +5,7 @@
 <p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
 
 Vein is a headless browser written in [Blood](https://github.com/anomalyco/blood). It has its own HTML
-parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 2.7 MB program.
+parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 3.0 MB program.
 
 Vein fetches a page or reads HTML from standard input. It prints HTML, text, links, JSON or
 Markdown to standard output. Use a CSS selector to narrow the result or require a match
@@ -55,7 +55,7 @@ and uses the URL to resolve links. It makes no network requests.
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-Both commands accept `--dump`, `--json`, `--markdown`, `--select`, `--require` and `--output`.
+`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--select`, `--require` and `--output`.
 The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 `--select 'script[type="application/ld+json"]' --dump content`.
 
@@ -133,6 +133,39 @@ through a proxy inside the helper, which only allows public addresses on port 44
 network options, including `--obey-robots`, keep requests in the native client. Offline
 `parse` never launches Chrome.
 
+## Use it from an AI assistant
+
+`vein mcp` lets assistants such as Claude open and read pages, through the
+[Model Context Protocol](https://modelcontextprotocol.io). The assistant starts the program itself.
+Version 0.4.0 does not have this command yet, so build Vein from source. For Claude Code:
+
+```sh
+claude mcp add vein -- /path/to/vein mcp
+```
+
+For Claude Desktop and most other clients, add this to their configuration file:
+
+```json
+{ "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
+```
+
+A page is loaded once and can then be asked many questions. There are 22 tools:
+
+| To | Tools, each starting with `browser_` |
+|---|---|
+| Open pages | `navigate`, `back`, `forward`, `reload` |
+| Read a page | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Find controls | `interactive_elements`, `detect_forms` |
+| Work with tabs | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
+| Look behind the page | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |
+
+There is no clicking, typing or screenshot yet, because those need JavaScript and layout.
+
+You decide what the assistant may do when you add the server: `--allow-private-network`, `--proxy`,
+`--browser-headers`, `--user-agent`, `--obey-robots`, `--timeout` and `--verbose` work as in `fetch`. No tool
+can change them, and none writes a file. All tabs share one set of cookies, which is gone when the program
+ends. Assistants that share one running server also share its active tab.
+
 ## Good to know
 
 - **The default user agent is `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
@@ -155,6 +188,7 @@ network options, including `--obey-robots`, keep requests in the native client. 
 | CSS selectors | Done, with `:has()`, `:is()` and `:nth-child()` |
 | Character encodings | Done. All 39 of the web, found out as browsers do |
 | Cookies, `robots.txt`, redirects | Done |
+| MCP server for AI assistants | Done for reading pages. Clicking and typing need JavaScript |
 | HTTP/2 and HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
 | JavaScript (V8) | Scripts, values and callbacks work inside `pkg/v8`. No web APIs yet |
 | Chrome DevTools Protocol, screenshots, layout | Planned |
@@ -168,6 +202,7 @@ blood check                                   # types and permissions
 blood test pkg/html apps/vein                 # the tests of some packages
 blood test                                    # all of them; pkg/v8 needs the V8 headers
 node apps/vein/check.mjs ./vein               # the program against a small local site
+node apps/vein/check_mcp.mjs ./vein           # the same for vein mcp
 python3 apps/vein/browser_test.py ./vein      # the same with Chrome, for vein-browser.py
 ```
 

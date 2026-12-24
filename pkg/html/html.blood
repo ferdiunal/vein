@@ -22,6 +22,20 @@ pub fn parse_html_with_key(text: str, key: std.crypto.SipKey) -> dom.DomTree {
     parse_document(text, Builder { scripting: true, srcdoc: false, ..new_builder(key) })
 }
 
+/// Parses a document, but stops once its weight passes `limit`, and then marks the tree as incomplete. The
+/// second part of the result is the weight.
+///
+/// The weight is the number of nodes, plus what else costs memory or time: attributes, and searches for
+/// formatting that is still open. A small page can ask for much of both, since formatting that is never
+/// closed is copied into every paragraph that follows.
+pub fn parse_html_up_to(text: str, key: std.crypto.SipKey, limit: u64) -> (dom.DomTree, u64) {
+    let b = Builder { limit, ..new_builder(key) }
+    b.tree.set_allow_declarative_shadow_roots(true)
+    parse_all(text, .Data, mut b)
+    let total = weight(b)
+    (b.tree, total)
+}
+
 /// Parses an iframe's `srcdoc`, which is in standards mode even without a doctype.
 pub fn parse_srcdoc(text: str, scripting_enabled: bool) -> dom.DomTree {
     parse_srcdoc_with_key(text, scripting_enabled, fixed_key())
@@ -79,11 +93,22 @@ priv fn parse_document(text: str, move builder: Builder) -> dom.DomTree {
 
 priv fn parse(text: str, state: State, move builder: Builder) -> dom.DomTree {
     let b = builder
+    parse_all(text, state, mut b)
+    b.tree
+}
+
+priv fn parse_all(text: str, state: State, mut b: Builder) {
     let tk = Tokenizer { state, attribute_index: std.SecureMap.with_key(b.key), key: b.key }
     feed(mut tk, text)
     run(mut tk, mut b)
+    if is_full(b) {
+        // An unfinished tag is part of what is left out.
+        tk.state = .Data
+        tk.input = ""
+        tk.at = 0
+        b.tree.mark_document_incomplete(true)
+    }
     finish(mut tk, mut b)
-    b.tree
 }
 
 /// The tokenizer state a fragment starts in: inside a `<style>`, everything is text.

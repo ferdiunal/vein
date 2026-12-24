@@ -33,6 +33,7 @@ priv fn insert_formatting_element(mut b: Builder, mut tag: Tag) {
             equal += 1
         }
     }
+    charge_search(mut b, b.formatting.len() - i)
     if equal >= 3 { remove_formatting(mut b, oldest) }
     let attrs = tag.attrs.clone()
     let node = insert_html(mut b, mut tag, true)
@@ -77,6 +78,11 @@ priv fn position_formatting(b: Builder, node: dom.NodeId) -> Option<u64> {
 /// Makes another element from an entry's tag. The caller inserts it.
 priv fn copy_formatting(mut b: Builder, at: u64) -> dom.NodeId {
     let f = b.formatting[at]
+    let size: u64 = 0
+    for a in f.attrs { size += a.name.local.len() + a.value.len() }
+    charge_attributes(mut b, f.attrs.len())
+    // About the size of a node. In other elements the page itself has these bytes.
+    b.spent += size / 256
     create_element(mut b.tree, dom.QualName.html(NAMES[f.key]), f.attrs.clone())
 }
 
@@ -124,6 +130,7 @@ priv fn adoption_agency(mut b: Builder, key: u32) {
         return
     }
     for _ in 0..8 {
+        charge_search(mut b, b.formatting.len())
         let .Some(listed) = last_formatting_named(b, key) else {
             close_any(mut b, key)
             return
@@ -141,6 +148,7 @@ priv fn adoption_agency(mut b: Builder, key: u32) {
             remove_formatting(mut b, listed)
             return
         }
+        charge_search(mut b, b.open.len())
         adopt_block(mut b, at, block_at)
     }
 }

@@ -6,7 +6,7 @@
 
 Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresiz (headless) bir tarayıcıdır.
 HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
-2,7 MB'lık tek bir programa derlenir.
+3,0 MB'lık tek bir programa derlenir.
 
 Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Sonucu HTML, metin, bağlantı listesi, JSON
 veya Markdown olarak standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
@@ -57,7 +57,7 @@ Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kul
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`--dump`, `--json`, `--markdown`, `--select`, `--require` ve `--output` iki komutta da çalışır. Diğer
+`--dump`, `--json`, `--markdown`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile çalışır. Diğer
 seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okumak için
 `--select 'script[type="application/ld+json"]' --dump content` kullanın.
 
@@ -132,6 +132,39 @@ Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüst
 yalnızca herkese açık adreslere ve 443 numaralı porta izin verir. `--obey-robots` dahil özel ağ seçenekleri
 verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
 
+## Yapay zekâ asistanıyla kullanım
+
+`vein mcp`, Claude gibi asistanların sayfa açıp okumasını sağlar. Bunun için
+[Model Context Protocol](https://modelcontextprotocol.io) kullanır ve programı asistan kendisi başlatır.
+0.4.0 sürümünde bu komut henüz yok, bu yüzden Vein'i kaynaktan derleyin. Claude Code için:
+
+```sh
+claude mcp add vein -- /path/to/vein mcp
+```
+
+Claude Desktop ve diğer çoğu istemcide yapılandırma dosyasına şunu ekleyin:
+
+```json
+{ "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
+```
+
+Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. 22 araç vardır:
+
+| Ne için | Araçlar (hepsi `browser_` ile başlar) |
+|---|---|
+| Sayfa açmak | `navigate`, `back`, `forward`, `reload` |
+| Sayfayı okumak | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Düğme ve alanları bulmak | `interactive_elements`, `detect_forms` |
+| Sekmeler | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
+| Sayfanın arkasına bakmak | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |
+
+Tıklama, yazma ve ekran görüntüsü henüz yok; bunlar JavaScript ve sayfa düzeni gerektirir.
+
+Asistanın neye izinli olduğuna sunucuyu eklerken siz karar verirsiniz: `--allow-private-network`, `--proxy`,
+`--browser-headers`, `--user-agent`, `--obey-robots`, `--timeout` ve `--verbose`, `fetch` komutundaki gibi
+çalışır. Hiçbir araç bunları değiştiremez ve dosya yazamaz. Bütün sekmeler aynı çerezleri kullanır; program
+kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, etkin sekmeyi de paylaşır.
+
 ## Bilmekte fayda var
 
 - **Varsayılan kullanıcı aracısı `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
@@ -156,6 +189,7 @@ verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hi
 | CSS seçicileri | Tamam; `:has()`, `:is()` ve `:nth-child()` dahil |
 | Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
 | Çerezler, `robots.txt`, yönlendirmeler | Tamam |
+| Yapay zekâ asistanları için MCP sunucusu | Sayfa okumak için tamam. Tıklama ve yazma JavaScript bekliyor |
 | TLS 1.2 ve 1.3 üzerinden HTTP/2 ve HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
 | JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
 | Chrome DevTools Protokolü, ekran görüntüsü, sayfa düzeni | Planlandı |
@@ -170,6 +204,7 @@ blood check                                   # türler ve izinler
 blood test pkg/html apps/vein                 # bazı paketlerin testleri
 blood test                                    # hepsi; pkg/v8 için V8 başlık dosyaları gerekir
 node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
+node apps/vein/check_mcp.mjs ./vein           # aynısı, vein mcp için
 python3 apps/vein/browser_test.py ./vein      # aynısını vein-browser.py için Chrome ile yapar
 ```
 

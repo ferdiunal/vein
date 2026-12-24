@@ -12,6 +12,9 @@ priv struct Markdown {
     lists: Vec<u64> = []
     indent: u64 = 0
     quotes: u64 = 0
+    /// How long `out` may grow, and how many bytes of addresses were read. Either can end the walk.
+    max: u64
+    read: u64 = 0
 }
 
 priv enum MarkdownStep {
@@ -21,10 +24,17 @@ priv enum MarkdownStep {
 }
 
 /// An explicit stack keeps the depth of the page off the call stack.
-priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url) -> str {
-    let m = Markdown {}
+///
+/// It ends soon after `max` bytes. Quotes and links can make the output much longer than the page.
+priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 = std.u64.MAX) -> str {
+    let m = Markdown { max }
     let todo: Vec<MarkdownStep> = [.Enter(root)]
     while todo.try_pop() is .Some(step) {
+        if m.out.len() > max { break }
+        if max < std.u64.MAX && m.read > MAX_STEPS {
+            m.out.push("\n...(the page goes on, but its links are too long to read them all)")
+            break
+        }
         match step {
             .Close(mark) => if m.pending.try_pop() is .None { m.out.push(mark) }
             .Leave(id) => if t.node(id) is .Some(n) && n.as_element() is .Some(name) { m.leave(name.local) }
@@ -47,6 +57,7 @@ priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url) -> str {
                         "i" | "em" => { m.pending.push("*"); todo.push(.Close("*")) }
                         "s" | "del" | "strike" => { m.pending.push("~~"); todo.push(.Close("~~")) }
                         "a" => if node.get_attribute("href") is .Some(href) && markdown_link(base, href) is .Some(link) {
+                            m.read += link.len()
                             m.pending.push("[")
                             todo.push(.Close("]($link)"))
                         }
@@ -186,7 +197,12 @@ priv fn Markdown.code(mut m: Markdown, text: str, block: bool) {
     m.begin()
     m.out.push(fence)
     if block {
-        for line in text.lines() { m.line(1); m.begin(); m.out.push(line) }
+        for line in text.lines() {
+            if m.out.len() > m.max { break }
+            m.line(1)
+            m.begin()
+            m.out.push(line)
+        }
         m.line(1)
         m.begin()
     } else {

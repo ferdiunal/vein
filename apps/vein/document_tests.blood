@@ -1,0 +1,131 @@
+/// Tests of what a page says about its controls and forms.
+namespace vein
+
+priv fn page_of(body: str, content_type: str) -> Page fails { std.Malformed } {
+    Page { url: std.url.parse("https://site.example/dir/page?q=1")?, status: 200, content_type: .Some(content_type.clone()), body: std.bytes.of_str(body) }
+}
+
+priv fn document_of(body: str) -> Document needs { std.sys.Random } fails { ToolError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    open_document(page_of(body, "text/html; charset=utf-8")?, 3)?
+}
+
+priv fn lines_of(d: Document) -> str {
+    let out: str = ""
+    for i in 0..d.control_count() { out.push("${d.describe(i)}\n") }
+    out
+}
+
+test "controls have refs, names and states" {
+    provide { std.sys.Host } {
+        let d = document_of("<title> A\n b </title><a href=/x>More <b>info</b></a><a>no link</a><button disabled>Go</button><input type=hidden name=h><input type=submit><input type=checkbox name=ok checked><div role=tab aria-selected=true>One</div><p onclick=x()>P</p><i tabindex=0></i><i tabindex=-1></i>")?
+        assert d.title == "A b"
+        assert lines_of(d) == """
+ref=e3-1 a "More info" role=link
+ref=e3-2 button "Go" role=button disabled=true
+ref=e3-3 input "Submit" role=button type="submit"
+ref=e3-4 input "" role=checkbox type="checkbox" name="ok" checked=true
+ref=e3-5 div "One" role=tab selected=true
+ref=e3-6 p "P" role=generic
+ref=e3-7 i "" role=generic
+
+"""
+    }
+}
+
+test "names come from labels before hints" {
+    provide { std.sys.Host } {
+        let d = document_of("<label for=a>First</label><input id=a placeholder=x><label>Second <select><option>zz<option selected value=v>yy</select></label><input placeholder=Third><input aria-label=Fourth title=t><span id=s>Fifth</span><textarea aria-labelledby=s>old\ntext</textarea><input title=Sixth><a href=#><img alt=Seventh></a>")?
+        assert lines_of(d) == """
+ref=e3-1 input "First" role=textbox
+ref=e3-2 select "Second" role=combobox value="v"
+ref=e3-3 input "Third" role=textbox
+ref=e3-4 input "Fourth" role=textbox
+ref=e3-5 textarea "Fifth" role=textbox value="old text"
+ref=e3-6 input "Sixth" role=textbox
+ref=e3-7 a "Seventh" role=link
+
+"""
+    }
+}
+
+test "what a reader does not see has no ref, and a password is never shown" {
+    provide { std.sys.Host } {
+        let d = document_of("<div hidden><a href=x>1</a></div><template><a href=x>2</a></template><noscript><a href=x>3</a></noscript><input type=password value=secret>")?
+        assert lines_of(d) == "ref=e3-1 input \"\" role=textbox type=\"password\"\n"
+        assert !d.forms().contains("secret")
+    }
+}
+
+test "a page cannot break out of its line" {
+    provide { std.sys.Host } {
+        let d = document_of("<a href=x aria-label='a\"\n\nref=e3-9 b' role='x\ny'>t</a><button name='n\nm' value='v'>${std.text.repeat("ş", 200)}</button>")?
+        let out = lines_of(d)
+        assert out.starts_with("ref=e3-1 a \"a\\\" ref=e3-9 b\" role=link\n") && out.lines().len() == 2
+        assert out.contains("\"${std.text.repeat("ş", 80)}\"") && out.contains("name=\"n\\nm\"")
+    }
+}
+
+priv fn ref_error(d: Document, name: str) -> bool { (try d.find_ref(name)) is .Err(_) }
+
+test "a ref names an element of this page only" {
+    provide { std.sys.Host } {
+        let d = document_of("<a href=1>1</a><a href=2>2</a>")?
+        assert href_of(d.tree, d.find_ref("e3-2")?) == "2"
+        for bad in ["e2-1", "e3-0", "e3-3", "e3-", "e3", "", "e33-1", "e3-1x", "e3--1", "e3-99999999999999999999"] { assert ref_error(d, bad) }
+    }
+}
+
+test "forms list their fields and where they go" {
+    provide { std.sys.Host } {
+        let d = document_of("<form id=f action='find' method=GET><input type=hidden name=t value=1><label>Word <input name=q required></label><select name=s><option value=1>One<option>Two</select><div hidden><input name=trap></div><button>Go</button></form><input name=out form=f><form method=post></form><base href='https://cdn.example/'>")?
+        assert d.forms() == "[{\"index\":0,\"id\":\"f\",\"name\":\"\",\"action\":\"https://cdn.example/find\",\"method\":\"get\",\"fields\":[{\"tag\":\"input\",\"type\":\"text\",\"name\":\"q\",\"value\":\"\",\"label\":\"Word\",\"required\":true,\"ref\":\"e3-1\"},{\"tag\":\"select\",\"type\":\"select\",\"name\":\"s\",\"value\":\"1\",\"label\":\"\",\"ref\":\"e3-2\",\"options\":[{\"value\":\"1\",\"text\":\"One\"},{\"value\":\"Two\",\"text\":\"Two\"}]},{\"tag\":\"input\",\"type\":\"text\",\"name\":\"trap\",\"value\":\"\",\"label\":\"\",\"hidden\":true},{\"tag\":\"button\",\"type\":\"submit\",\"name\":\"\",\"value\":\"\",\"label\":\"Go\",\"ref\":\"e3-3\"},{\"tag\":\"input\",\"type\":\"text\",\"name\":\"out\",\"value\":\"\",\"label\":\"\",\"ref\":\"e3-4\"}]},\n{\"index\":1,\"id\":\"\",\"name\":\"\",\"action\":\"https://site.example/dir/page?q=1\",\"method\":\"post\",\"fields\":[]}]"
+    }
+}
+
+test "text and data are pages too, and pictures are not" {
+    provide { std.sys.Host } {
+        let d = open_document(page_of("{\"a\":\"<b>ş</b>\"}\n  x", "application/json")?, 1)?
+        assert visible_text(d.tree, d.tree.document()) == "{\"a\":\"<b>ş</b>\"}\n  x" && d.title == ""
+        assert open_document(page_of("a,b", "text/csv")?, 1)?.control_count() == 0
+        for kind in ["image/png", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"] {
+            let page = page_of("x", kind)?
+            let refused = try { let _ = open_document(page, 1)?; false } catch {
+                ToolError { message } => message == "https://site.example/dir/page?q=1 is $kind, which Vein cannot show"
+                _ => ?
+            }
+            assert refused
+        }
+    }
+}
+
+test "deep nesting and many controls take no more than a moment" {
+    provide { std.sys.Host } {
+        let deep = document_of("${std.text.repeat("<div onclick=x>", 20_000)}end")?
+        assert deep.control_count() == 20_000 && deep.describe(0).starts_with("ref=e3-1 div")
+        let wide = document_of("<form>${std.text.repeat("<label>a<input></label>", 20_000)}</form>")?
+        let fields = wide.forms()
+        assert wide.control_count() == 20_000 && fields.len() > 100_000 && fields.len() < 200_000 && fields.contains(",\"more_fields\":")
+    }
+}
+
+test "a long text or a missing id does not slow every name down" {
+    provide { std.sys.Host } {
+        let shared = document_of("<form><label>${std.text.repeat("word ", 200_000)}${std.text.repeat("<input>", 5_000)}</label></form>")?
+        assert shared.describe(4_999).starts_with("ref=e3-5000 input \"word word ") && shared.forms().len() < 200_000
+        let missing = document_of("${std.text.repeat("<p>", 100_000)}${std.text.repeat("<button aria-labelledby='a b c d'>ok</button>", 1_000)}")?
+        assert lines_of(missing).lines().len() == 1_000
+        let children = document_of("<div id=x>${std.text.repeat("<br>", 300_000)}</div><form>${std.text.repeat("<input aria-labelledby='x x x x'>", 3_000)}</form>")?
+        assert children.forms().len() > 100_000
+    }
+}
+
+test "a small page cannot fill the memory" {
+    provide { std.sys.Host } {
+        let page: str = "<p>"
+        for i in 0..3_000 { page.push("<b id=$i>") }
+        let d = document_of("$page x</p>${std.text.repeat("<p>x</p>", 3_000)}")?
+        assert d.broken == .Some("it has too many elements, so only the first part was read") && d.tree.len() < 1_100_000
+        let base = document_of("<base href='/${std.text.repeat("a", 100_000)}/'><a href=x>l</a>")?
+        assert document_base(base.tree, base.url).text == base.url.text
+    }
+}
