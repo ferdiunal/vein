@@ -4,7 +4,7 @@ Package {
     name: "wire"
     caps: [.Net, .Clock, .Fs]
     test_caps: [.Scheduler, .Process]
-    deps: [Dep { name: "brotli" }]
+    deps: [Dep { name: "brotli" }, Dep { name: "h2" }]
     ffi: Ffi {
         symbols: ["vwire_*"]
         linux: Link {

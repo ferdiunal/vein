@@ -296,7 +296,7 @@ test "no response traps, however its bytes are garbled" (seed: u64) {
             match try read_message(raw, "GET", step) {
                 .Ok((head, body, used)) => {
                     assert body.len() <= raw.len() && used <= raw.len()
-                    if (try coding_of(head.headers)) is .Err(e) { assert e.kind is .Decode }
+                    if (try codings_of(head.headers)) is .Err(e) { assert e.kind is .Decode }
                     assert retry_after(head.headers) is .None | .Some(_)
                     // However the bytes are split, they mean the same.
                     let (_, again, end) = read_message(raw, "GET", 1)?

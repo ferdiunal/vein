@@ -35,6 +35,17 @@ pub struct Error {
     pub message: str
     /// How many times the request was tried.
     pub tries: u32 = 1
+    priv resend: Resend = .No
+}
+
+/// Whether the request may go out again whatever its method.
+@derive(Copy, Eq)
+priv enum Resend {
+    No
+    /// The server cannot have acted on it, or the connection was an old one that it was just closing.
+    Once
+    /// The same, but the server wants to hear it in HTTP/1.1.
+    OverHttp1
 }
 
 impl Show for Error {

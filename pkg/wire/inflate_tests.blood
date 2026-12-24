@@ -1,0 +1,168 @@
+/// Tests of the deflate decoder against Blood's own, which wants the whole body at once.
+namespace wire
+
+/// Eight empty blocks, each with prefix codes of its own.
+priv const EMPTY_BLOCKS: [u8; 91] = [
+    4, 192, 129, 0, 0, 0, 0, 0, 16, 255, 213, 36, 0, 14, 4, 0, 0, 0, 0, 128, 248, 175, 38, 1, 112, 32, 0, 0, 0, 0, 0,
+    196, 127, 53, 9, 128, 3, 1, 0, 0, 0, 0, 32, 254, 171, 73, 0, 28, 8, 0, 0, 0, 0, 0, 241, 95, 77, 2, 224, 64, 0, 0,
+    0, 0, 0, 136, 255, 106, 18, 0, 7, 2, 0, 0, 0, 0, 64, 252, 87, 147, 0, 56, 16, 0, 0, 0, 0, 0, 226, 191, 154,
+]
+
+priv fn times(unit: [u8], bytes: u64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    while all.len() + unit.len() <= bytes { all.push_bytes(unit) }
+    all
+}
+
+priv fn noise(seed: u64, bytes: u64, kinds: u64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    let dice = seed * 7919 + 1
+    for _ in 0..bytes {
+        dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+        all.push((dice / 65_536 % kinds).to_u8())
+    }
+    all
+}
+
+priv fn inflated(raw: [u8], step: u64) -> (Vec<u8>, Option<Error>) { decoded(.Deflate, raw, step, 100_000_000) }
+
+test "deflate gives the same in pieces as at once" (seed: u64) {
+    let runs = noise(seed, 3000, 256)
+    for k in 0u64..4 { runs.push_bytes(times([k.to_u8()], 100_000)); runs.push_bytes(noise(k + seed, 30_000, 4)) }
+    let far = noise(seed, 32_768, 256)
+    far.push_bytes(far.clone())
+    for plain in [noise(seed, 90_000, 256), noise(seed, 200_000, 5), runs, far, std.bytes.of_str(page())] {
+        let gzip = std.compress.gzip.compress(plain)
+        let raw = gzip.view_of()[10..gzip.len() - 8]
+        for step in [1u64, 13, 4096, 1_000_000] {
+            if step == 1 && plain.len() > 100_000 { continue }
+            let (out, problem) = inflated(raw, step)
+            assert problem is .None && out == plain
+        }
+    }
+}
+
+test "a damaged deflate body gives the same start as in Blood's own decoder, and the same verdict" (seed: u64) {
+    let dice: u64 = seed * 104_729 + 1
+    let sources: Vec<Vec<u8>> = [RAW.to_vec(), EMPTY_BLOCKS.to_vec()]
+    for plain in [noise(1, 300, 256), noise(2, 5000, 5)] {
+        let gzip = std.compress.gzip.compress(plain)
+        sources.push(gzip.view_of()[10..gzip.len() - 8].to_vec())
+    }
+    let good: u64 = 0
+    for _ in 0..3000 {
+        dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+        let raw = sources[dice / 7 % sources.len()].clone()
+        for _ in 0..dice / 3 % 3 {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            raw[dice / 7 % std.num.min(raw.len(), 200)] = (dice / 1000 % 256).to_u8()
+        }
+        dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+        if dice / 11 % 3 == 0 { raw.truncate(dice / 13 % raw.len() + 1) }
+        if has_zlib_header(raw) { continue }
+        let (out, problem) = inflated(raw, dice / 23 % 300 + 1)
+        let whole: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX }
+        match try std.compress.deflate.inflate_consumed_into(raw, options, std.compress.deflate.WINDOW, mut whole) {
+            .Ok(_) => { assert problem is .None && out == whole; good += 1 }
+            .Err(_) => assert kind_of(problem) == .Some(.Decode)
+        }
+    }
+    assert good > 100
+}
+
+test "a zlib body needs its checksum, and the right one" {
+    let (out, problem) = inflated(ZLIB[..ZLIB.len - 1], 5)
+    assert out == std.bytes.of_str(page()) && problem is .Some(e) && e.message == "the compressed body is cut short"
+    let wrong = ZLIB.to_vec()
+    wrong[wrong.len() - 1] ^= 1
+    let (all, damage) = inflated(wrong, 5)
+    assert all == std.bytes.of_str(page()) && damage is .Some(e) && e.message == "the compressed body is damaged"
+}
+
+/// How long a single step may take, in milliseconds, also without optimization and on a busy machine. A step
+/// without a limit takes seconds for these.
+priv const STEP_MS: u64 = 150
+
+test "no single step takes long, whatever is in the body" {
+    provide { std.sys.Clock.Live } {
+        let empty_gzip = std.compress.gzip.compress(b"")
+        let empty_zstd = std.compress.zstd.compress(b"")
+        let fixed: [u8; 5] = [2, 8, 32, 128, 0]
+        let stream: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+        let blocks = times(EMPTY_BLOCKS, 30_000_000)
+        let bodies: Vec<(str, Vec<Coding>, Vec<u8>)> = [
+            ("empty blocks", [.Deflate], times(EMPTY_BLOCKS, 500_000)), ("fixed blocks", [.Deflate], times(fixed, 500_000)),
+            ("gzip blocks", [.Gzip], joined(stream, times(EMPTY_BLOCKS, 500_000))), ("gzip members", [.Gzip], times(empty_gzip, 500_000)),
+            ("zstd frames", [.Zstd], times(empty_zstd, 500_000)), ("a deflate bomb of blocks", [.Deflate, .Gzip], packed(blocks, [.Gzip])),
+        ]
+        let slow = ""
+        for (name, codings, body) in bodies {
+            let layers = new_layers(codings, 100_000_000)
+            let at: u64 = 0
+            let begin = std.sys.Clock.now()
+            let out: Vec<u8> = []
+            // A second for each is enough to see it.
+            while elapsed_ms(begin) < 1000 {
+                let start = std.sys.Clock.now()
+                let result = try decode_some(mut layers, mut out)
+                if elapsed_ms(start) > STEP_MS { slow.push("$name: ${elapsed_ms(start)} ms; ") }
+                if result is .Err(_) | .Ok(.Done) { break }
+                if result is .Ok(.Hungry) {
+                    if at == body.len() { end_layers(mut layers, .None); continue }
+                    let end = std.num.min(at + 65_536, body.len())
+                    feed_layers(mut layers, body.view_of()[at..end])
+                    at = end
+                }
+            }
+        }
+        assert slow == ""
+    }
+}
+
+test "a small body with minutes of work in it ends at the deadline, or when it is cancelled" {
+    provide { Rig } {
+        // 60 MB of empty blocks, in about 100 KB.
+        let bomb = packed(packed(times(EMPTY_BLOCKS, 60_000_000), [.Gzip]), [.Gzip])
+        assert bomb.len() < 300_000
+        let head = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate, gzip, gzip\r\nContent-Length: ${bomb.len()}\r\n\r\n"
+        for cancels in [false, true] {
+            let s = set_stage(Config { pool_idle: std.time.millis(0) })?
+            defer strike(move s)
+            let heard = against(s.listener, [[.Hear, .Say { text: head.clone() }, .Bytes { bytes: bomb.clone() }, .Listen]]) {
+                let req = get(url(s, "/"))?
+                req.timeout = .Some(if cancels { std.time.seconds(20) } else { std.time.millis(300) })
+                let cancel = Cancel.new()?
+                defer Cancel.close(move cancel)
+                let start = std.sys.Clock.now()
+                scope {
+                    let stopper = fork { cancel_soon(cancel) }
+                    let kind = failure_of(s.client, req, if cancels { .Some(cancel.share()) } else { .None })
+                    std.tasks.Task.join_ok(move stopper)
+                    assert kind == .Some(if cancels { .Cancelled } else { .Timeout })
+                }
+                assert elapsed_ms(start) < 1100
+            }
+            assert heard.len() == 2
+        }
+    }
+}
+
+/// What goes wrong with a request, if anything.
+priv fn failure_of(c: Client, req: Request, move cancel: Option<Cancel>) -> Option<ErrorKind> needs { Services, Resolver } {
+    let sent = if move cancel is .Some(own) {
+        defer Cancel.close(move own)
+        move try c.send_with(req, own)
+    } else {
+        move try c.send(req)
+    }
+    match move sent {
+        .Ok(r) => {
+            let body: Vec<u8> = []
+            let result = try r.read_all(mut body)
+            r.close()
+            match result { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+        }
+        .Err(e) => .Some(e.kind)
+    }
+}

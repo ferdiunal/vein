@@ -5,7 +5,7 @@ pub struct Config {
     pub proxy: Option<Proxy> = .None
     /// Certificates to trust besides the system's, each as PEM or DER.
     pub roots: Vec<Vec<u8>> = []
-    /// How long an unused connection stays open. Zero opens a new one for every request.
+    /// How long an unused connection stays open. Zero closes it at once.
     pub pool_idle: std.time.Duration = std.time.Duration { ns: 90_000_000_000 }
     /// How long a connection is silent before the kernel asks whether the server is still there.
     pub keepalive: Option<std.time.Duration> = .Some(std.time.Duration { ns: 15_000_000_000 })
@@ -17,8 +17,7 @@ pub struct Config {
 // Its parts make it linear. The keyword would also keep it from crossing into another task.
 pub struct Client {
     priv setup: Shared<Setup>
-    /// Connections that nobody uses. An HTTP/1.1 connection leaves the pool while it serves a request.
-    priv pool: Shared<Mutex<Vec<Idle>>>
+    priv pool: Shared<Mutex<Pool>>
 }
 
 /// What stays the same for as long as the client lives.
@@ -30,17 +29,6 @@ priv struct Setup {
     /// Why the system's certificates are missing. Requests without TLS work all the same.
     no_roots: Option<str>
 }
-
-priv linear struct Idle {
-    key: str
-    conn: Conn
-    since: u64
-}
-
-/// More unused connections than this are not kept, in all.
-priv const MAX_IDLE: u64 = 100
-/// The protocols offered in the TLS handshake, each behind its length.
-priv const ALPN: [u8; 9] = b"\x08http/1.1"
 
 pub fn Client.open(config: Config) -> Client needs { Native, std.sys.TlsRoots } fails { Error } {
     let tls = Native.tls_context_new()
@@ -61,7 +49,7 @@ pub fn Client.open(config: Config) -> Client needs { Native, std.sys.TlsRoots } 
     }
     let pool_idle = std.num.max(config.pool_idle.ns, 0).to_u64()
     let setup = Setup { proxy: config.proxy.clone(), pool_idle, keepalive: config.keepalive, tls, no_roots }
-    Client { setup: Shared.new(setup), pool: Shared.new_mutex(Vec.new_linear()) }
+    Client { setup: Shared.new(setup), pool: Shared.new_mutex(new_pool()) }
 }
 
 /// Another handle on the same connections, for another task.
@@ -70,7 +58,7 @@ pub fn Client.share(c: Client) -> Client { Client { setup: c.setup.share(), pool
 /// Gives the handle back. The last one closes every unused connection.
 pub fn Client.close(move c: Client) needs { std.sys.Net, Native } {
     let Client { setup, pool } = c
-    Shared.release_mutex_with(move pool) { move idle => close_idle(move idle) }
+    Shared.release_mutex_with(move pool) { move p => close_pool(move p) }
     Shared.release_with(move setup) { move s => Native.tls_context_free(s.tls) }
 }
 
@@ -91,23 +79,32 @@ priv fn send_request(c: Client, req: Request, move cancel: Option<Cancel>) -> Re
     check_request(req)?
     let tries: u32 = 0
     let fresh = false
+    let resent = false
     loop {
         tries += 1
         let again = req.retry && tries <= 2 && is_repeatable(req)
         let pause_ns = first_pause(tries)
         match move try one_try(c, req, fresh, mut w) {
-            .Ok(Answer { head, coding, http, key }) => {
+            .Ok(Answer { head, codings, source }) => {
                 let busy = head.status == 502 || head.status == 503 || head.status == 504
                 let wait_ns = retry_after(head.headers) ?? pause_ns
                 if !(again && busy && fits_deadline(w, wait_ns)) {
-                    let decoder = new_decoder(coding, req.max_body)
+                    let layers = new_layers(codings, req.max_body)
                     let Head { status, headers, .. } = head
-                    return Response { status, headers, tries, http, decoder, failure: .None, waiter: w, home: c.share(), key }
+                    return Response { status, headers, tries, source, layers, waiter: w, late: 0, home: c.share() }
                 }
-                finish_http1(c, key, move http)
+                finish(c, move source, mut w)
                 pause_ns = wait_ns
             }
             .Err(e) => {
+                if !(e.resend is .No) && !resent {
+                    // Browsers do this for every method. It is still the same try.
+                    resent = true
+                    fresh = true
+                    tries -= 1
+                    unwatch_sockets(mut w)
+                    continue
+                }
                 let broken_off = e.kind is .Connect | .Reset
                 if !(again && broken_off && fits_deadline(w, pause_ns)) { fail with_tries(e, tries) }
                 fresh = true
@@ -121,28 +118,82 @@ priv fn send_request(c: Client, req: Request, move cancel: Option<Cancel>) -> Re
 /// The server's answer to one try.
 priv linear struct Answer {
     head: Head
-    coding: Coding
-    http: Http1
+    codings: Vec<Coding>
+    source: Source
+}
+
+/// Where the body comes from: one of the two.
+priv linear struct Source {
+    http1: Vec<Http1>
+    http2: Vec<Http2>
+    /// Names an HTTP/1.1 connection in the pool.
     key: str
 }
 
-/// `fresh` leaves the pool alone, because the connection that just broke may have come from it.
+priv fn from_http1(move x: Http1, key: str) -> Source {
+    let s = Source { http1: Vec.new_linear(), http2: Vec.new_linear(), key: key.clone() }
+    s.http1.push_linear(move x)
+    s
+}
+
+priv fn from_http2(move x: Http2) -> Source {
+    let s = Source { http1: Vec.new_linear(), http2: Vec.new_linear(), key: "" }
+    s.http2.push_linear(move x)
+    s
+}
+
+/// `fresh` leaves idle connections alone, because the one that just broke may have been one of them.
 priv fn one_try(c: Client, req: Request, fresh: bool, mut w: Waiter) -> Answer needs { Services, Resolver } fails { Error } {
     let url = req.url
     let proxy: Option<Proxy> = c.setup.with { s => s.proxy.clone() }
     // An HTTP proxy takes requests for any http URL on one connection.
     let forwards = url.scheme == "http" && proxy is .Some(p) && p.scheme is .Http | .Https
     let key = if forwards { "proxy" } else { "${url.scheme}://${url.host}:${port_of(url)}" }
+    let via: Option<Proxy> = if forwards { proxy.clone() } else { .None }
     let idle: Option<Conn> = if fresh { .None } else { take_idle(c, key) }
-    let conn = match move idle {
-        .Some(old) => old
-        .None => connect(c, url, proxy, mut w)?
+    if move idle is .Some(conn) { return ask_http1(move conn, req, via, key, true, mut w)? }
+    if url.scheme == "http" { return ask_http1(connect(c, url, proxy, ALPN_HTTP1, mut w)?, req, via, key, false, mut w)? }
+    let bell = new_bell()?
+    match move try join_or_open(c, key, url, proxy, bell, mut w) {
+        .Ok(.Alone { conn }) => {
+            std.sys.Net.close_quiet(move bell)
+            ask_http1(move conn, req, via, key, false, mut w)?
+        }
+        .Ok(.Together { session }) => {
+            let x = start_http2(move session, move bell, req, mut w)?
+            match move try next_head(x, mut w) {
+                .Ok(head) => match try codings_of(head.headers) {
+                    .Ok(codings) => Answer { codings: codings.clone(), head, source: from_http2(move x) }
+                    .Err(e) => { close_http2(move x, mut w); fail e.clone() }
+                }
+                .Err(e) => {
+                    close_http2(move x, mut w)
+                    if e.resend is .OverHttp1 { note_host(c, key, true) }
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move bell)
+            fail e
+        }
     }
-    let head = build_head(req, if forwards { proxy.clone() } else { .None })
-    let http = start_http1(move conn, head, req.body)?
-    errdefer close_http1(move http)
-    let answer = receive_head(mut http, req.method, mut w)?
-    Answer { coding: coding_of(answer.headers)?, head: answer, http, key }
+}
+
+priv fn ask_http1(move conn: Conn, req: Request, via: Option<Proxy>, key: str, reused: bool, mut w: Waiter) -> Answer needs { Services } fails { Error } {
+    let x = start_http1(move conn, build_head(req, via), req.body)?
+    match move try receive_head(mut x, req.method, mut w) {
+        .Ok(head) => {
+            match try codings_of(head.headers) {
+                .Ok(codings) => Answer { codings: codings.clone(), head, source: from_http1(move x, key) }
+                .Err(e) => { close_http1(move x); fail e.clone() }
+            }
+        }
+        .Err(e) => {
+            close_http1(move x)
+            fail Error { resend: if reused && e.kind is .Reset { .Once } else { .No }, ..e }
+        }
+    }
 }
 
 priv fn close_http1(move x: Http1) needs { Services } {
@@ -150,9 +201,15 @@ priv fn close_http1(move x: Http1) needs { Services } {
     close_conn(move conn)
 }
 
-/// Lets go of an answer that nobody reads.
-priv fn finish_http1(c: Client, key: str, move x: Http1) needs { Services } {
-    let keep = is_reusable(mut x)
-    let Http1 { conn, .. } = x
-    if keep { put_back(c, key, move conn) } else { close_conn(move conn) }
+/// Lets go of an answer, whether somebody read it or not.
+priv fn finish(c: Client, move source: Source, mut w: Waiter) needs { Services } {
+    let Source { http1, http2, key } = source
+    http1.drain_with { move x =>
+        let keep = is_reusable(mut x)
+        let Http1 { conn, .. } = x
+        if keep { put_back(c, key, move conn) } else { close_conn(move conn) }
+    }
+    let shared = !http2.is_empty_linear()
+    http2.drain_with { move x => close_http2(move x, mut w) }
+    if shared && c.setup.with({ s => s.pool_idle }) == 0 { drop_idle_sessions(c) }
 }

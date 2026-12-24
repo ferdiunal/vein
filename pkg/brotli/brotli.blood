@@ -10,6 +10,8 @@
 /// `0` admits only an empty stream, and a caller whose input is bounded elsewhere passes
 /// `std.u64.MAX` (the same contract as zstd, deflate and gzip). Memory is proportional to the
 /// decoded output plus the prefix-code tables, never to a length claimed inside the input.
+///
+/// [[Stream]] decodes input as it comes, in steps that a caller can stop between.
 namespace brotli
 
 /// Aggregate output cap used when a caller names none (64 MiB, like std.compress.gzip and zstd).

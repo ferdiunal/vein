@@ -1,5 +1,4 @@
-/// Tests of [[decompress_prefix]], which this copy adds. The lengths are what the C library gives for the
-/// same cut.
+/// Tests of [[Stream]], which this copy adds. The lengths are what the C library gives for the same cut.
 namespace brotli
 
 priv const PAGE: [u8; 165] = [
@@ -34,14 +33,44 @@ priv const STORED_YIELDS: [u64; 65] = [
     45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 60,
 ]
 
+/// Decodes `packed` in pieces of `step` bytes. Returns the output and what went wrong after it. Not one call
+/// may give more than a slice and a dictionary word.
+priv fn streamed(packed: [u8], step: u64) -> (Vec<u8>, Option<Error>) {
+    let s = Stream.new()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let finished = false
+    loop {
+        let before = out.len()
+        let progress = try s.step(mut out)
+        assert out.len() - before <= SLICE_CHUNK + 64
+        match progress {
+            .Err(e) => return (out, .Some(e))
+            .Ok(.Done) => return (out, .None)
+            .Ok(.More) => {}
+            .Ok(.Hungry) => {
+                assert !finished
+                if at == packed.len {
+                    s.finish()
+                    finished = true
+                } else {
+                    let end = std.num.min(at + step, packed.len)
+                    s.feed(packed[at..end])
+                    at = end
+                }
+            }
+        }
+    }
+}
+
 priv fn check_every_cut(packed: [u8], yields: [u64]) fails { Error } {
     let whole = decompress(packed, 10_000)?
     for at in 0..packed.len + 1 {
-        let out: Vec<u8> = [7]
-        let why = decompress_prefix(packed[..at], 10_000, mut out)
-        assert out.len() - 1 == yields[at]
-        assert out[0] == 7 && out[1..] == whole[..yields[at]]
-        assert if at == packed.len { why is .None } else { why is .Some(e) && e == .Truncated }
+        for step in [1u64, 7, 1000] {
+            let (out, why) = streamed(packed[..at], step)
+            assert out.len() == yields[at] && out == whole.view_of()[..yields[at]]
+            assert if at == packed.len { why is .None } else { why is .Some(e) && e == .Truncated }
+        }
     }
 }
 
@@ -52,14 +81,50 @@ test "a stream cut anywhere yields all that came before the cut" {
 
 test "the output is whole when bytes follow the stream" {
     let packed: Vec<u8> = PAGE.to_vec()
-    packed.push(0)
-    let out: Vec<u8> = []
-    let why = decompress_prefix(packed, 10_000, mut out)
-    assert why == .Some(.TrailingGarbage) && out == decompress(PAGE, 10_000)?
+    packed.push_str("more")
+    for step in [1u64, 1000] {
+        let (out, why) = streamed(packed, step)
+        assert why is .None && out == decompress(PAGE, 10_000)?
+    }
 }
 
-test "a prefix keeps to the limit" {
-    let out: Vec<u8> = []
-    let why = decompress_prefix(PAGE, 100, mut out)
-    assert why == .Some(.OutputTooLarge) && out.len() <= 100
+priv fn samples() -> Vec<Vec<u8>> {
+    [
+        EMPTY_Q11_BR.to_vec(), ONE_Q0_BR.to_vec(), HELLO_Q11_BR.to_vec(), SMALL_Q11_BR.to_vec(), PROSE_Q11_BR.to_vec(), JS_Q9_BR.to_vec(),
+        JSON_Q6_BR.to_vec(), HTML_Q11_BR.to_vec(), WIN10_Q6_BR.to_vec(), WIN24_Q11_BR.to_vec(), NOISE_Q0_BR.to_vec(), ELF_Q9_BR.to_vec(),
+        BIG_Q6_BR.to_vec(), BIG_Q11_BR.to_vec(), BOMB_Q11_BR.to_vec(), MULTI1_BR.to_vec(), METADATA_BR.to_vec(), DICT24_BR.to_vec(),
+        CHUNK_TREE_Q11_BR.to_vec(), CHUNK_BLOCKS_Q11_BR.to_vec(),
+    ]
+}
+
+test "in pieces of any size a stream gives the same as at once" {
+    for packed in samples() {
+        let whole = decompress(packed, 10_000_000)?
+        for step in [1u64, 2, 23, 24, 25, 1000, 100_000] {
+            if step < 23 && whole.len() > 1_000_000 { continue }
+            let (out, why) = streamed(packed, step)
+            assert why is .None && out == whole
+        }
+    }
+}
+
+test "a damaged stream never gives more than a whole decoder would, and always ends" (seed: u64) {
+    let dice: u64 = seed * 7919 + 1
+    let all = samples()
+    for _ in 0..400 {
+        dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+        let bad = all[dice / 7 % all.len()].clone()
+        for _ in 0..dice / 3 % 3 + 1 {
+            dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+            bad[dice / 7 % bad.len()] = (dice / 1000 % 256).to_u8()
+        }
+        let step = dice / 23 % 5000 + 20
+        let (out, why) = streamed(bad, step)
+        // Bytes after the end do not count in a stream.
+        match try decompress(bad, std.u64.MAX) {
+            .Ok(whole) => assert why is .None && out == whole
+            .Err(.TrailingGarbage) => assert why is .None
+            .Err(e) => assert why == .Some(e)
+        }
+    }
 }

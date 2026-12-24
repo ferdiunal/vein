@@ -62,7 +62,7 @@ priv fn pull(mut c: Conn) -> Pulled needs { std.sys.Net, Native } fails { Error 
         seal(mut c)?
         // A server that keeps asking and never reads would make the answers pile up.
         if c.out.len() > queued && c.out.len() - c.sent > MAX_UNREAD_ANSWERS {
-            fail error(.Protocol, "the server does not read the answers it asks for")
+            fail unread_answers()
         }
     }
     result
@@ -101,6 +101,8 @@ priv fn pull_from(mut c: Conn, depth: u64, mut into: std.bytes.Bytes) -> Pulled 
     }
 }
 
+priv fn unread_answers() -> Error { error(.Protocol, "the server does not read the answers it asks for") }
+
 /// Whether a session holds a part of something that is still coming.
 priv fn is_mid_record(c: Conn) -> bool needs { Native } {
     for s in c.sessions { if Native.tls_pending(s) { return true } }
@@ -138,7 +140,13 @@ priv fn flush(mut c: Conn) -> bool needs { std.sys.Net } fails { Error } {
     while c.sent < c.out.len() {
         match try std.sys.Net.send_from(c.fd, c.out, c.sent) {
             .Ok(n) => c.sent += n
-            .Err(e) => if e.kind is .WouldBlock { return false } else { fail broken(e) }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail broken(e) }
+                // A slow reader may never let the queue run empty, so what is gone has to go now.
+                c.out.consume(c.sent)
+                c.sent = 0
+                return false
+            }
         }
     }
     c.out.clear()
@@ -191,6 +199,14 @@ priv fn start_tls(mut c: Conn, context: u64, host: str, alpn: [u8], mut w: Waite
             .Closed => fail error(.Reset, "the connection closed during the TLS handshake")
         }
     }
+}
+
+/// Whether the innermost session speaks HTTP/2. A server that chose nothing means HTTP/1.1.
+priv fn speaks_h2(c: Conn) -> bool needs { Native } {
+    if c.sessions.is_empty() { return false }
+    let name = Vec.zeroed_u8(255)
+    let n = Native.tls_protocol(c.sessions[c.sessions.len() - 1], mut name.view_of_mut())
+    name.view_of()[..n] == b"h2"
 }
 
 priv fn session_error(session: u64) -> Error needs { Native } {

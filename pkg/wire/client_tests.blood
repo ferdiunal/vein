@@ -104,7 +104,7 @@ test "a connection that may not serve another request is dropped" {
 
 /// Waits until the server closes an unused connection or says something on it.
 priv fn until_noise(c: Client) needs { Services } fails { Error } {
-    let fd = c.pool.with_mutex { mut idle => if idle.len_linear() > 0 { raw_fd(idle.view_linear()[0].conn.fd) } else { -1 } }
+    let fd = c.pool.with_mutex { mut p => if p.idle.len_linear() > 0 { raw_fd(p.idle.view_linear()[0].conn.fd) } else { -1 } }
     if fd < 0 { return }
     let w = new_waiter(.Some(std.time.seconds(5)), .None)?
     defer close_waiter(move w)

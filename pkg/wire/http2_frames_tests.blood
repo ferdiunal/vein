@@ -1,0 +1,335 @@
+/// Tests of HTTP/2 against servers that write each frame by hand: unlucky ones, broken ones and hostile ones.
+/// `testdata/front.py` chooses `h2` and passes on what is inside the TLS.
+namespace wire
+
+priv const DATA: u8 = 0
+priv const HEADERS: u8 = 1
+priv const RST: u8 = 3
+priv const SETTINGS: u8 = 4
+priv const PING: u8 = 6
+priv const GOAWAY: u8 = 7
+priv const WINDOW: u8 = 8
+priv const CONTINUATION: u8 = 9
+/// The flags END_STREAM and END_HEADERS.
+priv const END: u8 = 1
+priv const WHOLE: u8 = 4
+
+priv fn frame(kind: u8, flags: u8, stream: u32, payload: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = [(payload.len() / 65_536).to_u8()]
+    f.push_u16_be((payload.len() % 65_536).to_u16())
+    f.push(kind)
+    f.push(flags)
+    f.push_u32_be(stream)
+    f.push_bytes(payload)
+    f
+}
+
+priv fn number(n: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(n)
+    b
+}
+
+/// A header field as it is, without compression.
+priv fn plain(name: str, value: str) -> Vec<u8> {
+    let f: Vec<u8> = [0, name.len().to_u8()]
+    f.push_str(name)
+    f.push(value.len().to_u8())
+    f.push_str(value)
+    f
+}
+
+/// Whether the HEADERS of this stream are among the client's frames. [[hello]] has taken what is before them.
+priv fn has_stream(heard: [u8], id: u32) -> bool {
+    let at: u64 = 0
+    while at + 9 <= heard.len() {
+        if heard[at + 3] == HEADERS && std.bytes.load_u32_be(heard, at + 5) == id { return true }
+        at += 9 + heard[at].to_u64() * 65_536 + std.bytes.load_u16_be(heard, at + 1).to_u64()
+    }
+    false
+}
+
+/// Some frames as one step of a script.
+priv fn send(frames: Vec<Vec<u8>>) -> Act {
+    let all: Vec<u8> = []
+    for f in frames { all.push_bytes(f) }
+    .Bytes { bytes: all }
+}
+
+/// Status 200 from HPACK's own table, and a body in one frame.
+priv fn ok(stream: u32, body: str) -> Vec<Vec<u8>> {
+    [frame(HEADERS, WHOLE, stream, [0x88]), frame(DATA, END, stream, std.bytes.of_str(body))]
+}
+
+/// Waits for the client's preface and the request, and sends the server's own settings.
+priv fn hello() -> Vec<Act> { [.Want { bytes: 24 }, send([frame(SETTINGS, 0, 0, b"")])] }
+
+priv fn after_hello(acts: Vec<Act>) -> Vec<Act> {
+    let all = hello()
+    for a in acts { all.push(a.clone()) }
+    all
+}
+
+/// Puts TLS and HTTP/2 in front of a server that follows `script`, and sends it `requests` one after
+/// another. Returns what became of them.
+priv fn meet(script: Vec<Vec<Act>>, requests: Vec<Request>) -> Vec<str> needs { Services, Resolver, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error, std.sys.IoError, std.Malformed } {
+    meet_through("h2", script, requests)?
+}
+
+/// [[meet]] with another mode of `front.py`.
+priv fn meet_through(mode: str, script: Vec<Vec<Act>>, requests: Vec<Request>) -> Vec<str> needs { Services, Resolver, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error, std.sys.IoError, std.Malformed } {
+    let s = set_stage(trusting()?)?
+    defer strike(move s)
+    let f = start_front("good", s.port, mode)?
+    defer stop_front(move f)
+    let to = std.url.parse("https://good.test:${f.port}/x")?
+    let results: Vec<str> = []
+    let heard = against(s.listener, script) {
+        for req in requests { results.push(shown(outcome(s.client, Request { url: to.clone(), ..req.clone() }))) }
+        // The scripts end when the client hangs up.
+        drop_all_sessions(s.client)
+    }
+    results.push("${heard.len()} notes")
+    results
+}
+
+priv fn drop_all_sessions(c: Client) needs { Services } {
+    let old: Vec<Open> = Vec.new_linear()
+    c.pool.with_mutex { mut p => while !p.sessions.is_empty_linear() { match move try p.sessions.pop_linear() { .Ok(one) => old.push_linear(move one), .Err(_) => break } } }
+    release_sessions(move old)
+}
+
+priv fn method(name: str) -> Request fails { std.Malformed } { Request { retry: false, timeout: .Some(std.time.seconds(2)), ..Request.new(name, std.url.parse("https://x/")?) } }
+
+test "an answer in single bytes, with everything a server may add" {
+    provide { TlsRig } {
+        let all: Vec<u8> = []
+        for f in [
+            frame(SETTINGS, 0, 0, b""), frame(PING, 0, 0, b"12345678"), frame(0xbb, 0xff, 1, b"unknown"), frame(HEADERS, WHOLE, 1, plain(":status", "103")),
+            frame(HEADERS, 0, 1, [0x88]), frame(CONTINUATION, 0, 1, plain("a", "b")), frame(CONTINUATION, WHOLE, 1, plain("set-cookie", "c=d")),
+            frame(DATA, 8, 1, b"\x03hel\0\0\0"), frame(DATA, 0, 1, b""), frame(2, 0, 1, b"\0\0\0\0\x10"), frame(DATA, 0, 1, b"lo"), frame(HEADERS, WHOLE | END, 1, plain("sum", "1")),
+        ] { all.push_bytes(f) }
+        let acts: Vec<Act> = [.Want { bytes: 24 }]
+        for b in all { acts.push(.Bytes { bytes: [b] }) }
+        acts.push(.Listen)
+        assert meet([acts], [method("GET")?])?[0] == "200 1 hello fine"
+        // A push that began before the server heard that we want none.
+        let push = after_hello([send([frame(5, WHOLE, 1, b"\0\0\0\x02\x82")]), send(ok(1, "asked for")), .Listen])
+        assert meet([push], [method("GET")?])?[0] == "200 1 asked for fine"
+    }
+}
+
+test "a connection that closes breaks answers, and lets only some requests go again" {
+    provide { TlsRig } {
+        let first = after_hello([send(ok(1, "one")), .Wait { ms: 30 }])
+        // New connection: a request that is not safe stays lost. A safe one is tried again.
+        assert meet([hello()], [method("POST")?])?[0] == "0 1  ErrorKind.Reset: the server closed the connection without an answer"
+        assert meet([hello(), first.clone()], [Request { retry: true, ..method("GET")? }])?[0] == "200 2 one fine"
+        // Old connection, and it closes while the request is on its way.
+        let old = after_hello([send(ok(1, "one")), .Stream { id: 3 }])
+        let again = meet([old, first.clone()], [method("GET")?, method("POST")?])?
+        assert again[0] == "200 1 one fine" && again[1] == "200 1 one fine"
+        // Something came, so it is an answer that broke.
+        let cut = after_hello([send([frame(HEADERS, WHOLE, 1, [0x88]), frame(DATA, 0, 1, b"par")])])
+        assert meet([cut], [method("GET")?])?[0] == "200 1 par ErrorKind.Protocol: the connection closed before the whole answer came"
+        let hint = after_hello([send([frame(HEADERS, WHOLE, 1, plain(":status", "103"))])])
+        assert meet([hint], [Request { retry: true, ..method("GET")? }])?[0] == "0 1  ErrorKind.Protocol: the connection closed before the whole answer came"
+    }
+}
+
+test "after GOAWAY what is under way ends well, and the next request goes elsewhere" {
+    provide { TlsRig } {
+        let bye = frame(GOAWAY, 0, 0, b"\0\0\0\x01\0\0\0\0")
+        let one = after_hello([send([frame(HEADERS, WHOLE, 1, [0x88]), frame(DATA, 0, 1, b"st"), bye]), .Wait { ms: 30 }, send([frame(DATA, END, 1, b"ill")])])
+        one.push(.Listen)
+        let two = after_hello([send(ok(1, "new")), .Listen])
+        let got = meet([one, two], [method("GET")?, method("POST")?])?
+        assert got[0] == "200 1 still fine" && got[1] == "200 1 new fine"
+    }
+}
+
+test "a server that wants HTTP/1.1 gets it, now and later" {
+    provide { TlsRig } {
+        let h2 = after_hello([send([frame(RST, 0, 1, number(13))]), .Wait { ms: 30 }])
+        let h1: Vec<Act> = [.Hear, .Say { text: HELLO }, .Hear, .Say { text: HELLO }]
+        let got = meet([h2, h1], [method("POST")?, method("POST")?])?
+        assert got[0] == "200 1 hello fine" && got[1] == "200 1 hello fine"
+    }
+}
+
+test "frames that break the rules end the connection, or one answer, but never trap" {
+    provide { TlsRig } {
+        let broken = "0 1  ErrorKind.Protocol: the server broke the rules of HTTP/2"
+        let bad: Vec<Vec<u8>> = [
+            std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n"), frame(DATA, 0, 0, b"x"), frame(DATA, 0, 1, b"before the head"), frame(DATA, 0, 7, b"x"),
+            frame(HEADERS, WHOLE, 1, b"\xff\xff\xff\xff\xff\xff"), frame(HEADERS, WHOLE, 1, plain(":status", "20")), frame(HEADERS, WHOLE, 1, plain("a", "b")),
+            frame(HEADERS, WHOLE, 2, [0x88]), frame(HEADERS, WHOLE, 1, plain(":status", "200\r\nx: y")), frame(CONTINUATION, WHOLE, 1, [0x88]),
+            frame(SETTINGS, 0, 0, b"12345"), frame(WINDOW, 0, 0, number(0)), frame(HEADERS, WHOLE | 8, 1, b"\xff"),
+            [0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 1],
+        ]
+        let wrong = ""
+        for bytes in bad {
+            let got = meet([after_hello([.Bytes { bytes: bytes.clone() }, .Listen])], [method("GET")?])?
+            if got[0] != broken { wrong.push("${numbers(bytes)} gave ${got[0]}; ") }
+        }
+        assert wrong == ""
+        // More than was asked for, and a length that is wrong.
+        let long = after_hello([send([frame(HEADERS, WHOLE, 1, joined([0x88], plain("content-length", "2"))), frame(DATA, END, 1, b"hello")]), .Listen])
+        assert meet([long], [method("GET")?])?[0] == "200 1  ErrorKind.Protocol: the server broke the rules of HTTP/2"
+    }
+}
+
+/// Works on the connection of `r` for a while, without reading the body.
+priv fn keep_driving(r: Response, ms: i64) needs { Services } {
+    let .Ok(w) = move try new_waiter(.Some(std.time.millis(ms)), .None) else { return }
+    defer close_waiter(move w)
+    for x in r.source.http2.view_linear() {
+        let socket = x.session.with_mutex { mut s => raw_fd(s.conn.fd) }
+        if (try watch(mut w, socket, false)) is .Err(_) { return }
+        loop {
+            let more = x.session.with_mutex { mut s => take_turn(mut s) }
+            if !more && (try pause(mut w, .None)) is .Err(_) { break }
+        }
+    }
+}
+
+test "a server may not send more than the caller has room for" {
+    provide { TlsRig } {
+        let acts = after_hello([send([frame(HEADERS, WHOLE, 1, [0x88])])])
+        let block = Vec.zeroed_u8(16_384)
+        let full: Vec<Vec<u8>> = []
+        for _ in 0..65 { full.push(frame(DATA, 0, 1, block)) }
+        acts.push(send(full))
+        acts.push(.Listen)
+        let s = set_stage(trusting()?)?
+        defer strike(move s)
+        let f = start_front("good", s.port, "h2")?
+        defer stop_front(move f)
+        let req = get("https://good.test:${f.port}/")?
+        let heard = against(s.listener, [acts]) {
+            let r = s.client.send(req)?
+            // Nobody reads it while the frames come in, so all 65 of them count.
+            keep_driving(r, 300)
+            let body: Vec<u8> = []
+            let result = try r.read_all(mut body)
+            r.close()
+            drop_all_sessions(s.client)
+            assert body.len() == 1_048_576 && result is .Err(e) && told(.Some(e.clone())) == "ErrorKind.Protocol: the server broke the rules of HTTP/2"
+        }
+        assert heard.len() == 2
+    }
+}
+
+test "endless frames without data end the request, quickly or at its deadline" {
+    provide { TlsRig } {
+        let ping = frame(PING, 0, 0, b"12345678")
+        let empty = frame(DATA, 0, 1, b"")
+        for noise in [ping.clone(), empty, frame(SETTINGS, 0, 0, b""), frame(WINDOW, 0, 0, number(1)), frame(0xbb, 0, 0, Vec.zeroed_u8(16_384))] {
+            let flood: Vec<Vec<u8>> = [frame(HEADERS, WHOLE, 1, [0x88])]
+            for _ in 0..3000 { flood.push(noise.clone()) }
+            let start = std.sys.Clock.now()
+            let got = meet([after_hello([send(flood), .Listen])], [method("GET")?])?
+            assert got[0] == "200 1  ErrorKind.Protocol: the server keeps the connection busy with nothing"
+            assert elapsed_ms(start) < 2000
+        }
+        // Too slow to count as a flood. Then the deadline is what ends it.
+        let slow = after_hello([])
+        for _ in 0..60 { slow.push(.Bytes { bytes: ping.clone() }); slow.push(.Wait { ms: 5 }) }
+        assert meet([slow], [Request { timeout: .Some(std.time.millis(150)), ..method("GET")? }])?[0] == "0 1  ErrorKind.Timeout: the request took too long"
+        // A block of headers that never ends.
+        let endless: Vec<Vec<u8>> = [frame(HEADERS, 0, 1, [0x88])]
+        for _ in 0..200 { endless.push(frame(CONTINUATION, 0, 1, plain("a", "b"))) }
+        assert meet([after_hello([send(endless), .Listen])], [method("GET")?])?[0] == "0 1  ErrorKind.Protocol: the server keeps the connection busy with nothing"
+        // Hints without an answer.
+        let hints: Vec<Vec<u8>> = []
+        for _ in 0..50 { hints.push(frame(HEADERS, WHOLE, 1, plain(":status", "103"))) }
+        assert meet([after_hello([send(hints), .Listen])], [method("GET")?])?[0].starts_with("0 1  ErrorKind.Protocol: ")
+    }
+}
+
+test "floods of frames about streams, and a goodbye without end, end the connection" {
+    provide { TlsRig } {
+        let calm = "ErrorKind.Protocol: the server keeps the connection busy with nothing"
+        // Stream 1 is over, and stream 3 waits.
+        for noise in [frame(RST, 0, 1, number(8)), frame(2, 0, 1, b"\0\0\0\0\x10"), frame(WINDOW, 0, 1, number(1)), frame(GOAWAY, 0, 0, b"\0\0\0\x03\0\0\0\0")] {
+            let flood: Vec<Vec<u8>> = []
+            for _ in 0..3000 { flood.push(noise.clone()) }
+            let acts = after_hello([send(ok(1, "one")), .Stream { id: 3 }, send(flood), .Listen])
+            let got = meet([acts], [method("GET")?, method("GET")?])?
+            assert got[0] == "200 1 one fine" && got[1] == "0 1  $calm"
+        }
+    }
+}
+
+test "frames for a stream that is over do not disturb the next one" {
+    provide { TlsRig } {
+        let wrong = ""
+        // The engine takes DATA and HEADERS after the end of a stream for an error of the whole connection, as
+        // RFC 9113 5.1 says.
+        let strict = "0 1  ErrorKind.Protocol: the server broke the rules of HTTP/2"
+        let late: Vec<(str, Vec<u8>)> = [
+            ("RST_STREAM", frame(RST, 0, 1, number(8))), ("WINDOW_UPDATE", frame(WINDOW, 0, 1, number(100))), ("PRIORITY", frame(2, 0, 1, b"\0\0\0\0\x10")),
+            ("DATA", frame(DATA, 0, 1, b"late")), ("DATA with an end", frame(DATA, END, 1, b"late")), ("HEADERS", frame(HEADERS, WHOLE | END, 1, plain("sum", "1"))),
+        ]
+        for (name, bytes) in late {
+            let acts = after_hello([send(ok(1, "one")), .Stream { id: 3 }, .Bytes { bytes: bytes.clone() }, send(ok(3, "two")), .Listen])
+            let got = meet([acts], [method("GET")?, method("GET")?])?
+            let want = if name.starts_with("DATA") || name == "HEADERS" { strict } else { "200 1 two fine" }
+            if got[1] != want { wrong.push("$name: ${got[1]}; ") }
+            // The same for a stream that this side gave up.
+            let left = after_hello([.Stream { id: 3 }, .Bytes { bytes: bytes.clone() }, send(ok(3, "two")), .Listen])
+            let short = Request { timeout: .Some(std.time.millis(60)), ..method("GET")? }
+            let after = meet([left], [short, method("GET")?])?
+            if after[1] != "200 1 two fine" { wrong.push("$name after a reset: ${after[1]}; ") }
+        }
+        assert wrong == ""
+    }
+}
+
+/// What [[shown]] says after the body.
+priv fn ending(text: str) -> str {
+    let parts = text.split("x ")
+    parts[parts.len() - 1].clone()
+}
+
+test "a server that never reads our replies does not fill the memory" {
+    provide { TlsRig } {
+        // Each byte of the body is progress, so this is no flood. Each PING wants a reply. The replies are more
+        // than the kernel takes for a server that does not read.
+        let pair = joined(frame(DATA, 0, 1, b"x"), frame(PING, 0, 0, b"12345678"))
+        let head = send([frame(HEADERS, WHOLE, 1, [0x88])])
+        let end = send([frame(DATA, END, 1, b"")])
+        let part: Act = .Bytes { bytes: times(pair, 40_000 * pair.len()) }
+        let deaf: Vec<Act> = [head.clone()]
+        let good: Vec<Act> = [head]
+        for _ in 0..10 { deaf.push(part.clone()) }
+        for _ in 0..3 {
+            good.push(part.clone())
+            good.push(.Wait { ms: 40 })
+        }
+        // It would not hear that the client hangs up either, so it leaves by itself.
+        deaf.push(.Wait { ms: 1500 })
+        good.push(end)
+        good.push(.Listen)
+        let req = Request { timeout: .Some(std.time.seconds(20)), ..method("GET")? }
+        let first = meet_through("deaf", [after_hello(deaf)], [req.clone()])?
+        assert ending(first[0]) == "ErrorKind.Protocol: the server does not read the answers it asks for"
+        // From a server that reads them it is all fine.
+        let second = meet([after_hello(good)], [req])?
+        assert ending(second[0]) == "fine" && second[0].len() == 120_000 + "200 1  fine".len()
+    }
+}
+
+test "requests that wait for a connection which fails do not queue up behind each other" {
+    provide { TlsRig } {
+        let f = start_front("expired", 1, "h2")?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let reqs: Vec<Request> = []
+        for _ in 0..6 { reqs.push(get("https://good.test:${f.port}/")?) }
+        let answers = std.tasks.par_map(reqs) { req => shown(outcome(c, req)) }
+        for a in answers { assert a == "0 1  ErrorKind.Tls: certificate refused: certificate has expired" }
+        assert c.pool.with_mutex({ mut p => p.opening.len() + p.sessions.len_linear() }) == 0
+    }
+}

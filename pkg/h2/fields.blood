@@ -85,6 +85,10 @@ priv fn h2_value(value: [u8]) -> bool {
     scan_field_value_inner(value, 0u64, n) == n
 }
 
+/// A blank at either end of a value is an error (RFC 9113 8.2.1), but servers send some, and nobody who
+/// reads the answer is misled by it. curl and Node take it too.
+priv fn is_answer_value(value: [u8]) -> bool { h2_value(std.bytes.trim_ascii(value)) }
+
 @inline(always)
 @overflow(wrap)
 priv fn h2_name(name: [u8]) -> bool {
@@ -474,7 +478,8 @@ priv fn h2_meta(id: u32, fields: Vec<H2Field>, kind: H2Section, limit: u64, max_
         let f: H2Field = fields[idx]
         size += hpack_size(f)
         if size > limit { fail h2_error(id, .EnhanceYourCalm) }
-        if !h2_value(f.value.view_of()) { fail h2_error(id, .Protocol) }
+        let is_value = if kind is .Request { h2_value(f.value.view_of()) } else { is_answer_value(f.value.view_of()) }
+        if !is_value { fail h2_error(id, .Protocol) }
         if f.name.len() > 0u64 && f.name[0u64] == 58u8 {
             if regular || !h2_pseudo(f, idx, kind, mut ctl, mut meta) { fail h2_error(id, .Protocol) }
         } else {
@@ -487,9 +492,9 @@ priv fn h2_meta(id: u32, fields: Vec<H2Field>, kind: H2Section, limit: u64, max_
         .Response(head_only) => {
             let code = meta.status
             if code == 0 || (code < 200 && meta.length is .Some { .. }) { fail h2_error(id, .Protocol) }
-            // RFC 9110 §8.6: a 204 never carries Content-Length, and a 205 only when it is zero.
-            if (code == 204 && meta.length is .Some { .. })
-                || (code == 205 && meta.length is .Some(n) && n != 0) { fail h2_error(id, .Protocol) }
+            // RFC 9110 §8.6: a 205 carries Content-Length only when it is zero. A 204 should have none at all,
+            // but it has no body either way, and curl and Node do not mind.
+            if code == 205 && meta.length is .Some(n) && n != 0 { fail h2_error(id, .Protocol) }
             meta.no_content = head_only || !has_representation(code)
         },
         .Trailers => (),

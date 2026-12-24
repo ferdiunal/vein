@@ -1,13 +1,16 @@
 // Name lookups that can be given up on, and the event that wakes a waiting request.
 //
-// getaddrinfo cannot be interrupted and may block for longer than a request is allowed to take. Each
-// lookup therefore runs on its own thread. Whoever finishes last, the thread or the request, frees it.
+// getaddrinfo cannot be interrupted and may block for longer than a request is allowed to take, so it runs on
+// threads of its own. A lookup that nobody waits for any more still keeps its thread until the system answers.
+// With a name server that does not answer, every request would leave one behind. So requests for the same
+// name share one lookup, and there are never more than MAX_THREADS threads. The next lookups wait in line.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,65 +18,115 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+// As many as Chrome has.
+enum { MAX_THREADS = 64 };
+
 // An event that stays raised. Returns -1 when the process is out of descriptors.
 int32_t vwire_event_new(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
 
 void vwire_event_raise(int32_t fd) { (void)!eventfd_write(fd, 1); }
 
 struct lookup {
-  atomic_int owners;
-  int done;  // raised once the answer is there
-  // Set after `code`, `system_error` and `result`, and read before them. The event alone goes through the
-  // kernel, and C promises nothing about the order of memory there.
-  atomic_bool ready;
+  struct lookup *next;  // in `open_lookups`
+  enum { WAITING, RUNNING, DONE } state;
+  int users;  // how many requests hold it
+  int done;   // the event that is raised once the answer is there
   int code;
   int system_error;
   struct addrinfo *result;
   char host[];
 };
 
+// Guards the list, the number of threads, and `next`, `state` and `users` of every lookup. The answer in a
+// lookup does not change once its state is DONE.
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+// Those without an answer, the oldest first.
+static struct lookup *open_lookups;
+static int threads;
+
 static struct lookup *lookup_of(uint64_t raw) { return (struct lookup *)(uintptr_t)raw; }
 
-static void release(struct lookup *l) {
-  if (atomic_fetch_sub(&l->owners, 1) != 1) return;
+static void dispose(struct lookup *l) {
   if (l->result) freeaddrinfo(l->result);
-  close(l->done);
+  if (l->done >= 0) close(l->done);
   free(l);
 }
 
-static void *run(void *arg) {
-  struct lookup *l = arg;
-  struct addrinfo hints = {.ai_socktype = SOCK_STREAM};
-  l->code = getaddrinfo(l->host, NULL, &hints, &l->result);
-  l->system_error = errno;
-  atomic_store_explicit(&l->ready, true, memory_order_release);
-  vwire_event_raise(l->done);
-  release(l);
+static void unlink_lookup(struct lookup *l) {
+  struct lookup **at = &open_lookups;
+  while (*at != l) at = &(*at)->next;
+  *at = l->next;
+}
+
+static struct lookup *next_waiting(void) {
+  struct lookup *l = open_lookups;
+  while (l && l->state != WAITING) l = l->next;
+  return l;
+}
+
+static void *run(void *unused) {
+  (void)unused;
+  pthread_mutex_lock(&lock);
+  for (struct lookup *l; (l = next_waiting());) {
+    l->state = RUNNING;
+    pthread_mutex_unlock(&lock);
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM};
+    l->code = getaddrinfo(l->host, NULL, &hints, &l->result);
+    l->system_error = errno;
+    pthread_mutex_lock(&lock);
+    l->state = DONE;
+    unlink_lookup(l);
+    if (l->users > 0) {
+      vwire_event_raise(l->done);
+    } else {
+      dispose(l);
+    }
+  }
+  threads--;
+  pthread_mutex_unlock(&lock);
   return NULL;
 }
 
-// Starts looking up `host`. Returns 0 when there is no memory, descriptor or thread for it.
-uint64_t vwire_lookup_start(const uint8_t *host, size_t len) {
-  if (memchr(host, 0, len)) return 0;
-  struct lookup *l = calloc(1, sizeof *l + len + 1);
-  if (!l) return 0;
-  memcpy(l->host, host, len);
-  atomic_init(&l->owners, 2);
-  atomic_init(&l->ready, false);
-  l->done = vwire_event_new();
+static bool start_thread(void) {
   pthread_attr_t attr;
   pthread_t thread;
-  bool started = false;
-  if (l->done >= 0 && pthread_attr_init(&attr) == 0) {
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    started = pthread_create(&thread, &attr, run, l) == 0;
-    pthread_attr_destroy(&attr);
+  if (pthread_attr_init(&attr) != 0) return false;
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  bool started = pthread_create(&thread, &attr, run, NULL) == 0;
+  pthread_attr_destroy(&attr);
+  return started;
+}
+
+// Adds a lookup to the end of the line. NULL when there is no memory, descriptor or thread for it.
+static struct lookup *add_lookup(const uint8_t *host, size_t len) {
+  struct lookup *l = calloc(1, sizeof *l + len + 1);
+  if (!l) return NULL;
+  memcpy(l->host, host, len);
+  l->done = vwire_event_new();
+  if (l->done < 0) {
+    dispose(l);
+    return NULL;
   }
-  if (!started) {
-    if (l->done >= 0) close(l->done);
-    free(l);
-    return 0;
-  }
+  struct lookup **end = &open_lookups;
+  while (*end) end = &(*end)->next;
+  *end = l;
+  if (threads < MAX_THREADS && start_thread()) threads++;
+  // Any thread that runs will come to it in the end.
+  if (threads > 0) return l;
+  *end = NULL;
+  dispose(l);
+  return NULL;
+}
+
+// Starts looking up `host`, or joins a lookup of it that has no answer yet. Returns 0 when that is not possible.
+uint64_t vwire_lookup_start(const uint8_t *host, size_t len) {
+  if (memchr(host, 0, len)) return 0;
+  pthread_mutex_lock(&lock);
+  struct lookup *l = open_lookups;
+  while (l && !(strlen(l->host) == len && memcmp(l->host, host, len) == 0)) l = l->next;
+  if (!l) l = add_lookup(host, len);
+  if (l) l->users++;
+  pthread_mutex_unlock(&lock);
   return (uint64_t)(uintptr_t)l;
 }
 
@@ -84,7 +137,10 @@ int32_t vwire_lookup_event(uint64_t raw) { return lookup_of(raw)->done; }
 // or -1 when the lookup failed. Before the event there are none.
 int32_t vwire_lookup_addresses(uint64_t raw, uint8_t *out, size_t room) {
   struct lookup *l = lookup_of(raw);
-  if (!atomic_load_explicit(&l->ready, memory_order_acquire)) return 0;
+  pthread_mutex_lock(&lock);
+  bool done = l->state == DONE;
+  pthread_mutex_unlock(&lock);
+  if (!done) return 0;
   if (l->code != 0) return -1;
   int32_t n = 0;
   for (struct addrinfo *a = l->result; a; a = a->ai_next) {
@@ -116,5 +172,12 @@ size_t vwire_lookup_error(uint64_t raw, uint8_t *out, size_t room) {
   return n;
 }
 
-// Gives up the caller's side. The thread may still be running.
-void vwire_lookup_end(uint64_t raw) { release(lookup_of(raw)); }
+// Gives up the caller's side. If the system is still looking, the thread frees the lookup later.
+void vwire_lookup_end(uint64_t raw) {
+  struct lookup *l = lookup_of(raw);
+  pthread_mutex_lock(&lock);
+  bool last = --l->users == 0 && l->state != RUNNING;
+  if (last && l->state == WAITING) unlink_lookup(l);
+  pthread_mutex_unlock(&lock);
+  if (last) dispose(l);
+}
