@@ -2,6 +2,8 @@
   <img src="docs/cover/cover.jpg" alt="Vein: written in Blood, flows like a vein. The DOM tree of a web page drawn as an angiogram, with one red vessel leading to the element that matches a[title=&quot;Blood&quot;].">
 </p>
 
+<p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
+
 Vein is a headless browser written in [Blood](https://github.com/anomalyco/blood). It has its own HTML
 parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 2.3 MB program.
 

@@ -1,0 +1,131 @@
+<p align="center">
+  <img src="docs/cover/cover.tr.jpg" alt="Vein: Blood ile yazıldı, damar gibi akar. Bir web sayfasının DOM ağacı anjiyogram gibi çizilmiş; tek bir kırmızı damar, a[title=&quot;Kan&quot;] seçicisiyle eşleşen öğeye gidiyor.">
+</p>
+
+<p align="center"><a href="README.md">English</a> · <b>Türkçe</b></p>
+
+Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresiz (headless) bir tarayıcıdır.
+HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
+2,3 MB'lık tek bir programa derlenir.
+
+**Vein henüz çok genç.** 0.2 sürümü bir sayfayı indirebilir ya da kaydedilmiş HTML'i standart girdiden
+okuyabilir. HTML, metin veya bağlantı listesi yazdırır; sonucu yazmadan önce bir CSS seçicisinin sayfada
+karşılığı olup olmadığına bakabilir. JavaScript'i henüz çalıştırmaz. Bu yüzden içeriğini tarayıcıda kuran
+sayfalar büyük ölçüde boş gelebilir. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
+
+```console
+$ vein fetch https://tr.wikipedia.org/wiki/Toplardamar --select '#firstHeading, .mw-heading2 h2' --dump text
+Toplardamar
+Görevleri
+Kaynakça
+```
+
+## Kurulum
+
+Linux x86-64 için hazır programı [sürümler](https://github.com/ferdiunal/vein/releases) sayfasından
+indirin. OpenSSL 3 ve en az glibc 2.34 ister; yani Ubuntu 22.04, Debian 12, Fedora 36 ve daha yeni
+sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de gerekir.
+
+```sh
+sha256sum -c vein-0.2.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.2.0-linux-x86_64.tar.gz
+./vein-0.2.0/vein --version
+```
+
+Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
+clang ve OpenSSL 3 başlık dosyaları (`openssl-devel` veya `libssl-dev`) gerekir:
+
+```sh
+git clone https://github.com/ferdiunal/vein && cd vein
+blood build vein.main --release -o vein
+```
+
+## Kullanım
+
+```sh
+vein fetch example.com                                       # ayrıştırılmış sayfa, HTML olarak
+vein fetch example.com --dump text                           # okurun gördüğü metin
+vein fetch example.com --dump links                          # tüm bağlantılar, tam adresleriyle
+vein fetch https://httpbin.org/html --select h1 --dump text  # yalnızca CSS seçicisiyle eşleşenler
+vein fetch https://httpbin.org/html -o page.html --verbose   # sayfayı kaydet, her isteği bildir
+```
+
+Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kullanın. Standart girdiden en çok
+100 MiB okur, verdiğiniz adresi bağlantıları tamamlamak için kullanır ve ağa hiç istek göndermez.
+
+```sh
+vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
+```
+
+`--dump`, `--select`, `--require` ve `--output` iki komutta da çalışır. Diğer seçenekler yalnızca `fetch`
+içindir. Sayfaya gömülü JSON-LD verisini okumak için
+`--select 'script[type="application/ld+json"]' --dump content` kullanın.
+
+| Seçenek | Ne yapar |
+|---|---|
+| `--dump html\|text\|content\|links` | Ayrıştırılmış HTML (varsayılan), görünen metin, DOM `textContent` veya bağlantılar |
+| `--select CSS` | Yalnızca eşleşen öğeleri yazdırır |
+| `--require CSS` | Eşleşen öğe yoksa hiçbir şey yazmadan hata verir |
+| `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
+| `--timeout SANİYE` | Her şey için tek süre sınırı. Varsayılan 30 |
+| `--browser-headers` | Chrome'un kullanıcı aracısını, istemci ipuçlarını ve gezinme başlıklarını gönderir |
+| `--header "Ad: değer"` | Başlık ekler veya değiştirir. Birden çok kez verilebilir |
+| `--user-agent METİN` | Kullanıcı aracısını değiştirir; `--browser-headers` ile birlikte de geçerlidir |
+| `--proxy ADRES` | `http`, `https`, `socks4`, `socks4a`, `socks5` veya `socks5h` |
+| `--obey-robots` | Sitenin `robots.txt` dosyasının yasakladığı sayfayı indirmez |
+| `--allow-private-network` | `127.0.0.1` ve `192.168.0.1` gibi adreslere izin verir |
+| `--verbose`, `-v` | Her isteği ve durum kodunu standart hataya yazar |
+
+Vein başarılı olduğunda 0, hata olduğunda veya sayfa eksik geldiğinde 1, komut satırı yanlışsa 2 ile çıkar.
+HTTP durum kodu tek başına başarıyı göstermez; örneğin bir giriş sayfası da 200 döndürebilir. Beklediğiniz
+içeriğin geldiğinden emin olmak için `--require` kullanın.
+
+## Bilmekte fayda var
+
+- **Varsayılan kullanıcı aracısı `Vein/0.2.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+  başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
+  kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
+- **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.
+  `--browser-headers` ile birlikte sayfaya hem Vein için hem de gönderilen kullanıcı aracısı için izin
+  verilmiş olmalıdır.
+- **Özel ağ adresleri, siz izin vermedikçe reddedilir.** Bu, yönlendirmeden sonra ve herkese açık bir ad
+  özel bir adresi gösterdiğinde de geçerlidir. Yani bir sayfa Vein'i modeminize veya bulut sunucunuzun
+  kimlik servisine yönlendiremez. Proxy kullanırken adları proxy çözer ve bu denetim onun işidir.
+- **Sertifikalar her zaman denetlenir.** Bunu kapatan bir seçenek yoktur.
+
+## Neler çalışıyor
+
+| Bölüm | Durum |
+|---|---|
+| HTML ayrıştırma | Tamam. [html5lib](https://github.com/html5lib/html5lib-tests) ağaç testlerinin 3.522'sinden 3.512'si geçiyor |
+| CSS seçicileri | Tamam; `:has()`, `:is()` ve `:nth-child()` dahil |
+| Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
+| Çerezler, `robots.txt`, yönlendirmeler | Tamam |
+| TLS 1.2 ve 1.3 üzerinden HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
+| HTTP/2 | Protokol hazır, TLS'e henüz bağlanmadı |
+| JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
+| Chrome DevTools Protokolü, ekran görüntüsü, sayfa düzeni | Planlandı |
+
+Bölümlerin Firefox ve diğer araçlarla nasıl karşılaştırıldığını [tasarım notlarında](docs/DESIGN.md)
+(İngilizce) bulabilirsiniz.
+
+## Geliştirme
+
+```sh
+blood check                                   # türler ve izinler
+blood test pkg/html apps/vein                 # bazı paketlerin testleri
+blood test                                    # hepsi; pkg/v8 için V8 başlık dosyaları gerekir
+node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
+```
+
+[docs/DESIGN.md](docs/DESIGN.md) paketleri, uydukları kuralları ve bilinen sınırları anlatır. Kapağı
+[docs/cover/make.mjs](docs/cover/make.mjs), Vikipedi'nin "Toplardamar" maddesinden çizer: her damar, sayfanın
+DOM ağacındaki bir yaprakta biter ve kalınlığı gerçek damarlardaki gibi Murray yasasına uyar.
+
+Bir güvenlik açığı mı buldunuz? Lütfen
+[gizli olarak bildirin](https://github.com/ferdiunal/vein/security/advisories/new).
+
+## Lisans
+
+[Apache License 2.0](LICENSE). Bazı bölümler başka projelerden türetilmiştir veya kendi lisansına sahiptir.
+Hepsi [NOTICE](NOTICE) dosyasında yazar.

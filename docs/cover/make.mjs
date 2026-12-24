@@ -3,12 +3,16 @@
 //     vein fetch https://en.wikipedia.org/wiki/Vein -o page.html
 //     node docs/cover/make.mjs page.html 'title="Blood"' cover.html
 //
+//     vein fetch https://tr.wikipedia.org/wiki/Toplardamar -o page.html
+//     node docs/cover/make.mjs page.html 'title="Kan"' cover.html tr
+//
 // Then take a picture of cover.html at 1280 x 640. Every end of a vessel is a leaf of the tree. A vessel that
 // feeds n leaves has a radius that grows with the cube root of n, as Murray's law has it for real ones. The
 // red vessel leads from the root to the first element with the given attribute.
 import { readFileSync, writeFileSync } from 'node:fs'
 
-const [page, wanted, target] = process.argv.slice(2)
+const SLOGANS = { en: 'written in Blood, flows like a vein', tr: 'Blood ile yazıldı, damar gibi akar' }
+const [page, wanted, target, language = 'en'] = process.argv.slice(2)
 const html = readFileSync(page, 'utf8')
 
 // `vein` closes every element that it prints, so counting tags is enough to get the tree back.
@@ -33,6 +37,8 @@ count(root)
 const holds = (n) => (n.hit = n === found || n.children.map(holds).includes(true))
 holds(root)
 
+const tree = JSON.stringify(root, (k, v) => ((k === 'children' && !v.length) || v === false ? undefined : v))
+const parts = { LANG: language, SLOGAN: SLOGANS[language], WANTED: wanted, '"TREE"': tree }
 writeFileSync(target, readFileSync(new URL('cover.html', import.meta.url), 'utf8')
-  .replace('"TREE"', JSON.stringify(root, (k, v) => (k === 'children' && !v.length ? undefined : v === false ? undefined : v))))
+  .replace(/LANG|SLOGAN|WANTED|"TREE"/g, (part) => parts[part]))
 console.log(`${nodes} nodes, ${root.leaves} leaves, ${found ? 'found' : 'NOT found'}`)
