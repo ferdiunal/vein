@@ -13,10 +13,7 @@ const articleData = '{"article":{"title":"Güneş  & <Ay>","year":2026}}'
 const heading = 'h1[data-section=astronomy]'
 const interstitial = '<h1>Güvenlik</h1><iframe src="/check"></iframe>'
 const saved = '<h1 data-section="astronomy">Güneş Sistemi</h1><p class="author">Işık</p><a href="notes">Notlar</a>'
-const offer = { '@type': 'Product', name: 'Bir Çay', sku: '5078', offers: {
-  '@type': 'Offer', price: '420.90', priceCurrency: 'TRY', availability: 'https://schema.org/InStock',
-  seller: { name: 'Dükkan' },
-} }
+const recipe = { '@type': 'Recipe', name: 'Bir Çay', author: { name: 'Ayşe' } }
 const ld = data => `<script type="application/ld+json">${JSON.stringify(data)}</script>`
 let hits = []
 let robotsWithBrowserHeaders = false
@@ -50,8 +47,8 @@ const site = {
   '/return': () => to(`${origin(server)}/secrets`),
   '/secrets': ({ headers: h }) => html(`<p>${h.authorization} ${h['proxy-authorization']} ${h.cookie} ${h['x-test']}</p>`),
   '/article': article,
-  '/bir-cay-p-5078': ({ headers }) => hasBrowserHeaders(headers)
-    ? html('<h1>Bir Çay 40 g</h1>' + ld({ '@graph': [offer] })) : [403, {}, 'refused'],
+  '/bir-cay': ({ headers }) => hasBrowserHeaders(headers)
+    ? html('<title>Çay</title><h1>Bir Çay</h1>' + ld({ '@graph': [recipe] })) : [403, {}, 'refused'],
   '/challenge': () => html('<form id="challenge-form"><button>Continue</button></form>'),
   '/interstitial': () => html(interstitial),
   '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
@@ -129,84 +126,33 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   same('valid non-HTML JSON passes through', (await open('/data', '--json')).out.trim(), '{"a":"<b>ş</b>"}')
 
   // The default output is stdout. No helper, display or files are needed for these requests.
-  r = await open('/bir-cay-p-5078', '--json', '--no-browser')
-  const item = { title: 'Bir Çay 40 g', price: '420,90 TL', availability: 'Stokta var', seller: 'Dükkan' }
-  const product = checkJSON('offer on stdout', r, {
-    ...item, url: base + '/bir-cay-p-5078', text: item.title, headings: [{ level: 1, text: item.title }],
+  r = await open('/bir-cay', '--json', '--no-browser')
+  const page = checkJSON('JSON on stdout', r, {
+    url: base + '/bir-cay', title: 'Çay', text: 'Bir Çay', headings: [{ level: 1, text: 'Bir Çay' }], jsonld: [{ '@graph': [recipe] }],
   })
-  same('offer keeps the original graph', product.jsonld[0]['@graph'][0].offers.price, '420.90')
-  r = await open('/bir-cay-p-5078', '--markdown', '--no-browser')
-  const summary = '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n'
-  same('offer Markdown', r.out, summary + '\n---\n\n# Bir Çay 40 g\n')
-  const described = '<nav><a href="/">Ana sayfa</a></nav><h1>Bir Çay 40 g</h1><p>Üç dakika demleyin.</p><h2>Yorumlar</h2><p>Güzel</p>'
-  same('the whole page follows the offer', (await parse(described + ld(offer), '--markdown')).out,
-    `${summary}\n---\n\n[Ana sayfa](${base}/)\n\n# Bir Çay 40 g\n\nÜç dakika demleyin.\n\n## Yorumlar\n\nGüzel\n`)
-  same('an offer without a visible page', (await parse(ld(offer), '--markdown')).out, summary.replace(' 40 g', ''))
+  same('nothing else in the JSON', Object.keys(page).join(), 'title,url,text,headings,links,images,meta,jsonld,tables')
+  same('Markdown on stdout', (await open('/bir-cay', '--markdown')).out, '# Bir Çay\n')
   same('plain Markdown', (await parse(saved, '--dump', 'markdown')).out, `# Güneş Sistemi\n\nIşık\n\n[Notlar](${base}/science/notes)\n`)
-  same('a selected copy for the eyes', (await parse('<b>749 TL</b> <b aria-hidden=true>749 TL</b>', '--markdown', '--select', '[aria-hidden]')).out, '**749 TL**\n')
+  same('a selected copy for the eyes', (await parse('<b>749 km</b> <b aria-hidden=true>749 km</b>', '--markdown', '--select', '[aria-hidden]')).out, '**749 km**\n')
   same('selected Markdown', (await open('/based', '--markdown', '--select', '.l')).out, `[x](https://cdn.example/dir/x)\n`)
   checkJSON('page JSON', await parse('<title>Kitap</title><p>İki</p>', '--json'), {
     title: 'Kitap', text: 'İki', url: base + '/science/article',
     headings: [], links: [], images: [], meta: [], jsonld: [], tables: [],
   })
-  checkJSON('an array of offers', await parse(ld([{ ...offer, offers: [offer.offers] }]), '--json'),
-    { ...item, title: offer.name })
   checkJSON('final URL after a redirect', await open('/latest', '--dump', 'json'),
     { url: base + '/article', text: 'Gökyüzü', jsonld: [] })
-  const noOffer = { price: undefined, availability: undefined, seller: undefined }
-  checkJSON('article with a numeric suffix', await run(['parse', base + '/guide-p-123', '--json'], {},
-    '<title>Kılavuz</title><h1>Başlangıç</h1>'), { ...noOffer, title: 'Kılavuz', text: 'Başlangıç' })
-  same('Markdown of an article with a numeric suffix',
-    (await run(['parse', base + '/guide-p-123', '--markdown'], {}, '<h1>Başlangıç</h1><p>Adımlar</p>')).out, '# Başlangıç\n\nAdımlar\n')
-  const tea = (name, price) => ({ ...offer, name, sku: undefined, offers: { ...offer.offers, price } })
-  const teas = '<title>Çaylar</title><h1>Çaylar</h1><p>Siyah, yeşil</p>' + ld(tea('Siyah', '10')) + ld({ '@graph': [tea('Yeşil', '20')] })
-  checkJSON('a list of products has no offer of its own', await parse(teas, '--json'), { ...noOffer, title: 'Çaylar' })
-  same('Markdown keeps a list of products', (await parse(teas, '--markdown')).out, '# Çaylar\n\nSiyah, yeşil\n')
-  checkJSON('one product described twice', await parse(ld(tea('Siyah', '10')).repeat(2), '--json'), { ...item, title: 'Siyah', price: '10 TL' })
-  checkJSON('the named item wins over one without a code',
-    await run(['parse', base + '/cup-p-5078', '--json'], {}, ld([tea('Siyah', '10'), offer])), { ...item, title: offer.name })
-  checkJSON('a product with several types', await parse(ld({ ...offer, '@type': ['Product', 'Vehicle'] }), '--json'), { ...item, title: offer.name })
-  const soldOut = '<h1>Fincan</h1><p>Tükendi</p>' + ld({ '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' })
-  same('Markdown of an item without a price',
-    (await run(['parse', base + '/cup-p-ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
-  // The heading can say more than the name in the data. vein-browser.py marks what a style sheet keeps off the screen.
-  const off = inside => `<div data-vein-off-screen>${inside}</div>`
-  const [small, large] = ['<h1>Bir Çay 40 g</h1>', '<h1>Bir Çay 1 kg</h1>']
-  for (const [what, inside, title] of [
-    ['a heading that shows wins over one off the screen', off(large) + small, 'Bir Çay 40 g'],
-    ['a heading that is only off the screen', off(small), 'Bir Çay 40 g'],
-    ['a hidden heading does not lead to a later one', `<div hidden>${small}</div>${large}`, 'Bir Çay'],
-    ['a hidden heading that is off the screen too', '<h1 hidden data-vein-off-screen>Bir Çay 40 g</h1>' + large, 'Bir Çay'],
-    ['a heading off the screen before a hidden one', `${off(small)}<div hidden>${large}</div>`, 'Bir Çay 40 g'],
-    ['a heading that shows after both', `${off(large)}<div hidden>${large}</div>${small}`, 'Bir Çay 40 g'],
-    ['a heading off the screen before an empty one', off(small) + '<h1></h1>', 'Bir Çay 40 g'],
-    ['a heading whose text is all off the screen', `<h1>${off('Bir Çay 40 g')}</h1>`, 'Bir Çay 40 g'],
-    ['the part of a heading that shows', `<h1>${off('Yeni')}Bir Çay 40 g</h1>`, 'Bir Çay 40 g'],
-  ]) {
-    checkJSON(what, await parse(inside + ld(offer), '--json'), { ...item, title })
-  }
-  const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
-  checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
-    { ...noOffer, title: 'Ana' })
-  same('a related product is not the item as Markdown', (await run(['parse', base + '/main-p-5078', '--markdown'], {}, related)).out, '# Ana\n')
-  // Comparing each name with all before it would take minutes here, and `run` waits half of one.
-  const crowd = Array.from({ length: 300_000 }, (_, i) => ({ '@type': 'Product', name: 'Çay ' + i }))
-  const crowded = Array.from({ length: 10 }, (_, i) => ld(crowd.slice(i * 30_000, (i + 1) * 30_000))).join('')
-  same('many products take no longer than their size', (await parse('<p>Çok</p>' + crowded, '--markdown')).out, 'Çok\n')
+  checkJSON('the title of a picture is not the title', await parse('<svg><title>Resim</title></svg><p>Metin</p>', '--json'), { title: '' })
+  // vein-browser.py marks what a style sheet keeps off the screen. Pictures and data there still count.
+  const off = '<div data-vein-off-screen><h2>Gizli</h2><p>Gizli</p><a href="x">Gizli</a><table><tr><td>Gizli</table>'
+    + '<img src="/p.png" alt="Resim"><meta name="a" content="b">' + ld(recipe) + '</div>'
+  const seen = checkJSON('what is off the screen', await parse(off + '<h2>Açık</h2>', '--json'), {
+    text: 'Açık', headings: [{ level: 2, text: 'Açık' }], links: [], tables: [],
+    images: [{ src: base + '/p.png', alt: 'Resim' }], meta: [{ name: 'a', content: 'b' }], jsonld: [recipe],
+  })
+  same('nothing hidden in the JSON', JSON.stringify(seen).includes('Gizli'), false)
+  same('what is off the screen as Markdown', (await parse(off + '<h2>Açık</h2>', '--markdown')).out, '## Açık\n')
   same('Markdown skips a match below a hidden element',
     (await parse('<div hidden><p class=x>Gizli</p></div><p class=x>Açık</p>', '--markdown', '--select', '.x')).out, 'Açık\n')
-  const unpriced = { '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' }
-  checkJSON('matching product without offers', await run(['parse', base + '/cup-p-ABCDEF1234', '--json'], {},
-    '<h1>Fincan</h1>' + ld(unpriced)), { ...noOffer, text: 'Fincan', jsonld: [unpriced] })
-  for (const path of ['/cup-p-ABCDEF1234', '/cup-p-abcdef1234/']) {
-    const args = ['parse', base + path, '--json']
-    const matching = { ...offer, name: 'Fincan', sku: 'ABCDEF1234' }
-    const found = await run(args, {}, ld([offer, matching]))
-    checkJSON('select matching item ' + path, found, { ...item, title: 'Fincan' })
-    const wrong = await run(args, {}, ld(offer))
-    same('refuse mismatched item ' + path, `${wrong.code} ${wrong.out}`, '1 ')
-  }
-
   // A visible page can have more than one value for a metadata key or more than one JSON-LD script.
   const graph = { '@graph': [{ name: 'Başlık' }] }
   const notes = [{ name: 'Gözlem' }, { year: 2026 }]
@@ -241,8 +187,8 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   checkJSON('selected roots', await parse(document, '--json', '--select', 'main > *'), inside)
   checkJSON('overlapping matches appear once', await parse(document, '--json', '--select', 'main, main > *'),
     { ...inside, text: subtree.text })
-  checkJSON('selection skips the offer', await parse('<title>Belge</title>' + saved + ld(offer), '--json', '--select', 'h1'),
-    { title: 'Belge', text: 'Güneş Sistemi', price: undefined, jsonld: [], links: [] })
+  checkJSON('selection skips other data', await parse('<title>Belge</title>' + saved + ld(recipe), '--json', '--select', 'h1'),
+    { title: 'Belge', text: 'Güneş Sistemi', jsonld: [], links: [] })
   const nested = '<table><tr><td>Dış<table><tr><td>İç</table><td>Son</table>'
   checkJSON('independent nested tables', await parse(nested, '--json'), { tables: [[['Dış', 'Son']], [['İç']]] })
   r = await parse('<h1>Fincan</h1><form id="challenge-form"></form>', '--json', '--select', 'h1')
@@ -333,7 +279,7 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   r = await run(['fetch', 'http://127.0.0.1/', '--proxy', base])
   has('private behind a proxy', r.err, 'is on a private network')
   same('nobody was asked', hits.length, 0)
-  r = await run(['fetch', 'https://127.0.0.1:1/cup-p-5078', '--json', '--verbose'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })
+  r = await run(['fetch', 'https://127.0.0.1:1/article', '--json', '--verbose'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })
   same('Chrome opens only when asked to', `${r.code} ${r.err}`, '1 vein: 127.0.0.1: cannot connect: Connection refused\n')
   same('allowed by the environment', (await run(['fetch', base + '/zipped', '--select', 'p'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })).out, '<p>zip</p>\n')
 

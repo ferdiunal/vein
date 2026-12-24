@@ -780,7 +780,7 @@ test "cookie_without_path_defaults_to_directory_not_full_path" {
 test "js_cookie_without_path_also_defaults_to_directory" {
     provide { JarWorld } {
         let jar = CookieJar.new()?
-        jar.set_cookie_from_js("cart=xyz", std.url.parse("https://example.com/shop/cart")?)
-        assert jar.get_js_visible_cookies(std.url.parse("https://example.com/shop/checkout")?).contains("cart=xyz")
+        jar.set_cookie_from_js("note=xyz", std.url.parse("https://example.com/docs/one")?)
+        assert jar.get_js_visible_cookies(std.url.parse("https://example.com/docs/two")?).contains("note=xyz")
     }
 }

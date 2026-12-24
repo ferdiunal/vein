@@ -26,18 +26,17 @@ priv struct PageData {
 }
 
 @derive(std.Json)
-priv struct OrdinaryPage {
+priv struct TitledPage {
     title: str
     @std.Json(flatten: true)
     data: PageData
 }
 
+/// An answer that is neither HTML nor JSON.
 @derive(std.Json)
-priv struct OfferPage {
-    @std.Json(flatten: true)
-    offer: Offer
-    @std.Json(flatten: true)
-    data: PageData
+priv struct DocumentText {
+    title: str
+    text: str
 }
 
 priv fn json_line<T: std.Json>(value: T) -> str {
@@ -54,9 +53,16 @@ priv fn has_no_data(n: dom.Node) -> bool {
 
 priv fn skip_page_node(n: dom.Node) -> bool { is_off_screen(n) || has_no_data(n) }
 
+priv fn is_below_hidden(t: dom.DomTree, id: dom.NodeId) -> bool {
+    for parent in t.ancestors(id) {
+        if t.node(parent) is .Some(n) && skip_page_node(n) { return true }
+    }
+    false
+}
+
 /// Walk from the document so hidden ancestors still count when the selector matches a descendant.
-/// Each outermost selection contributes its text once. Markdown only needs the linked data.
-priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.url.Url, full: bool) -> PageData {
+/// Each outermost selection contributes its text once.
+priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.url.Url) -> PageData {
     let data = PageData { url: url.clone() }
     let included = Vec.filled(t.node_slot_count(), false)
     for root in roots { included[root.index()] = true }
@@ -73,7 +79,7 @@ priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.ur
         off_screen[id.index()] = is_off
         if n.parent is .Some(p) && included[p.index()] {
             included[id.index()] = true
-        } else if included[id.index()] && full && !is_off {
+        } else if included[id.index()] && !is_off {
             let text = visible_text(t, id)
             if data.text.is_empty() { data.text = text }
             else if !text.is_empty() {
@@ -92,7 +98,7 @@ priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.ur
                     .Err(_) => ()
                 }
             }
-        } else if full && (!is_off || q.local == "img" || q.local == "meta") { data.collect(t, n, q.local, base) }
+        } else if !is_off || q.local == "img" || q.local == "meta" { data.collect(t, n, q.local, base) }
     }
     data
 }

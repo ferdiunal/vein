@@ -119,8 +119,12 @@ priv fn Text.settle(mut t: Text) {
     t.space = false
 }
 
-/// `vein-browser.py` marks what a style sheet keeps off the screen. Its text is not printed, but an offer,
-/// pictures and metadata there still count.
+priv fn single_line(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+/// `vein-browser.py` marks what a style sheet keeps off the screen. Its text is not printed, but pictures
+/// and metadata there still count.
 priv fn is_off_screen(n: dom.Node) -> bool { n.get_attribute("data-vein-off-screen") is .Some(_) }
 
 priv fn is_hidden(n: dom.Node) -> bool { n.get_attribute("hidden") is .Some(_) || is_off_screen(n) }
@@ -131,7 +135,7 @@ priv fn is_for_eyes_only(n: dom.Node) -> bool {
     match n.get_attribute("aria-hidden") { .Some(value) => value == "true", .None => false }
 }
 
-/// Shops write a price for screen readers and right after it once more for the eyes, with `aria-hidden`.
+/// Some pages write a number for screen readers and right after it once more for the eyes, with `aria-hidden`.
 /// Only the same text counts: many pages put `aria-hidden` on the only copy. What is outside `root` or in
 /// another link does not count. The limits are small, and what is read here takes from `steps`, so that a page
 /// cannot make this slow.
