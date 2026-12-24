@@ -1,4 +1,4 @@
-/// The program: it reads the command line, fetches the page and prints what was asked for.
+/// The program reads a page from the network or standard input and prints what was asked for.
 namespace vein
 
 pub fn main() -> u8 {
@@ -7,6 +7,7 @@ pub fn main() -> u8 {
             .Err(e) => { std.sys.Stdio.eprintln("vein: ${e.message}\nTry vein --help"); 2 }
             .Ok(.Help) => print(USAGE)
             .Ok(.Version) => print("vein $VERSION\n")
+            .Ok(.Parse { options, base }) => parse_stdin(options, base)
             .Ok(.Fetch(o)) => {
                 // Behind a proxy, the only name looked up here is the proxy's own, which the user chose.
                 if o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_) {
@@ -19,36 +20,68 @@ pub fn main() -> u8 {
     }
 }
 
+/// The URL is only a base for relative links. No network services are available here.
+priv fn parse_stdin(o: Options, base: std.url.Url) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    match move try std.sys.Stdio.read_all_bytes(104_857_600) {
+        .Err(e) => if e.kind is .Invalid { report("standard input exceeds 100 MiB") } else { report("cannot read standard input") }
+        .Ok(bytes) => {
+            let page = Page { url: base.clone(), status: 200, content_type: .None, body: bytes.into_vec() }
+            output(page, o)
+        }
+    }
+}
+
 priv fn fetch(asked: Options) -> u8
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
     let o = asked.clone()
     if ssrf.env_allows_private_network() { o.allow_private = true }
-    let done = try {
-        let page = visit(o)?
+    try { output(visit(o)?, o) } catch {
+        VisitError { message } => report(message)
+        std.sys.IoError { .. } => report("cannot read or write a file")
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $message")
+    1
+}
+
+priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
+    if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
+    try {
         let text = render(page, o)?
         match o.output { .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?, .None => std.sys.Stdio.write_out(text)? }
-        if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
-        if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
-        page.broken is .None
+        if page.broken is .None { 0 } else { 1 }
     } catch {
-        VisitError { message } => { std.sys.Stdio.eprintln("vein: $message"); false }
-        selectors.SelectorError { .. } => { std.sys.Stdio.eprintln("vein: --select has no valid selector"); false }
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("vein: cannot read or write a file"); false }
+        VisitError { message } => report(message)
+        selectors.SelectorError { .. } => report("--select has no valid selector")
+        std.sys.IoError { .. } => report("cannot read or write a file")
     }
-    if done { 0 } else { 1 }
 }
 
 /// What to print of a page.
-priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError } {
+priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, VisitError } {
     // A browser shows anything else than HTML as it is.
-    if !is_html(page.content_type) { return encoding.decode_non_html(page.body, page.content_type) }
+    if !is_html(page.content_type) {
+        if o.require is .Some(_) { fail VisitError { message: "--require needs an HTML page" } }
+        return encoding.decode_non_html(page.body, page.content_type)
+    }
     let t = html.parse_html(encoding.decode_response(page.body, page.content_type))
+    if o.require is .Some(css) {
+        match try selectors.query_selector(t, css) {
+            .Err(_) => fail VisitError { message: "--require has no valid selector" }
+            .Ok(.None) => fail VisitError { message: "--require matched no elements: $css" }
+            .Ok(.Some(_)) => ()
+        }
+    }
     let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
     let out: str = ""
     for id in roots {
         match o.dump {
             .Html => out.push(if o.select is .Some(_) { t.outer_html(id) } else { t.inner_html(id) })
             .Text => out.push(visible_text(t, id))
+            .Content => out.push(t.text_content(id))
             .Links => out.push(links_below(t, id, page.url)?)
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }

@@ -1,50 +1,60 @@
 /// The command line.
 namespace vein
 
-pub const VERSION: str = "0.1.0"
-/// What a site sees. It says who is calling and where to read about it.
-priv const AGENT: str = "Vein/0.1.0 (+https://github.com/ferdiunal/vein)"
+pub const VERSION: str = "0.2.0"
+/// What a site sees by default. It says who is calling and where to read about it.
+priv const AGENT: str = "Vein/0.2.0 (+https://github.com/ferdiunal/vein)"
 
 priv const USAGE: str = """
 vein - written in Blood, flows like a vein
 
 Usage: vein fetch URL [options]
+       vein parse URL [options] < page.html
 
-  --dump html|text|links    What to print: the parsed page, its text, or its links. Default: html
+parse reads up to 100 MiB of HTML from standard input. It uses the URL for links and makes no requests.
+
+  --dump html|text|content|links
+                            Parsed HTML (default), visible text, all text including scripts, or links
   --select CSS              Only the elements that match a selector
-  --output FILE             Write to a file and not to the terminal
+  --require CSS             Fail without writing output unless the page has a match
+  --output FILE, -o FILE    Write to a file and not to the terminal
+  --help, --version
+
+fetch only:
   --timeout SECONDS         For everything together. Default: 30
   --header "Name: value"    Send one more header. Can be repeated
-  --user-agent TEXT         Say something else than Vein/0.1.0
+  --browser-headers         Send Chrome's user agent and navigation headers for this system
+  --user-agent TEXT         Say something else than Vein/0.2.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
   --obey-robots             Do not fetch what the site's robots.txt forbids
   --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
   --verbose                 Say on standard error what happens
-  --help, --version
 
-Exit status: 0 when the page came through, whatever its HTTP status; 1 when it did not, or only in part;
-2 when the command line is wrong.
+Exit status: 0 for a complete page, whatever its HTTP status, 1 on failure (including --require),
+2 for a command line error.
 """
 
 @derive(Copy, Eq)
-pub enum Dump { Html, Text, Links }
+pub enum Dump { Html, Text, Content, Links }
 
 pub struct Options {
     pub url: str = ""
     pub dump: Dump = .Html
     pub select: Option<str> = .None
+    pub require: Option<str> = .None
     pub output: Option<str> = .None
     pub timeout_s: u64 = 30
     pub headers: Vec<(str, str)> = []
     pub user_agent: str = AGENT
+    pub browser_headers: bool = false
     pub proxy: Option<str> = .None
     pub obey_robots: bool = false
     pub allow_private: bool = false
     pub verbose: bool = false
 }
 
-pub enum Command { Fetch(Options), Help, Version }
+pub enum Command { Fetch(Options), Parse { options: Options, base: std.url.Url }, Help, Version }
 
 /// What is wrong with the command line.
 pub struct UsageError { pub message: str }
@@ -55,24 +65,28 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         if a == "--version" || a == "-V" { return .Version }
     }
     if args.is_empty() { return .Help }
-    if args[0] != "fetch" { fail UsageError { message: "unknown command: ${args[0]}" } }
+    let offline = args[0] == "parse"
+    if !offline && args[0] != "fetch" { fail UsageError { message: "unknown command: ${args[0]}" } }
     let o = Options {}
+    let explicit_agent = false
     let at: u64 = 1
     while at < args.len() {
         let name: str = args[at].clone()
         at += 1
-        match name {
-            "--obey-robots" => { o.obey_robots = true; continue }
-            "--allow-private-network" => { o.allow_private = true; continue }
-            "--verbose" | "-v" => { o.verbose = true; continue }
-            _ => ()
-        }
         if !name.starts_with("-") {
             if o.url != "" { fail UsageError { message: "only one URL at a time: $name" } }
             o.url = name
             continue
         }
-        if !takes_value(name) { fail UsageError { message: "unknown option: $name" } }
+        if offline && fetch_only(name) { fail UsageError { message: "$name is only for fetch" } }
+        match name {
+            "--browser-headers" => { o.browser_headers = true; continue }
+            "--obey-robots" => { o.obey_robots = true; continue }
+            "--allow-private-network" => { o.allow_private = true; continue }
+            "--verbose" | "-v" => { o.verbose = true; continue }
+            "--select" | "--require" | "--dump" | "--output" | "-o" => ()
+            _ => if !fetch_only(name) { fail UsageError { message: "unknown option: $name" } }
+        }
         if at == args.len() { fail UsageError { message: "$name needs a value" } }
         let value: str = args[at].clone()
         at += 1
@@ -80,12 +94,14 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             "--dump" => o.dump = match value {
                 "html" => .Html
                 "text" => .Text
+                "content" => .Content
                 "links" => .Links
-                _ => fail UsageError { message: "--dump takes html, text or links, not $value" }
+                _ => fail UsageError { message: "--dump takes html, text, content or links, not $value" }
             }
             "--select" => o.select = .Some(value)
+            "--require" => o.require = .Some(value)
             "--output" | "-o" => o.output = .Some(value)
-            "--user-agent" => o.user_agent = value
+            "--user-agent" => { o.user_agent = value; explicit_agent = true }
             "--proxy" => o.proxy = .Some(value)
             "--timeout" => {
                 let seconds: Option<u64> = try std.num.parse_u64(value)
@@ -103,14 +119,37 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             }
         }
     }
-    if o.url == "" { fail UsageError { message: "fetch needs a URL" } }
+    if o.url == "" { fail UsageError { message: "${args[0]} needs a URL" } }
+    if offline {
+        let base = document_url(o.url)?
+        o.url = base.text.clone()
+        return .Parse { options: o, base }
+    }
     if !o.url.contains("://") { o.url = "https://${o.url}" }
+    if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
+    // --header wins, including for the agent whose robots.txt rules apply.
+    for (name, value) in o.headers {
+        if name.eq_ignore_ascii_case("User-Agent") { o.user_agent = value.clone() }
+    }
     .Fetch(o)
 }
 
-priv fn takes_value(name: str) -> bool {
+priv fn fetch_only(name: str) -> bool {
     match name {
-        "--dump" | "--select" | "--output" | "-o" | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
+        "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
+            | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
         _ => false
     }
+}
+
+/// A port in a bare host such as localhost:8080 is not a scheme.
+priv fn document_url(text: str) -> std.url.Url fails { UsageError } {
+    let invalid = UsageError { message: "parse needs an http or https URL" }
+    if (try std.url.parse(text)) is .Ok(url) && (url.scheme == "http" || url.scheme == "https") { return url.clone() }
+    // A bare host may have a port, but a scheme such as "https:" is not a host.
+    let end = text.find_byte_from(0, { b => b == '/' || b == '\\' || b == '?' || b == '#' }) ?? text.len()
+    if end == 0 || text.byte(end - 1) == ':' { fail invalid }
+    let .Ok(url) = try std.url.parse("https://$text") else { fail invalid }
+    if !url.userinfo.is_empty() { fail invalid }
+    url.clone()
 }

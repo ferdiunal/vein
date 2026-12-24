@@ -7,16 +7,17 @@ import { execFile } from 'node:child_process'
 const program = process.argv[2]
 const pages = [
   {
-    url: 'https://en.wikipedia.org/wiki/Wikipedia_talk:Signs_of_AI_writing',
-    text: [/^Wikipedia talk:Signs of AI writing$/m],
+    url: 'https://en.wikipedia.org/wiki/Vein',
+    text: [/^Vein$/m, /blood vessels/i],
   },
   {
-    url: 'https://www.trendyol.com/nutriful/ibn-i-sina-sirkengebin-prebiyotik-macunu-p-746559802',
-    text: [/^Nutriful Ibn-i Sina Sirkengebin Prebiyotik Macunu$/m, /\d[\d.,]* TL/, /Ürün Özellikleri/],
+    url: 'https://www.iana.org/domains/reserved',
+    text: [/Reserved Domains/i, /example\.com/i],
   },
   {
-    url: 'https://www.hepsiburada.com/solo-ultra-tuvalet-kagidi-40-li-p-HBCV000042S2CH',
-    text: [/Solo Ultra/i],
+    url: 'https://httpbin.org/html',
+    options: ['--browser-headers', '--require', 'h1', '--select', 'h1'],
+    text: [/^Herman Melville - Moby-Dick\n?$/],
   },
 ]
 
@@ -28,11 +29,10 @@ let turnedAway = 0
 for (const page of pages) {
   const host = new URL(page.url).host
   const started = Date.now()
-  const r = await run(['fetch', page.url, '--obey-robots', '--dump', 'text'])
+  const r = await run(['fetch', page.url, '--obey-robots', '--dump', 'text', ...(page.options ?? [])])
   const refused = /the server answered (401|403|429|503)/.exec(r.err)
   if (refused) {
     turnedAway++
-    // The site's own decision. Vein says who it is and does not pretend to be another browser.
     console.log(`REFUSED ${host}: the site answers ${refused[1]} to this client`)
     continue
   }

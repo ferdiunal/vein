@@ -19,8 +19,8 @@ test "private rules count like the others" {
     check_suffix("github.io", "github.io", "")
     check_suffix("a.alice.github.io", "github.io", "alice.github.io")
     check_suffix("httpbin.org", "httpbin.org", "")
-    check_suffix("s3.amazonaws.com", "s3.amazonaws.com", "")
-    check_suffix("amazonaws.com", "com", "amazonaws.com")
+    check_suffix("app.render.com", "app.render.com", "")
+    check_suffix("render.com", "com", "render.com")
 }
 
 test "a star covers its own name and each name below it, and exceptions do not count" {

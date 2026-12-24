@@ -35,7 +35,7 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
 | `pkg/browser` | Pages, frames, navigation | |
-| `apps/vein` | The `vein` command | `fetch`, without JavaScript |
+| `apps/vein` | The `vein` command | `fetch` and offline `parse`, without JavaScript |
 | `pkg/cdp`, `pkg/mcp` | DevTools protocol and MCP servers | |
 | `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |
 | `pkg/e2e` | End-to-end and load checks against a local site | grows with the packages |

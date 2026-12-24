@@ -9,7 +9,26 @@ import { gzipSync } from 'node:zlib'
 const program = process.argv[2]
 const html = (s, headers = {}) => [200, { 'content-type': 'text/html; charset=utf-8', ...headers }, s]
 const to = (location, status = 302, headers = {}) => [status, { location, ...headers }, 'moved']
+const articleData = '{"article":{"title":"Güneş  & <Ay>","year":2026}}'
+const heading = 'h1[data-section=astronomy]'
+const interstitial = '<h1>Güvenlik</h1><iframe src="/check"></iframe>'
+const saved = '<h1 data-section="astronomy">Güneş Sistemi</h1><p class="author">Işık</p><a href="notes">Notlar</a>'
 let hits = []
+let robotsWithBrowserHeaders = false
+
+function hasBrowserHeaders(h) {
+  const major = /Chrome\/(\d+)\./.exec(h['user-agent'])?.[1]
+  return major && h['sec-ch-ua']?.includes(`"Google Chrome";v="${major}"`)
+    && /^"(Linux|macOS|Windows)"$/.test(h['sec-ch-ua-platform']) && h['sec-ch-ua-mobile'] === '?0'
+    && h['upgrade-insecure-requests'] === '1' && h.accept?.includes('image/avif')
+    && h['sec-fetch-site'] === 'none' && h['sec-fetch-mode'] === 'navigate'
+    && h['sec-fetch-user'] === '?1' && h['sec-fetch-dest'] === 'document'
+}
+
+function article({ headers }) {
+  if (!hasBrowserHeaders(headers)) return [403, { 'content-type': 'text/html' }, '<p>refused</p>']
+  return html(`<h1>Gökyüzü</h1><script type="application/json" id="article-data">${articleData}</script>`)
+}
 
 const site = {
   '/': () => html('<title>Ana</title><h1>Merhaba  dünya</h1><p>Bir <b>iki</b></p><script>no()</script><a href="b?q=1#x">b</a><a href="//other.example/">o</a><a href="http://[bad">bad</a>'),
@@ -19,17 +38,23 @@ const site = {
   '/one': () => to('/two', 301, { 'set-cookie': ['a=1; Path=/', 'b=2; Path=/elsewhere', 'c=3; Domain=example.com'] }),
   '/two': () => to('three?x=1', 307, { 'set-cookie': 'd=4' }),
   '/three?x=1': (r) => html(`<p>cookie: ${r.headers.cookie}</p><p>agent: ${r.headers['user-agent']}</p><p>x: ${r.headers['x-test']}</p>`),
+  '/latest': () => to('/article'),
+  '/article': article,
+  '/interstitial': () => html(interstitial),
+  '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
   '/loop': () => to('/loop'),
   '/file': () => to('file:///etc/passwd'),
   '/missing': () => [404, { 'content-type': 'text/html' }, '<p>nothing here</p>'],
   '/data': () => [200, { 'content-type': 'application/json' }, '{"a":"<b>ş</b>"}'],
   '/cut': () => [200, { 'content-type': 'text/html', 'content-length': '1000' }, '<p>half', 'cut'],
-  '/robots.txt': () => [200, { 'content-type': 'text/plain' }, 'User-agent: *\nDisallow: /\n\nUser-agent: Vein\nDisallow: /private\nDisallow: /three\n'],
+  '/robots.txt': () => [200, { 'content-type': 'text/plain' },
+    'User-agent: *\nDisallow: /\n\nUser-agent: Chrome\nDisallow: /based\n\nUser-agent: Vein\nDisallow: /private\nDisallow: /three\n'],
   '/private': () => html('<p>private</p>'),
 }
 
 const server = http.createServer((request, response) => {
   hits.push(request.url)
+  if (request.url === '/robots.txt') robotsWithBrowserHeaders = hasBrowserHeaders(request.headers)
   const [status, headers, body, end] = (site[request.url] ?? site['/missing'])(request)
   response.writeHead(status, headers)
   if (end !== 'cut') return response.end(body)
@@ -37,9 +62,13 @@ const server = http.createServer((request, response) => {
   setTimeout(() => response.destroy(), 100)
 })
 
-const run = (args, env = {}) =>
-  new Promise((done) =>
-    execFile(program, args, { env: { ...process.env, ...env }, timeout: 30000 }, (error, out, err) => done({ code: error ? error.code : 0, out, err })))
+const run = (args, env = {}, input = '') =>
+  new Promise((done, reject) => {
+    const child = execFile(program, args, { env: { ...process.env, ...env }, timeout: 30000 }, (error, out, err) => done({ code: error ? error.code : 0, out, err }))
+    // Usage errors can close the pipe before the command reads anything.
+    child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') reject(error) })
+    child.stdin.end(input)
+  })
 
 let failed = 0
 function same(what, got, expected) {
@@ -56,6 +85,7 @@ function has(what, got, part) {
 server.listen(0, '127.0.0.1', async () => {
   const base = `http://127.0.0.1:${server.address().port}`
   const open = (path, ...more) => run(['fetch', base + path, '--allow-private-network', ...more])
+  const parse = (input, ...more) => run(['parse', base + '/science/article', ...more], {}, input)
 
   let r = await open('/', '--dump', 'text')
   same('text', r.out, 'Merhaba dünya\n\nBir iki\n\nbobad\n')
@@ -68,8 +98,24 @@ server.listen(0, '127.0.0.1', async () => {
   same('windows-1254', (await open('/turkish', '--dump', 'text')).out, 'Şehir ışığı\n')
   same('json stays as it is', (await open('/data')).out, '{"a":"<b>ş</b>"}')
 
+  hits = []
+  r = await open('/article', '--dump', 'text')
+  same('no retry on refusal', `${r.code} ${r.out}${r.err}${hits}`, '0 refused\nvein: the server answered 403\n/article')
+  r = await open('/latest', '--browser-headers', '--obey-robots', '--require', 'h1', '--select', 'script#article-data', '--dump', 'content')
+  same('browser headers on robots.txt', robotsWithBrowserHeaders, true)
+  same('script data after a redirect', `${r.code} ${r.err}${r.out}`, `0 ${articleData}\n`)
+  same('script data stays hidden', (await open('/article', '--browser-headers', '--dump', 'text')).out, 'Gökyüzü\n')
+  r = await open('/headers', '--user-agent', 'MyClient', '--header', 'accept: text/plain', '--browser-headers', '--header', 'Sec-Fetch-Mode: cors', '--dump', 'text')
+  same('explicit headers win', r.out, 'MyClient text/plain cors\n')
+  for (const [path, css] of [['/interstitial', heading], ['/data', 'b']]) {
+    r = await open(path, '--require', css)
+    same(`--require rejects ${path} despite HTTP 200`, r.code, 1)
+    same(`no output for ${path}`, r.out, '')
+    has(`reason for rejecting ${path}`, r.err, '--require')
+  }
+
   r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
-  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.1.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
+  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.2.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
   same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
   hits = []
   r = await open('/loop')
@@ -83,9 +129,16 @@ server.listen(0, '127.0.0.1', async () => {
   has('half a page', r.err, 'vein: the page is not complete: ')
 
   same('robots.txt is off by default', (await open('/private', '--dump', 'text')).out, 'private\n')
-  hits = []
-  r = await open('/private', '--obey-robots')
-  same('robots.txt', `${r.code} ${r.err}${hits}`, '1 vein: robots.txt of 127.0.0.1 does not allow this page\n/robots.txt')
+  for (const [path, ...args] of [
+    ['/private'],
+    ['/private', '--browser-headers'], // Vein rules still apply.
+    ['/based', '--browser-headers'], // Chrome rules apply too.
+    ['/article', '--browser-headers', '--header', 'User-Agent: Other'], // The wildcard group.
+  ]) {
+    hits = []
+    r = await open(path, '--obey-robots', ...args)
+    same(`robots.txt ${path} ${args}`, `${r.code} ${r.err}${hits}`, '1 vein: robots.txt of 127.0.0.1 does not allow this page\n/robots.txt')
+  }
   r = await open('/one', '--obey-robots')
   same('robots.txt after a redirect', `${r.code} ${r.err}`, '1 vein: robots.txt of 127.0.0.1 does not allow this page\n')
   same('robots.txt allows the rest', (await open('/based', '--obey-robots', '--select', '.l')).code, 0)
@@ -106,10 +159,26 @@ server.listen(0, '127.0.0.1', async () => {
   const file = `${process.env.TMPDIR ?? '/tmp'}/vein-check-${process.pid}.html`
   r = await open('/zipped', '--select', 'p', '-o', file)
   same('a file', `${r.code} ${r.out}${readFileSync(file, 'utf8')}`, '0 <p>zip</p>\n')
+
+  hits = []
+  r = await parse(saved, '--require', heading, '--select', '.author', '--dump', 'text')
+  same('select independently of the required heading', `${r.code} ${r.out}`, '0 Işık\n')
+  same('saved links', (await parse(saved, '--dump', 'links')).out, `${base}/science/notes\n`)
+  r = await parse(saved, '--select', heading, '--dump', 'text', '-o', file)
+  same('UTF-8 without a meta tag', `${r.code} ${r.out}${readFileSync(file, 'utf8')}`, '0 Güneş Sistemi\n')
+  r = await parse(interstitial, '--require', heading, '-o', file)
+  same('a missing heading preserves the file', `${r.code} ${r.out}${readFileSync(file, 'utf8')}`, '1 Güneş Sistemi\n')
   rmSync(file)
+  r = await parse(saved, '--require', '..')
+  same('a broken requirement', `${r.code} ${r.out}${r.err}`, '1 vein: --require has no valid selector\n')
+  same('parse needs a base URL', (await run(['parse'])).code, 2)
+  for (const args of [['--browser-headers'], ['--timeout', '5']]) {
+    same(`parse refuses ${args[0]}`, (await parse(saved, ...args)).code, 2)
+  }
+  same('parse never requests the base URL', hits.length, 0)
   r = await run([])
   has('help', r.out, 'Usage: vein fetch URL')
-  same('version', (await run(['--version'])).out, 'vein 0.1.0\n')
+  same('version', (await run(['--version'])).out, 'vein 0.2.0\n')
   same('wrong usage', (await run(['fetch'])).code, 2)
 
   console.log(failed ? `${failed} checks failed` : 'every check passed')

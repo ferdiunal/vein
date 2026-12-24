@@ -11,7 +11,69 @@ test "a full command line" {
     assert o.url == "https://example.com/a" && o.dump is .Links && o.timeout_s == 5 && o.obey_robots && o.verbose && !o.allow_private
     assert o.output == .Some("f") && o.select == .Some("main") && o.headers.len() == 1
     assert o.headers[0].0 == "X-A" && o.headers[0].1 == "b: c"
-    assert o.user_agent.starts_with("Vein/$VERSION ") && USAGE.contains("Vein/$VERSION\n")
+    assert !o.browser_headers && o.user_agent.starts_with("Vein/$VERSION ") && USAGE.contains("Vein/$VERSION\n")
+}
+
+test "browser headers and DOM text content are opt-in" {
+    let .Fetch(o) = parse_command(["fetch", "example.com", "--browser-headers", "--dump", "content"])? else { assert false; return }
+    assert o.browser_headers && o.user_agent == net.StealthPlatform.host().user_agent() && o.dump is .Content
+}
+
+test "parse needs a document URL and only accepts output options" {
+    let args: Vec<str> = ["parse", "--select", "a", "example.com:8080/path/", "--require", "h1", "--dump", "links", "-o", "links.txt"]
+    let .Parse { options, base } = parse_command(args)? else { assert false; return }
+    assert base.text == "https://example.com:8080/path/" && options.url == base.text
+    assert options.select == .Some("a") && options.require == .Some("h1")
+    assert options.output == .Some("links.txt") && options.dump is .Links
+    assert refusal(["parse"]) == "parse needs a URL"
+    for bad in ["file:///tmp/page", "ftp://example.com", "mailto:a@example.com", "https://[bad", "http://", "/page.html"] {
+        assert refusal(["parse", bad.clone()]) == "parse needs an http or https URL"
+    }
+    for flag in ["--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
+        assert refusal(["parse", "example.com", flag.clone()]) == "$flag is only for fetch"
+    }
+}
+
+test "parse distinguishes a malformed URL from a bare host with a URL in its path or query" {
+    for bad in ["https:", "https:/", "HTTP:", "hTtPs:/", "http://[bad", "ftp://[bad", "/https://example.org/"] {
+        assert refusal(["parse", bad.clone()]) == "parse needs an http or https URL"
+    }
+    for name in ["example.org/list/1?q=https://example.org/x", "example.org/path/https://example.org/x"] {
+        assert document_url(name)?.text == "https://$name"
+    }
+}
+
+priv fn requirement_error(page: Page, css: str) -> str {
+    try { let _ = render(page, Options { require: .Some(css.clone()) })?; "" } catch {
+        VisitError { message } => message
+        selectors.SelectorError { .. } => "unexpected --select error"
+    }
+}
+
+test "require checks the page independently of the selected output" {
+    let .Fetch(o) = parse_command(["fetch", "example.com", "--require", "h1", "--select", "script", "--dump", "content"])? else { assert false; return }
+    assert refusal(["parse", "example.com", "--require"]) == "--require needs a value"
+    let page = Page {
+        url: std.url.parse(o.url)?
+        status: 200
+        content_type: .None
+        body: std.bytes.of_str("<h1>Şehir</h1><script>{\"item\":\"a  b\"}</script>")
+    }
+    assert render(page, o)? == "{\"item\":\"a  b\"}\n"
+    assert requirement_error(page, "section") == "--require matched no elements: section"
+    assert requirement_error(page, "..") == "--require has no valid selector"
+    page.content_type = .Some("application/json")
+    assert requirement_error(page, "h1") == "--require needs an HTML page"
+}
+
+test "explicit user agents win in either order and the last header wins over both" {
+    let .Fetch(a) = parse_command(["fetch", "a", "--user-agent", AGENT, "--browser-headers"])? else { assert false; return }
+    assert a.user_agent == AGENT
+    let .Fetch(b) = parse_command(["fetch", "b", "--browser-headers", "--user-agent", "Other"])? else { assert false; return }
+    assert b.user_agent == "Other"
+    let args: Vec<str> = ["fetch", "c", "--header", "User-Agent: A", "--header", "user-agent: B", "--user-agent", "C", "--browser-headers"]
+    let .Fetch(c) = parse_command(args)? else { assert false; return }
+    assert c.user_agent == "B"
 }
 
 test "help and version win over everything else" {
@@ -24,7 +86,7 @@ test "mistakes are named" {
     assert refusal(["fetch", "a", "b"]) == "only one URL at a time: b"
     assert refusal(["fetch", "a", "--fast"]) == "unknown option: --fast"
     assert refusal(["fetch", "a", "--dump"]) == "--dump needs a value"
-    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text or links, not pdf"
+    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text, content or links, not pdf"
     assert refusal(["fetch", "a", "--timeout", "0"]) == "--timeout takes 1 to 86400 seconds"
     assert refusal(["fetch", "a", "--timeout", "x"]) == "--timeout takes a number of seconds, not x"
     assert refusal(["fetch", "a", "--header", "x"]) == "--header takes \"Name: value\", not x"

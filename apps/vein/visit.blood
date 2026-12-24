@@ -101,8 +101,12 @@ priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64)
     request.max_body = max_body
     let cookies = v.jar.get_cookie_header(url)
     let added = try {
-        request.headers.insert("User-Agent", v.options.user_agent)?
-        request.headers.insert("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
+        if v.options.browser_headers {
+            browser_headers(mut request.headers, v.options.user_agent)?
+        } else {
+            request.headers.insert("User-Agent", v.options.user_agent)?
+            request.headers.insert("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
+        }
         request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
         if cookies != "" { request.headers.insert("Cookie", cookies)? }
         for (name, value) in v.options.headers { request.headers.insert(name, value)? }
@@ -121,6 +125,21 @@ priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64)
             (page, .None)
         }
     }
+}
+
+/// Use the same header set throughout a visit, including redirects and robots.txt.
+priv fn browser_headers(mut headers: wire.Headers, agent: str) fails { wire.InvalidHeader } {
+    let version = net.CHROME_MAJOR
+    headers.insert("Sec-CH-UA", "\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"$version\", \"Chromium\";v=\"$version\"")?
+    headers.insert("Sec-CH-UA-Mobile", "?0")?
+    headers.insert("Sec-CH-UA-Platform", "\"${net.StealthPlatform.host().ua_platform()}\"")?
+    headers.insert("Upgrade-Insecure-Requests", "1")?
+    headers.insert("User-Agent", agent)?
+    headers.insert("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")?
+    headers.insert("Sec-Fetch-Site", "none")?
+    headers.insert("Sec-Fetch-Mode", "navigate")?
+    headers.insert("Sec-Fetch-User", "?1")?
+    headers.insert("Sec-Fetch-Dest", "document")?
 }
 
 /// A host that is an address needs no lookup, and with a proxy nothing is looked up here at all.
@@ -151,9 +170,13 @@ priv fn obey_robots(client: wire.Client, mut v: Visit, url: std.url.Url)
             .Err(_) => ALLOW_NOTHING
         }
         v.robots.parse_and_store(origin, rules, v.options.user_agent)
+        // A browser's Allow rule cannot overrule a restriction on Vein itself.
+        if v.options.browser_headers { v.robots.parse_and_store("vein:$origin", rules, AGENT) }
     }
     let path: str = if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
-    if !v.robots.is_allowed(origin, path) { fail VisitError { message: "robots.txt of ${url.host} does not allow this page" } }
+    if !v.robots.is_allowed(origin, path) || (v.options.browser_headers && !v.robots.is_allowed("vein:$origin", path)) {
+        fail VisitError { message: "robots.txt of ${url.host} does not allow this page" }
+    }
 }
 
 priv const ALLOW_NOTHING: str = "User-agent: *\nDisallow: /\n"
