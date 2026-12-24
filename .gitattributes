@@ -1,0 +1,12 @@
+# GitHub does not know Blood yet (github-linguist/linguist#8427), so it would name the language of a few
+# helper files as the language of this project.
+
+# Tests, test servers and generators.
+*.mjs linguist-detectable=false
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
+docs/cover/cover.html linguist-detectable=false
+
+# The thin layers over V8 and OpenSSL. Take these two lines out once GitHub knows Blood.
+*.c linguist-detectable=false
+*.cc linguist-detectable=false
