@@ -52,7 +52,7 @@ const site = {
   '/article': article,
   '/bir-cay-p-5078': ({ headers }) => hasBrowserHeaders(headers)
     ? html('<h1>Bir Çay 40 g</h1>' + ld({ '@graph': [offer] })) : [403, {}, 'refused'],
-  '/dp/0123456789': () => html('<form action="/validateCaptcha"><button>Continue</button></form>'),
+  '/challenge': () => html('<form id="challenge-form"><button>Continue</button></form>'),
   '/interstitial': () => html(interstitial),
   '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
   '/loop': () => to('/loop'),
@@ -166,51 +166,29 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   checkJSON('the named item wins over one without a code',
     await run(['parse', base + '/cup-p-5078', '--json'], {}, ld([tea('Siyah', '10'), offer])), { ...item, title: offer.name })
   checkJSON('a product with several types', await parse(ld({ ...offer, '@type': ['Product', 'Vehicle'] }), '--json'), { ...item, title: offer.name })
-  const soldOut = '<h1 id="productTitle">Fincan</h1><p>Tükendi</p>'
+  const soldOut = '<h1>Fincan</h1><p>Tükendi</p>' + ld({ '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' })
   same('Markdown of an item without a price',
-    (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
-  // The box around the name repeats it in a popover.
-  const soldBy = name => '<h1 id="productTitle">Fincan</h1><span id="apex-pricetopay-accessibility-label">12,50 TL</span>'
-    + `<div id="merchantInfoFeature_feature_div"><p>Satıcı</p><div class="offer-display-feature-text">${name}</div></div>`
-  const popover = '<div class="offer-display-feature-text"><span class="offer-display-feature-text-message">Dükkan</span></div>'
-    + '<a href="#">Dükkan</a><div><h4>Satıcı</h4><span class="offer-display-feature-text-message">Dükkan</span></div>'
-  for (const [what, name] of [['with a popover', popover], ['as plain text', 'Dükkan']]) {
-    checkJSON(`the seller ${what}`, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, soldBy(name)),
-      { title: 'Fincan', price: '12,50 TL', seller: 'Dükkan' })
-  }
-  // vein-browser.py marks what a style sheet keeps off the screen.
-  const off = (inside, more = '') => `<div data-vein-off-screen ${more}>${inside}</div>`
-  const prices = (...all) => `<div id="corePrice_feature_div">${all.join('')}</div>`
-  const price = text => `<span class="a-price"><span class="a-offscreen">${text}</span></span>`
-  const priced = ld({ ...offer, sku: 'ABCDEF1234', offers: { ...offer.offers, price: '749.00' } })
-  for (const [what, inside, expected] of [
-    ['a price that shows wins over the same one off the screen', prices(off(price('10,00 TL')), price('12,50 TL')), { price: '12,50 TL' }],
-    ['the price to pay wins over a unit price', off('1.250,00 TL', 'id="apex-pricetopay-accessibility-label"') + prices(price('12,50 TL')), { price: '1.250,00 TL' }],
-    ['structured data wins over a price off the screen', prices(price(' '), off(price('10,00 TL'))) + priced, { price: '749,00 TL' }],
-    ['a hidden price does not lead to the crossed-out one', prices(`<p hidden>${price('749,00 TL')}</p>`, price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
-    ['a price off the screen before a hidden one', prices(off(price('749,00 TL')), `<div hidden>${price('999,00 TL')}</div>`), { price: '749,00 TL' }],
-    ['a price that shows after both', prices(off(price('10,00 TL')), `<div hidden>${price('999,00 TL')}</div>`, price('749,00 TL')), { price: '749,00 TL' }],
-    ['a hidden price that is off the screen too', prices('<b class="a-price"><i class="a-offscreen" hidden data-vein-off-screen>749,00 TL</i></b>', price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
-    ['a stock off the screen before an empty one', prices(price('5,00 TL')) + off('<b id="availability">Stokta yok</b>') + '<b id="availability"></b>', { availability: 'Stokta yok' }],
-    ['a stock that is only off the screen', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}</div>`, { availability: 'Stokta yok' }],
-    ['a stock that shows', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}Stokta var</div>`, { availability: 'Stokta var' }],
+    (await run(['parse', base + '/cup-p-ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
+  // The heading can say more than the name in the data. vein-browser.py marks what a style sheet keeps off the screen.
+  const off = inside => `<div data-vein-off-screen>${inside}</div>`
+  const [small, large] = ['<h1>Bir Çay 40 g</h1>', '<h1>Bir Çay 1 kg</h1>']
+  for (const [what, inside, title] of [
+    ['a heading that shows wins over one off the screen', off(large) + small, 'Bir Çay 40 g'],
+    ['a heading that is only off the screen', off(small), 'Bir Çay 40 g'],
+    ['a hidden heading does not lead to a later one', `<div hidden>${small}</div>${large}`, 'Bir Çay'],
+    ['a hidden heading that is off the screen too', '<h1 hidden data-vein-off-screen>Bir Çay 40 g</h1>' + large, 'Bir Çay'],
+    ['a heading off the screen before a hidden one', `${off(small)}<div hidden>${large}</div>`, 'Bir Çay 40 g'],
+    ['a heading that shows after both', `${off(large)}<div hidden>${large}</div>${small}`, 'Bir Çay 40 g'],
+    ['a heading off the screen before an empty one', off(small) + '<h1></h1>', 'Bir Çay 40 g'],
+    ['a heading whose text is all off the screen', `<h1>${off('Bir Çay 40 g')}</h1>`, 'Bir Çay 40 g'],
+    ['the part of a heading that shows', `<h1>${off('Yeni')}Bir Çay 40 g</h1>`, 'Bir Çay 40 g'],
   ]) {
-    checkJSON(what, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, `<h1 id="productTitle">Fincan</h1>${inside}`), expected)
+    checkJSON(what, await parse(inside + ld(offer), '--json'), { ...item, title })
   }
   const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
   checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
     { ...noOffer, title: 'Ana' })
   same('a related product is not the item as Markdown', (await run(['parse', base + '/main-p-5078', '--markdown'], {}, related)).out, '# Ana\n')
-  same('Markdown of an item known by its code', (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {},
-    '<h1>Fincan</h1>' + ld({ '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' }))).out, '# Fincan\n')
-  const human = '<title>Dur</title><h1>Bir dakika</h1><p>Basılı tutun</p>'
-  for (const more of [[], ['--select', 'h1']]) {
-    r = await run(['parse', base + '/dp/ABCDEF1234', '--markdown', ...more], {}, human)
-    same(`Markdown refuses a page without the item ${more}`, `${r.code} ${r.out}`, '1 ')
-    r = await run(['parse', base + '/dp/ABCDEF1234', '--json', ...more], {}, human)
-    same(`JSON warns about a page without the item ${more}`,
-      `${r.code} ${JSON.parse(r.out).title} ${r.err.includes('does not show the item')}`, '0 Dur true')
-  }
   // Comparing each name with all before it would take minutes here, and `run` waits half of one.
   const crowd = Array.from({ length: 300_000 }, (_, i) => ({ '@type': 'Product', name: 'Çay ' + i }))
   const crowded = Array.from({ length: 10 }, (_, i) => ld(crowd.slice(i * 30_000, (i + 1) * 30_000))).join('')
@@ -218,9 +196,9 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   same('Markdown skips a match below a hidden element',
     (await parse('<div hidden><p class=x>Gizli</p></div><p class=x>Açık</p>', '--markdown', '--select', '.x')).out, 'Açık\n')
   const unpriced = { '@type': 'Product', name: 'Fincan', sku: 'ABCDEF1234' }
-  checkJSON('matching product without offers', await run(['parse', base + '/dp/ABCDEF1234', '--json'], {},
+  checkJSON('matching product without offers', await run(['parse', base + '/cup-p-ABCDEF1234', '--json'], {},
     '<h1>Fincan</h1>' + ld(unpriced)), { ...noOffer, text: 'Fincan', jsonld: [unpriced] })
-  for (const path of ['/dp/ABCDEF1234', '/gp/product/ABCDEF1234/', '/cup-p-ABCDEF1234/']) {
+  for (const path of ['/cup-p-ABCDEF1234', '/cup-p-abcdef1234/']) {
     const args = ['parse', base + path, '--json']
     const matching = { ...offer, name: 'Fincan', sku: 'ABCDEF1234' }
     const found = await run(args, {}, ld([offer, matching]))
@@ -267,15 +245,13 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     { title: 'Belge', text: 'Güneş Sistemi', price: undefined, jsonld: [], links: [] })
   const nested = '<table><tr><td>Dış<table><tr><td>İç</table><td>Son</table>'
   checkJSON('independent nested tables', await parse(nested, '--json'), { tables: [[['Dış', 'Son']], [['İç']]] })
-  for (const marker of ['<form action="/validateCaptcha"></form>', '<input id="ASIN" value="WRONG12345">']) {
-    r = await run(['parse', base + '/dp/ABCDEF1234', '--json', '--select', 'h1'], {}, '<h1>Fincan</h1>' + marker)
-    same(`selection cannot hide ${marker}`, `${r.code} ${r.out}`, '1 ')
-  }
+  r = await parse('<h1>Fincan</h1><form id="challenge-form"></form>', '--json', '--select', 'h1')
+  same('selection cannot hide a verification page', `${r.code} ${r.out}`, '1 ')
   r = await run(['parse', 'https://account:secret@docs.example/test', '--json', '--select', 'h1'], {}, saved)
   same('reject credentials in JSON URL', r.code !== 0 && !r.out && !/account|secret/.test(r.err), true)
   r = await parse(document, '--json', '--require', '.absent')
   same('JSON requires a match before output', `${r.code} ${r.out}`, '1 ')
-  for (const path of ['/missing', '/cut', '/dp/0123456789']) {
+  for (const path of ['/missing', '/cut', '/challenge']) {
     for (const flag of ['--json', '--markdown']) {
       const result = await open(path, flag, '--no-browser')
       same(`reject ${path} ${flag}`, `${result.code} ${result.out} ${!!result.err}`, '1  true')
@@ -344,8 +320,8 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   r = await run(['fetch', 'http://127.0.0.1/', '--proxy', base])
   has('private behind a proxy', r.err, 'is on a private network')
   same('nobody was asked', hits.length, 0)
-  r = await run(['fetch', 'https://127.0.0.1:1/dp/ABCDEF1234', '--json'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })
-  same('the environment keeps product links in the native client', `${r.code} ${r.err.includes('Chrome')}`, '1 false')
+  r = await run(['fetch', 'https://127.0.0.1:1/cup-p-5078', '--json', '--verbose'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })
+  same('Chrome opens only when asked to', `${r.code} ${r.err}`, '1 vein: 127.0.0.1: cannot connect: Connection refused\n')
   same('allowed by the environment', (await run(['fetch', base + '/zipped', '--select', 'p'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })).out, '<p>zip</p>\n')
 
   r = await open('/', '--select', '..')

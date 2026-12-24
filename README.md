@@ -64,8 +64,9 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--dump html\|text\|content\|links` | Parsed HTML (default), visible text, DOM `textContent` or links |
 | `--json` | Print the page as a single JSON value. Same as `--dump json` |
 | `--markdown` | Print Markdown. Same as `--dump markdown` |
-| `--no-browser` | Use Vein's HTTP client only, without Chrome or Python |
-| `--show-browser` | Show Chrome for manual verification with JSON or Markdown |
+| `--browser` | Open the page in Chrome, without a window, for JSON or Markdown |
+| `--show-browser` | The same with a window, to pass a recognised verification yourself |
+| `--no-browser` | Use Vein's HTTP client only, without Chrome or Python. This is the default |
 | `--select CSS` | Print only the elements that match |
 | `--require CSS` | Fail before writing output if the HTML has no matching element |
 | `--output FILE`, `-o` | Write to a file |
@@ -89,7 +90,7 @@ print directly to the terminal.
 
 ```sh
 vein fetch 'https://httpbin.org/html' --json
-vein fetch 'https://httpbin.org/html' --markdown --no-browser
+vein fetch 'https://httpbin.org/html' --markdown
 vein fetch 'https://httpbin.org/html' --json --select h1 | jq '.headings'
 printf '%s\n' '<h1>First light</h1><p>Read <a href="/more">more</a>.</p>' |
   vein parse https://example.com/ --markdown
@@ -122,20 +123,20 @@ product with a price, `--markdown` starts with a short summary of the offer, and
 page follows below a line. Use `--select` to print only a part of the page, without the
 summary.
 
-JSON and Markdown requests use browser headers. Vein normally fetches the HTML directly.
-For HTTPS paths containing `/dp/` or `/gp/product/` and a ten-character code, Vein uses
-headless Chrome by default. Add `--no-browser` to stay in the native client. A verification
-page can leave this mode without usable data. HTTP errors and detected verification pages
-produce a nonzero exit status and no result. If a page at such an address does not show the
-item, `--markdown` fails too, and `--json` prints the page with a warning on stderr. A page
-that names a different item is an error in both formats.
+JSON and Markdown requests use browser headers. Vein fetches the HTML directly and does not
+start Chrome by itself. Add `--browser` for a page that builds itself with JavaScript. HTTP
+errors and detected verification pages produce a nonzero exit status and no result. When the
+address ends in `-p-` and a code, a page whose data only names other products is an error too,
+unless you use `--select`.
 
 Chrome rendering needs `vein-browser.py` next to the executable, Google Chrome,
 Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Use
-`--show-browser` on a desktop to complete verification yourself. Chrome's connections go
-through a proxy inside the helper, which only allows public addresses on port 443. Custom
-network options, including `--obey-robots`, keep requests in the native client. Offline
-`parse` never launches Chrome.
+`--show-browser` on a desktop to complete verification yourself. The window stays open for
+pages that Vein recognises as a verification and for HTTP errors. Any other page, such as a
+sign-in page that answers 200, is printed as it is. Chrome's connections go through a proxy
+inside the helper, which only allows public addresses on port 443. Chrome cannot follow custom
+network options, including `--obey-robots`, so Vein refuses the two together. Offline `parse`
+never launches Chrome.
 
 In Chrome, Vein scrolls to the end of the page before it reads it, so parts that load on
 scrolling are included. This takes about ten seconds at most, or half of the time left if

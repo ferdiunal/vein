@@ -10,7 +10,7 @@ pub fn main() -> u8 {
             .Ok(.Version) => print("vein $VERSION\n")
             .Ok(.Parse { options, base }) => parse_stdin(options, base)
             .Ok(.Fetch(o)) => {
-                if use_browser(o) { return browser_fetch(o) }
+                if !(o.chrome is .Off) { return browser_fetch(o) }
                 if looks_up_any(o) {
                     provide { wire.Services, wire.Resolver.System } { fetch(o) }
                 } else {
@@ -69,8 +69,7 @@ priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs }
     if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
     if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
     try {
-        let Rendered { text, warning } = render(page, o)?
-        if warning is .Some(w) { std.sys.Stdio.eprintln("vein: $w") }
+        let text = render(page, o)?
         match o.output { .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?, .None => std.sys.Stdio.write_out(text)? }
         if page.broken is .None { 0 } else { 1 }
     } catch {
@@ -80,13 +79,8 @@ priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs }
     }
 }
 
-priv struct Rendered {
-    text: str
-    warning: Option<str> = .None
-}
-
 /// What to print of a page.
-priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorError, VisitError } {
+priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, VisitError } {
     if o.dump is .Json && !page.url.userinfo.is_empty() {
         fail VisitError { message: "JSON output needs a URL without credentials" }
     }
@@ -95,11 +89,11 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
         if o.require is .Some(_) { fail VisitError { message: "--require needs an HTML page" } }
         let raw = encoding.decode_non_html(page.body, page.content_type)
         if o.dump is .Json {
-            if (try std.json.Value.parse(raw)) is .Ok(_) { return Rendered { text: "$raw\n" } }
+            if (try std.json.Value.parse(raw)) is .Ok(_) { return "$raw\n" }
             let data = DocumentText { title: "", text: raw }
-            return Rendered { text: json_line(data) }
+            return json_line(data)
         }
-        return Rendered { text: raw }
+        return raw
     }
     let t = html.parse_html(encoding.decode_response(page.body, page.content_type))
     if o.require is .Some(css) {
@@ -114,21 +108,13 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
     let summary = ""
     if o.dump is .Json | .Markdown {
         let expected = checked_sku(t, page.url.path)?
-        // The whole page as JSON may still be of use. As Markdown, a verification page could pass for the item.
-        let warning: Option<str> = .None
-        if !item_code(page.url.path).is_empty() && !shows_item(t, expected, base) {
-            if o.dump is .Markdown { fail VisitError { message: "no item in the response. Verification may be required" } }
-            warning = .Some("the page does not show the item from its address. Verification may be required")
-        }
         if o.dump is .Json || o.select is .None {
             let data = page_data(t, roots, page.url.text, base, o.dump is .Json)
             if o.select is .None && page_offer(t, expected, data.jsonld)? is .Some(item) {
-                if o.dump is .Json { return Rendered { text: json_line(OfferPage { offer: item.clone(), data }), warning } }
+                if o.dump is .Json { return json_line(OfferPage { offer: item.clone(), data }) }
                 summary = offer_markdown(item)
             }
-            if o.dump is .Json {
-                return Rendered { text: json_line(OrdinaryPage { title: first_text(t, "title"), data }), warning }
-            }
+            if o.dump is .Json { return json_line(OrdinaryPage { title: first_text(t, "title"), data }) }
         }
     }
     let out: str = ""
@@ -143,10 +129,10 @@ priv fn render(page: Page, o: Options) -> Rendered fails { selectors.SelectorErr
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }
-    if summary.is_empty() { return Rendered { text: out } }
+    if summary.is_empty() { return out }
     // The offer comes first, as in JSON, and the whole page follows.
     if !out.is_empty() { summary.push("\n---\n\n$out") }
-    Rendered { text: summary }
+    summary
 }
 
 /// Whether to parse it. Without a type, it is HTML until something says otherwise.

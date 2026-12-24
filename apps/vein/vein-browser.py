@@ -4,7 +4,6 @@
 """
 import ipaddress
 import os
-import re
 import socket
 import socketserver
 import sys
@@ -82,15 +81,14 @@ class Proxy(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-# Nothing here clicks a check or submits a form. In a window, the visitor can do that and end up at the
-# item. The status is the one of the document that is shown now. After `patience` milliseconds, an image
-# that never arrives no longer holds up the page.
+# Nothing here clicks a check or submits a form. In a window, the visitor can do that. The status is the one
+# of the document that is shown now. After `patience` milliseconds, an image that never arrives no longer
+# holds up the page.
 READY = r"""
-({item, patience}) => (document.readyState === 'complete'
+patience => (document.readyState === 'complete'
         || document.readyState === 'interactive' && performance.now() > patience)
-    && !document.querySelector('#challenge-form, form[action*="validateCaptcha"]')
+    && !document.querySelector('#challenge-form')
     && performance.getEntriesByType('navigation')[0].responseStatus < 400
-    && location.pathname.toUpperCase().includes(item)
 """
 
 # Shops load parts of a page only when they come into view. This goes down until the end stays the end and
@@ -166,9 +164,7 @@ def render(url, seconds, visible):
     try:
         from playwright.sync_api import Error, TimeoutError, sync_playwright
     except ImportError:
-        raise RuntimeError("Install Playwright for Python or pass --no-browser.")
-    match = re.search(r"/(?:dp|gp/product)/([a-zA-Z0-9]{10})(?:/|$)", parsed.path)
-    item = match[1].upper() if match and visible else ""
+        raise RuntimeError("Install Playwright for Python.")
     proxy = Proxy(("127.0.0.1", 0), Tunnel)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     try:
@@ -184,7 +180,7 @@ def render(url, seconds, visible):
                 response = page.goto(url, wait_until="domcontentloaded", timeout=left())
                 if response and response.status >= 400 and not visible:
                     raise RuntimeError(f"The server answered {response.status}.")
-                page.wait_for_function(READY, arg={"item": item, "patience": min(5, seconds / 2) * 1000}, polling=200, timeout=left())
+                page.wait_for_function(READY, arg=min(5, seconds / 2) * 1000, polling=200, timeout=left())
                 born = page.evaluate("performance.timeOrigin")
                 address, html = page.url, page.evaluate(CAPTURE)
                 # A page can reload or lead elsewhere meanwhile. Then the one from before is the one to print.
@@ -206,7 +202,7 @@ def render(url, seconds, visible):
         hint = "" if visible else " If verification is needed, try --show-browser."
         raise RuntimeError("The page timed out." + hint) from None
     except Error:
-        raise RuntimeError("Could not open this page in Chrome. Check Chrome or pass --no-browser.") from None
+        raise RuntimeError("Could not open this page in Chrome. Check Chrome.") from None
 
 
 if __name__ == "__main__":

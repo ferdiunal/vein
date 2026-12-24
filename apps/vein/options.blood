@@ -29,8 +29,9 @@ fetch and parse:
   --help, --version
 
 fetch only:
-  --no-browser              Use Vein's HTTP client alone
-  --show-browser            Show a browser window for JSON or Markdown
+  --browser                 Open the page in Chrome without a window, for JSON or Markdown
+  --show-browser            The same with a window, to pass a recognised verification by hand
+  --no-browser              Use Vein's HTTP client. This is the default
   --header "Name: value"    Send one more header. Can be repeated
 
 fetch and mcp:
@@ -43,9 +44,8 @@ fetch and mcp:
   --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
   --verbose                 Say on standard error what happens
 
-JSON and Markdown may use a headless browser for product links. Browser rendering needs
-Python 3.11+, Playwright and Chrome. Explicit header, proxy, robots and private network
-options keep the request in Vein's HTTP client.
+Chrome runs the scripts of a page, which Vein's HTTP client does not. It needs Python 3.11+, Playwright and
+Chrome, and does not go with header, proxy, robots and private network options.
 
 Exit status: 0 on success, 1 on failure, 2 for a command line error.
 JSON and Markdown treat HTTP errors as failures. Other formats can still print the error page.
@@ -54,6 +54,10 @@ JSON and Markdown treat HTTP errors as failures. Other formats can still print t
 
 @derive(Copy, Eq)
 pub enum Dump { Html, Text, Content, Links, Json, Markdown }
+
+/// Whether Chrome opens the page, and how.
+@derive(Copy, Eq)
+pub enum Chrome { Off, Headless, Window }
 
 pub struct Options {
     pub url: str = ""
@@ -65,8 +69,7 @@ pub struct Options {
     pub headers: Vec<(str, str)> = []
     pub user_agent: str = AGENT
     pub browser_headers: bool = false
-    pub no_browser: bool = false
-    pub show_browser: bool = false
+    pub chrome: Chrome = .Off
     pub proxy: Option<str> = .None
     pub obey_robots: bool = false
     pub allow_private: bool = false
@@ -99,6 +102,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     let o = Options {}
     let explicit_agent = false
     let explicit_format = false
+    let browser_option = ""
     let at: u64 = 1
     while at < args.len() {
         let name: str = args[at].clone()
@@ -118,10 +122,10 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         match name {
             "--json" => { o.dump = .Json; continue }
             "--markdown" => { o.dump = .Markdown; continue }
-            "--no-browser" | "--show-browser" => {
-                if o.no_browser || o.show_browser { fail UsageError { message: "choose --no-browser or --show-browser only once" } }
-                o.no_browser = name == "--no-browser"
-                o.show_browser = name == "--show-browser"
+            "--browser" | "--show-browser" | "--no-browser" => {
+                if browser_option != "" { fail UsageError { message: "choose one of --browser, --show-browser and --no-browser" } }
+                browser_option = name.clone()
+                o.chrome = match name { "--browser" => .Headless, "--show-browser" => .Window, _ => .Off }
                 continue
             }
             "--browser-headers" => {
@@ -175,11 +179,10 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         return .Parse { options: o, base }
     }
     let structured = o.dump is .Json | .Markdown
-    if o.show_browser && !structured { fail UsageError { message: "--show-browser needs JSON or Markdown output" } }
+    if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON or Markdown output" } }
     // An external browser cannot apply Vein's request policy.
     if explicit_agent || o.browser_headers || !o.headers.is_empty() || o.proxy is .Some(_) || o.obey_robots || o.allow_private {
-        if o.show_browser { fail UsageError { message: "--show-browser cannot use custom headers, a proxy, --obey-robots or --allow-private-network" } }
-        o.no_browser = true
+        if !(o.chrome is .Off) { fail UsageError { message: "$browser_option cannot use custom headers, a proxy, --obey-robots or --allow-private-network" } }
     }
     if structured { o.browser_headers = true }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
@@ -198,12 +201,12 @@ priv fn is_for_output(name: str) -> bool {
 
 /// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here.
 priv fn is_for_server(name: str) -> bool {
-    match name { "--header" | "--no-browser" | "--show-browser" => false, _ => is_for_requests(name) }
+    match name { "--header" | "--browser" | "--show-browser" | "--no-browser" => false, _ => is_for_requests(name) }
 }
 
 priv fn is_for_requests(name: str) -> bool {
     match name {
-        "--no-browser" | "--show-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
+        "--browser" | "--show-browser" | "--no-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
             | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
         _ => false
     }

@@ -66,8 +66,9 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--dump html\|text\|content\|links` | Ayrıştırılmış HTML (varsayılan), görünen metin, DOM `textContent` veya bağlantılar |
 | `--json` | Sayfayı tek bir JSON değeri olarak yazdırır. `--dump json` ile aynıdır |
 | `--markdown` | Markdown yazdırır. `--dump markdown` ile aynıdır |
-| `--no-browser` | Yalnızca Vein'in kendi HTTP istemcisini kullanır; Chrome ve Python gerekmez |
-| `--show-browser` | JSON veya Markdown alırken doğrulamayı elle yapabilmeniz için Chrome'u gösterir |
+| `--browser` | JSON veya Markdown için sayfayı Chrome'da, pencere göstermeden açar |
+| `--show-browser` | Aynısını pencereyle yapar; tanınan bir doğrulamayı elle tamamlayabilirsiniz |
+| `--no-browser` | Yalnızca Vein'in kendi HTTP istemcisini kullanır; Chrome ve Python gerekmez. Varsayılan budur |
 | `--select CSS` | Yalnızca eşleşen öğeleri yazdırır |
 | `--require CSS` | Eşleşen öğe yoksa hiçbir şey yazmadan hata verir |
 | `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
@@ -91,7 +92,7 @@ içeriğin geldiğinden emin olmak için `--require` kullanın.
 
 ```sh
 vein fetch 'https://httpbin.org/html' --json
-vein fetch 'https://httpbin.org/html' --markdown --no-browser
+vein fetch 'https://httpbin.org/html' --markdown
 vein fetch 'https://httpbin.org/html' --json --select h1 | jq '.headings'
 printf '%s\n' '<h1>İlk ışık</h1><p><a href="/more">Devamını</a> okuyun.</p>' |
   vein parse https://example.com/ --markdown
@@ -121,19 +122,19 @@ için kullanılan tabloları düz metin olarak okur. Fiyatı olan bir üründe `
 özet yazar, bir çizginin altında da sayfanın tamamını verir. Sayfanın yalnızca bir bölümünü özetsiz almak
 için `--select` kullanın.
 
-JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein normalde HTML'i doğrudan indirir. Yolunda
-`/dp/` veya `/gp/product/` ve on karakterli bir kod bulunan HTTPS adreslerinde ise varsayılan olarak Chrome'u
-penceresiz çalıştırır. Kendi istemcisinde kalmak için `--no-browser` ekleyin; site doğrulama sayfası
-gönderirse bu kipte veri gelmeyebilir. HTTP hatalarında ve tanınan doğrulama sayfalarında Vein sonuç
-yazmaz ve sıfırdan farklı bir kodla çıkar. Böyle bir adresteki sayfa ürünü göstermiyorsa `--markdown` da hata
-verir; `--json` ise sayfayı yazar ve standart hataya bir uyarı ekler. Başka bir ürünü gösteren sayfa iki
-biçimde de hatadır.
+JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein HTML'i doğrudan indirir, Chrome'u
+kendiliğinden başlatmaz. İçeriğini JavaScript ile oluşturan sayfalarda `--browser` ekleyin. HTTP hatalarında
+ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar. Adres `-p-` ve bir
+kodla bitiyorsa, verisinde yalnızca başka ürünler bulunan sayfa da hatadır; `--select` kullanıldığında bu
+denetim yapılmaz.
 
 Chrome ile açmak için programın yanında `vein-browser.py`, ayrıca Google Chrome, Python 3.11+ ve Python için
 Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüstünde kendiniz tamamlamak için
-`--show-browser` kullanın. Chrome'un bağlantıları yardımcının içindeki bir vekil sunucudan geçer; o da
-yalnızca herkese açık adreslere ve 443 numaralı porta izin verir. `--obey-robots` dahil özel ağ seçenekleri
-verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
+`--show-browser` kullanın. Pencere, Vein'in doğrulama olarak tanıdığı sayfalarda ve HTTP hatalarında açık
+kalır. 200 ile yanıt veren bir oturum açma sayfası gibi diğer sayfalar olduğu gibi yazdırılır. Chrome'un
+bağlantıları yardımcının içindeki bir vekil sunucudan geçer; o da yalnızca herkese açık adreslere ve 443
+numaralı porta izin verir. Chrome, `--obey-robots` dahil özel ağ seçeneklerini uygulayamaz; bu yüzden Vein
+ikisinin birlikte kullanılmasını reddeder. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
 
 Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böylece kaydırdıkça yüklenen bölümler
 de gelir. Bu, en çok yaklaşık on saniye ya da kalan sürenin yarısı kadar sürer; hangisi kısaysa o geçerlidir.
