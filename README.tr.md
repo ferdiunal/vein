@@ -113,10 +113,12 @@ gelir. Bir API'den gelen JSON yanıtı olduğu gibi aktarılır.
 Sayfanın tamamı tek bir ürünü anlatıyorsa `title` ürünün adını taşır. Nesneye `price`, `availability` ve
 `seller` da eklenir. Stok veya satıcı bilgisi yoksa değeri `null` olur. Yalnızca ürün alanlarını almak için sonucu `jq '{title, price, availability, seller}'` komutuna aktarın.
 
-Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Vein'in kendi istemcisi sunucunun
+Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Fiyatlarda olduğu gibi, hemen önündeki
+kısa metni tekrarlayan `aria-hidden` öğeleri de atlar. Vein'in kendi istemcisi sunucunun
 gönderdiği HTML'i okur, stil dosyalarını ve JavaScript'i işlemez. Markdown başlıkları, listeleri,
-bağlantıları, kodu ve basit tabloları korur. Fiyatı olan bir üründe `--markdown` kısa bir özet yazar.
-Gövdenin tamamını Markdown olarak almak için `--select body` kullanın.
+bağlantıları, kodu ve basit tabloları korur. Fiyatı olan bir üründe `--markdown` önce kısa bir
+özet yazar, bir çizginin altında da sayfanın tamamını verir. Sayfanın yalnızca bir bölümünü özetsiz almak
+için `--select` kullanın.
 
 JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein normalde HTML'i doğrudan indirir. Yolunda
 `/dp/` veya `/gp/product/` ve on karakterli bir kod bulunan HTTPS adreslerinde ise varsayılan olarak Chrome'u
@@ -131,6 +133,11 @@ Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüst
 `--show-browser` kullanın. Chrome'un bağlantıları yardımcının içindeki bir vekil sunucudan geçer; o da
 yalnızca herkese açık adreslere ve 443 numaralı porta izin verir. `--obey-robots` dahil özel ağ seçenekleri
 verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
+
+Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böylece kaydırdıkça yüklenen bölümler
+de gelir. Bu, en çok yaklaşık on saniye ya da kalan sürenin yarısı kadar sürer; hangisi kısaysa o geçerlidir.
+Ardından sayfanın `display: none` ile ekranda göstermediği metni atlar: iletiler, şablonlar, menüler gibi.
+Dolu bir tablosu, iki başlığı ya da onu açan bir düğmesi olan kapalı bölümler ise kalır.
 
 ## Bilmekte fayda var
 

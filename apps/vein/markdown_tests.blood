@@ -44,6 +44,32 @@ test "markdown table cells stay on one line" {
     assert markdown_of(page)? == "| Name | Value |\n| --- | --- |\n| A \\| B | 1 2 |"
 }
 
+test "markdown keeps a heading inside its list item" {
+    let page = "<ul><li>Ali<h5>Sağlam</h5><p>İyi</p></li><li>Veli</li></ul>"
+    assert markdown_of(page)? == "- Ali\n\n    ##### Sağlam\n\n    İyi\n\n- Veli"
+    assert markdown_of("<ol><li><h5>Bir</h5>Metin</ol>")? == "1. ##### Bir\n\n    Metin"
+    assert markdown_of("<ul><li><h5></h5>Metin</ul>")? == "- Metin"
+}
+
+test "markdown keeps the text of a link on one line" {
+    let page = "<a href='x'><h5>Bulut</h5><div>Ölçek</div><div>Hizmet</div></a><a href='y'>Diğer</a>"
+    assert markdown_of(page)? == "##### [Bulut Ölçek Hizmet](https://docs.example/guide/x)\n[Diğer](https://docs.example/guide/y)"
+    assert markdown_of("<a href='x'>Metin<h5>Başlık</h5><ul><li>Bir</ul></a><p>Son</p>")? == "[Metin Başlık Bir](https://docs.example/guide/x)\n\nSon"
+    let table = "<a href='x'><table><tr><td>Boy<td>10<tr><td>En<td>5</table></a>"
+    assert markdown_of(table)? == "[Boy 10 En 5](https://docs.example/guide/x)"
+}
+
+test "markdown leaves out empty table rows" {
+    assert markdown_of("<p>İlk</p><table><tr><td> </table><p>Son</p>")? == "İlk\n\nSon"
+    assert markdown_of("<table><tr><td><td><tr><td>A<td>1<tr><td>B<td></table>")? == "| A | 1 |\n| --- | --- |\n| B |  |"
+    let page = "<table><tr><td><td><tr><td colspan=2>Ölçü<tr><td>Boy<td>10</table>"
+    assert markdown_of(page)? == "| Ölçü |  |\n| --- | --- |\n| Boy | 10 |"
+}
+
+test "markdown has one copy of a text that comes twice" {
+    assert markdown_of("<a href='x'>$PRICE</a><p>Son</p>")? == "[**749,00\u{a0}TL**](https://docs.example/guide/x)\n\nSon"
+}
+
 test "markdown walks deeply nested elements without recursion" {
     assert markdown_of("${std.text.repeat("<div>", 20_000)}deep")? == "deep"
 }

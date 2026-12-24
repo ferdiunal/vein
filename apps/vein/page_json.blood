@@ -47,10 +47,12 @@ priv fn json_line<T: std.Json>(value: T) -> str {
 }
 
 /// The head and JSON-LD scripts carry data even though their text is invisible.
-priv fn skip_page_node(n: dom.Node) -> bool {
+priv fn has_no_data(n: dom.Node) -> bool {
     let .Some(q) = n.as_element() else { return false }
     n.get_attribute("hidden") is .Some(_) || (is_unseen(q.local) && q.local != "head" && q.local != "script")
 }
+
+priv fn skip_page_node(n: dom.Node) -> bool { is_off_screen(n) || has_no_data(n) }
 
 /// Walk from the document so hidden ancestors still count when the selector matches a descendant.
 /// Each outermost selection contributes its text once. Markdown only needs the linked data.
@@ -58,17 +60,20 @@ priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.ur
     let data = PageData { url: url.clone() }
     let included = Vec.filled(t.node_slot_count(), false)
     for root in roots { included[root.index()] = true }
+    let off_screen = Vec.filled(t.node_slot_count(), false)
     let at: Option<dom.NodeId> = .Some(t.document())
     while at is .Some(id) {
         let .Some(n) = t.node(id) else { break }
-        if skip_page_node(n) {
+        if has_no_data(n) {
             at = t.next_after_subtree(t.document(), id)
             continue
         }
         at = t.next_in_subtree(t.document(), id)
+        let is_off = is_off_screen(n) || (n.parent is .Some(p) && off_screen[p.index()])
+        off_screen[id.index()] = is_off
         if n.parent is .Some(p) && included[p.index()] {
             included[id.index()] = true
-        } else if included[id.index()] && full {
+        } else if included[id.index()] && full && !is_off {
             let text = visible_text(t, id)
             if data.text.is_empty() { data.text = text }
             else if !text.is_empty() {
@@ -87,7 +92,7 @@ priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.ur
                     .Err(_) => ()
                 }
             }
-        } else if full { data.collect(t, n, q.local, base) }
+        } else if full && (!is_off || q.local == "img" || q.local == "meta") { data.collect(t, n, q.local, base) }
     }
     data
 }

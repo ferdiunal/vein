@@ -113,10 +113,12 @@ The object also includes `price`, `availability` and `seller`. Missing availabil
 or seller is `null`. For just the offer fields, pipe the result through
 `jq '{title, price, availability, seller}'`.
 
-The text skips scripts, styles and elements with the `hidden` attribute. The native
+The text skips scripts, styles and elements with the `hidden` attribute. It also skips an
+`aria-hidden` element that repeats the short text right before it, as with prices. The native
 client reads the HTML the server sends and does not evaluate stylesheets or JavaScript.
 Markdown keeps headings, lists, links, code and simple tables. For a product with a price,
-`--markdown` prints a short summary. Use `--select body` for the whole body in Markdown.
+`--markdown` starts with a short summary of the offer, and the whole page follows below a
+line. Use `--select` to print only a part of the page, without the summary.
 
 JSON and Markdown requests use browser headers. Vein normally fetches the HTML directly.
 For HTTPS paths containing `/dp/` or `/gp/product/` and a ten-character code, Vein uses
@@ -132,6 +134,12 @@ Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Us
 through a proxy inside the helper, which only allows public addresses on port 443. Custom
 network options, including `--obey-robots`, keep requests in the native client. Offline
 `parse` never launches Chrome.
+
+In Chrome, Vein scrolls to the end of the page before it reads it, so parts that load on
+scrolling are included. This takes about ten seconds at most, or half of the time left if
+that is shorter. Vein then leaves out text that the page keeps off the screen with
+`display: none`, such as messages, templates and menus. A closed section stays if it has a
+filled table, two headings or a control that opens it.
 
 ## Good to know
 

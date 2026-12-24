@@ -43,6 +43,56 @@ CALLS = """<script>
 </script><img src="/slow">"""
 # What a visitor does to pass a check, without the visitor.
 PASSES = "<script>setTimeout(() => { document.cookie = 'passed=1'; location.reload() }, 700)</script>"
+# Each part comes from the server once the one before it scrolls into view, as shops do it.
+LAZY = PAGE.replace("</main>", """</main><div style="height: 5000px"></div><section id="part-1">Bekleyin</section>
+<script>
+  const seen = new IntersectionObserver(async entries => {
+    for (const {isIntersecting, target} of entries) {
+      if (!isIntersecting) continue
+      seen.unobserve(target)
+      const n = +target.id.slice(5)
+      target.innerHTML = await (await fetch('/part-' + n)).text()
+      if (n == 2) continue
+      const next = Object.assign(document.createElement('section'), { id: 'part-' + (n + 1), style: 'margin-top: 3000px' })
+      document.body.append(next)
+      seen.observe(next)
+    }
+  })
+  seen.observe(document.getElementById('part-1'))
+</script>""")
+# What CSS keeps off the screen: first what only gets in the way, then what a visitor can open.
+NOISE = ["Gönderilemedi", "ham veri", "Mağaza menüsü", "Çerez tercihleri", "veri kutusu", "2 / 5", "Kaydedilemedi"]
+CLOSED = ["Ağırlık", "Uzun açıklama", "Sık sorulan", "İçteki yanıt", "Dıştaki yanıt", "Yorum sekmesi", "Katlanmış", "Sonradan"]
+HIDDEN = PAGE.replace("</main>", """</main><style>.off { display: none }</style>
+<div class="off">Gönderilemedi</div><div class="off">{"ham veri": 1}</div>
+<nav><div class="off"><h2>Mağaza menüsü</h2><h2>Çay</h2></div></nav>
+<div class="off" role="dialog"><h2>Çerez tercihleri</h2><h2>Reklam</h2></div>
+<div class="off"><p>veri kutusu</p><meta name="kept" content="1"><script type="application/ld+json">{"name": "Kutudaki"}</script></div>
+<div class="off"><img src="second.jpg" alt=""><span>2 / 5</span></div>
+<script>customElements.define('x-toast', class extends HTMLElement {
+  static observedAttributes = ['hidden']
+  attributeChangedCallback() { this.style.display = 'block' }
+})</script><x-toast class="off">Kaydedilemedi</x-toast>
+<div class="off"><table><tr><td>Ağırlık<td>223 g</table><p class="off">Gönderilemedi</p></div>
+<div class="off"><h2>Özet</h2><p>Uzun açıklama</p><h2>Renk</h2></div>
+<button aria-expanded="false" aria-controls="faq">Aç</button><div class="off" id="faq">Sık sorulan</div>
+<button aria-expanded="false" aria-controls="inner">Aç</button><div id="inner"><div class="off">İçteki yanıt</div></div>
+<button aria-expanded="false" aria-controls="outer">Aç</button><div class="off"><div id="outer">Dıştaki yanıt</div></div>
+<div class="off" role="tabpanel">Yorum sekmesi</div>
+<details><summary>Daha</summary>Katlanmış</details>
+<p class="off" id="later">Sonradan</p><div style="height: 3000px"></div>
+<script>addEventListener('scroll', () => document.getElementById('later').classList.remove('off'))</script>""")
+# The price that shows comes after one that does not, and the stock is only in the page's own data.
+HIDDEN_OFFER = PAGE.replace('id="availability"', 'id="availability" style="display: none"').replace(
+    '<span id="apex-pricetopay-accessibility-label">%20 tasarruf ile 1.250,00&nbsp;TL</span>', """<div id="corePrice_feature_div">
+<div style="display: none"><span class="a-price"><span class="a-offscreen">10,00 TL</span></span></div>
+<span class="a-price"><span class="a-offscreen">1.250,00 TL</span></span></div>""")
+ENDLESS = ARTICLE + """<script>
+  const more = () => { while (scrollY + 2 * innerHeight > document.documentElement.scrollHeight) {
+    document.body.append(Object.assign(document.createElement('p'), { textContent: 'Satır', style: 'height: 500px' })) } }
+  addEventListener('scroll', more)
+  more()
+</script>"""
 CHALLENGE = '<title>Kontrol</title><form id="challenge-form"></form>'
 
 # Runs before the helper in its own Python. The rule sends whatever Chrome looks up by itself to the local
@@ -101,6 +151,16 @@ class Site(BaseHTTPRequestHandler):
             "/challenge/dp/ABCDEF1234": CHALLENGE,
             "/images": ARTICLE + '<img src="/to-inside"><img src="/to-loopback">',
             "/article": ARTICLE,
+            "/lazy/dp/ABCDEF1234": LAZY,
+            "/part-1": "<h2>Benzer ürünler</h2>",
+            "/part-2": "<h2>Yorumlar</h2><p>Güzel</p>",
+            "/endless": ENDLESS,
+            "/hidden/dp/ABCDEF1234": HIDDEN,
+            "/hidden-offer/dp/ABCDEF1234": HIDDEN_OFFER,
+            "/frozen": ARTICLE + "<script>window.setTimeout = () => 0</script>",
+            "/unscrollable": ARTICLE + "<script>window.scrollBy = () => { throw Error() }</script>",
+            "/expires/dp/ABCDEF1234": "<title>Yasak</title>" if passed else PAGE + PASSES,
+            "/leaves/dp/ABCDEF1234": PAGE + "<script>setTimeout(() => { location = '/article' }, 700)</script>",
             "/stalled": ARTICLE + '<img src="/never">',
             "/calls": ARTICLE + CALLS % self.server.udp.getsockname(),
             "/login": "<title>Giriş</title><script>setTimeout(() => { document.cookie = 'passed=1; path=/'; location = '/to-login/dp/ABCDEF1234' }, 700)</script>",
@@ -111,7 +171,8 @@ class Site(BaseHTTPRequestHandler):
             threading.Event().wait(30 if self.path == "/never" else 2)
         if self.path in moves:
             return self.answer(302, "", Location=moves[self.path])
-        status = 403 if self.path == "/check-403" and not passed else 200 if self.path in pages else 404
+        denied = passed if self.path.startswith("/expires/") else self.path == "/check-403" and not passed
+        status = 403 if denied else 200 if self.path in pages else 404
         self.answer(status, pages.get(self.path, "<title>Yok</title>"))
 
     def answer(self, status, body, **headers):
@@ -222,7 +283,21 @@ def check(binary, root, pool):
     shows("an item on another host of the shop", fetch("/to-www/dp/ABCDEF1234", "--json"),
           **EXPECTED, url="https://www.shop.example" + ITEM)
     expect("an item as Markdown", fetch(ITEM, "--markdown"),
-           lambda r: r.out.startswith("# Çay & Kahve\n") and "1.250,00 TL" in r.out and " 25 TL" not in r.out)
+           lambda r: r.out.startswith("# Çay & Kahve\n") and "1.250,00 TL" in r.out and "Diğer ürünler 25 TL" in r.out)
+    for flag in ["--json", "--markdown"]:
+        expect(f"{flag} has what loads on scrolling", fetch("/lazy/dp/ABCDEF1234", flag),
+               lambda r: r.code == 0 and "Benzer ürünler" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)
+        expect(f"{flag} leaves out what stays off the screen", fetch("/hidden/dp/ABCDEF1234", flag),
+               lambda r: r.code == 0 and [t for t in NOISE + CLOSED if t in r.out] == CLOSED)
+    r = fetch("/hidden/dp/ABCDEF1234", "--json")
+    shows("data in a hidden box", r, **EXPECTED, jsonld=[{"name": "Kutudaki"}])
+    expect("metadata and pictures in a hidden box", r, lambda r: '"name":"kept"' in r.out and "second.jpg" in r.out)
+    shows("an offer that is partly off the screen", fetch("/hidden-offer/dp/ABCDEF1234", "--json"), **EXPECTED)
+    shows("a page without an end", fetch("/endless", "--json", "--show-browser", "--timeout", "6"), title="Yazı")
+    for path in ["/frozen", "/unscrollable"]:
+        shows(f"{path} without scrolling", fetch(path, "--json", "--show-browser", "--timeout", "4"), title="Yazı")
+    for path in ["/expires/dp/ABCDEF1234", "/leaves/dp/ABCDEF1234"]:
+        shows(f"{path} from before it moved on", fetch(path, "--json"), **EXPECTED, url=SHOP + path)
     for path, text in [("/dollar/dp/ABCDEF1234", "$12.99"), ("/sold-out/dp/ABCDEF1234", "Örnek Mağaza")]:
         expect(f"Markdown of {path}", fetch(path, "--markdown"),
                lambda r, text=text: r.code == 0 and "Çay & Kahve" in r.out and text in r.out)

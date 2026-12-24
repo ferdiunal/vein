@@ -136,7 +136,12 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   })
   same('offer keeps the original graph', product.jsonld[0]['@graph'][0].offers.price, '420.90')
   r = await open('/bir-cay-p-5078', '--markdown', '--no-browser')
-  same('offer Markdown', r.out, '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n')
+  const summary = '# Bir Çay 40 g\n\n- **Fiyat:** 420,90 TL\n- **Stok:** Stokta var\n- **Satıcı:** Dükkan\n'
+  same('offer Markdown', r.out, summary + '\n---\n\n# Bir Çay 40 g\n')
+  const described = '<nav><a href="/">Ana sayfa</a></nav><h1>Bir Çay 40 g</h1><p>Üç dakika demleyin.</p><h2>Yorumlar</h2><p>Güzel</p>'
+  same('the whole page follows the offer', (await parse(described + ld(offer), '--markdown')).out,
+    `${summary}\n---\n\n[Ana sayfa](${base}/)\n\n# Bir Çay 40 g\n\nÜç dakika demleyin.\n\n## Yorumlar\n\nGüzel\n`)
+  same('an offer without a visible page', (await parse(ld(offer), '--markdown')).out, summary.replace(' 40 g', ''))
   same('plain Markdown', (await parse(saved, '--dump', 'markdown')).out, `# Güneş Sistemi\n\nIşık\n\n[Notlar](${base}/science/notes)\n`)
   same('selected Markdown', (await open('/based', '--markdown', '--select', '.l')).out, `[x](https://cdn.example/dir/x)\n`)
   checkJSON('page JSON', await parse('<title>Kitap</title><p>İki</p>', '--json'), {
@@ -163,6 +168,15 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   const soldOut = '<h1 id="productTitle">Fincan</h1><p>Tükendi</p>'
   same('Markdown of an item without a price',
     (await run(['parse', base + '/dp/ABCDEF1234', '--markdown'], {}, soldOut)).out, '# Fincan\n\nTükendi\n')
+  // The box around the name repeats it in a popover.
+  const soldBy = name => '<h1 id="productTitle">Fincan</h1><span id="apex-pricetopay-accessibility-label">12,50 TL</span>'
+    + `<div id="merchantInfoFeature_feature_div"><p>Satıcı</p><div class="offer-display-feature-text">${name}</div></div>`
+  const popover = '<div class="offer-display-feature-text"><span class="offer-display-feature-text-message">Dükkan</span></div>'
+    + '<a href="#">Dükkan</a><div><h4>Satıcı</h4><span class="offer-display-feature-text-message">Dükkan</span></div>'
+  for (const [what, name] of [['with a popover', popover], ['as plain text', 'Dükkan']]) {
+    checkJSON(`the seller ${what}`, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, soldBy(name)),
+      { title: 'Fincan', price: '12,50 TL', seller: 'Dükkan' })
+  }
   const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
   checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
     { ...noOffer, title: 'Ana' })
