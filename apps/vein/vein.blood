@@ -105,18 +105,11 @@ priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, V
     }
     let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
     let base = if o.dump is .Links | .Markdown | .Json { document_base(t, page.url) } else { page.url.clone() }
-    let summary = ""
-    if o.dump is .Json | .Markdown {
-        let expected = checked_sku(t, page.url.path)?
-        if o.dump is .Json || o.select is .None {
-            let data = page_data(t, roots, page.url.text, base, o.dump is .Json)
-            if o.select is .None && page_offer(t, expected, data.jsonld)? is .Some(item) {
-                if o.dump is .Json { return json_line(OfferPage { offer: item.clone(), data }) }
-                summary = offer_markdown(item)
-            }
-            if o.dump is .Json { return json_line(OrdinaryPage { title: first_text(t, "title"), data }) }
-        }
+    // This looks at the whole document, also when only a part of it will be printed.
+    if o.dump is .Json | .Markdown && selectors.query_selector(t, "#challenge-form")? is .Some(_) {
+        fail VisitError { message: "the response is a verification page" }
     }
+    if o.dump is .Json { return json_line(TitledPage { title: title_of(t), data: page_data(t, roots, page.url.text, base) }) }
     let out: str = ""
     for id in roots {
         match o.dump {
@@ -129,10 +122,7 @@ priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, V
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }
-    if summary.is_empty() { return out }
-    // The offer comes first, as in JSON, and the whole page follows.
-    if !out.is_empty() { summary.push("\n---\n\n$out") }
-    summary
+    out
 }
 
 /// Whether to parse it. Without a type, it is HTML until something says otherwise.

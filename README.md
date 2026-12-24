@@ -112,25 +112,16 @@ document title stay available. A JSON response from an API passes through unchan
 | `meta` | Each tag's `name` and `content`, including repeated names |
 | `jsonld` | One object or array per valid JSON-LD block up to 2 MiB, preserving `@graph` entries |
 
-When the full page is about one product, `title` holds the product name.
-The object also includes `price`, `availability` and `seller`. Missing availability
-or seller is `null`. For just the offer fields, pipe the result through
-`jq '{title, price, availability, seller}'`.
-
 The text skips scripts, styles and elements with the `hidden` attribute. It also skips an
-`aria-hidden` element that repeats the short text right before it, as with prices. The
+`aria-hidden` element that repeats the short text right before it. The
 native client reads the HTML the server sends and does not evaluate stylesheets or
 JavaScript. Markdown keeps headings, lists, links, code with its language, images that have
-a description, and tables. Tables that only arrange a page are read through as text. For a
-product with a price, `--markdown` starts with a short summary of the offer, and the whole
-page follows below a line. Use `--select` to print only a part of the page, without the
-summary.
+a description, and tables. Tables that only arrange a page are read through as text. Use
+`--select` to print only a part of the page.
 
 JSON and Markdown requests use browser headers. Vein fetches the HTML directly and does not
 start Chrome by itself. Add `--browser` for a page that builds itself with JavaScript. HTTP
-errors and detected verification pages produce a nonzero exit status and no result. When the
-address ends in `-p-` and a code, a page whose data only names other products is an error too,
-unless you use `--select`.
+errors and detected verification pages produce a nonzero exit status and no result.
 
 Chrome rendering needs `vein-browser.py` next to the executable, Google Chrome,
 Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Use

@@ -114,22 +114,15 @@ gelir. Bir API'den gelen JSON yanıtı olduğu gibi aktarılır.
 | `meta` | Her etiketin `name` ve `content` değeri; yinelenen adlar da korunur |
 | `jsonld` | 2 MiB'a kadar her geçerli JSON-LD bloğu için bir nesne veya dizi; `@graph` girdileri korunur |
 
-Sayfanın tamamı tek bir ürünü anlatıyorsa `title` ürünün adını taşır. Nesneye `price`, `availability` ve
-`seller` da eklenir. Stok veya satıcı bilgisi yoksa değeri `null` olur. Yalnızca ürün alanlarını almak için sonucu `jq '{title, price, availability, seller}'` komutuna aktarın.
-
-Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Fiyatlarda olduğu gibi, hemen önündeki
-kısa metni tekrarlayan `aria-hidden` öğeleri de atlar. Vein'in kendi istemcisi sunucunun
-gönderdiği HTML'i okur, stil dosyalarını ve JavaScript'i işlemez. Markdown başlıkları, listeleri,
-bağlantıları, diliyle birlikte kodu, açıklaması olan görselleri ve tabloları korur. Yalnızca sayfa düzeni
-için kullanılan tabloları düz metin olarak okur. Fiyatı olan bir üründe `--markdown` önce kısa bir
-özet yazar, bir çizginin altında da sayfanın tamamını verir. Sayfanın yalnızca bir bölümünü özetsiz almak
-için `--select` kullanın.
+Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Hemen önündeki kısa metni tekrarlayan
+`aria-hidden` öğeleri de atlar. Vein'in kendi istemcisi sunucunun gönderdiği HTML'i okur, stil dosyalarını ve
+JavaScript'i işlemez. Markdown başlıkları, listeleri, bağlantıları, diliyle birlikte kodu, açıklaması olan
+görselleri ve tabloları korur. Yalnızca sayfa düzeni için kullanılan tabloları düz metin olarak okur. Sayfanın
+yalnızca bir bölümünü almak için `--select` kullanın.
 
 JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein HTML'i doğrudan indirir, Chrome'u
 kendiliğinden başlatmaz. İçeriğini JavaScript ile oluşturan sayfalarda `--browser` ekleyin. HTTP hatalarında
-ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar. Adres `-p-` ve bir
-kodla bitiyorsa, verisinde yalnızca başka ürünler bulunan sayfa da hatadır; `--select` kullanıldığında bu
-denetim yapılmaz.
+ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar.
 
 Chrome ile açmak için programın yanında `vein-browser.py`, ayrıca Google Chrome, Python 3.11+ ve Python için
 Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüstünde kendiniz tamamlamak için

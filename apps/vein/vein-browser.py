@@ -91,7 +91,7 @@ patience => (document.readyState === 'complete'
     && performance.getEntriesByType('navigation')[0].responseStatus < 400
 """
 
-# Shops load parts of a page only when they come into view. This goes down until the end stays the end and
+# Pages load some parts only when they come into view. This goes down until the end stays the end and
 # nothing more arrives, or for `most` milliseconds, since a feed may never end. What a page draws only
 # around the visible part is back once it is at the top again.
 SCROLL = r"""

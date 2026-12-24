@@ -20,21 +20,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 CERTIFICATE = Path(__file__).parents[2] / "pkg/wire/testdata/good.pem"
-SHOP = "https://shop.example"
-ITEM = "/products/cup-p-5078?foo=bar"
-DATA = """{"@type": "Product", "name": "Çay & Kahve", "sku": "5078", "offers": {"@type": "Offer", "price": "1250.00",
-  "priceCurrency": "TRY", "availability": "https://schema.org/InStock", "seller": {"name": "Örnek Mağaza"}}}"""
-# The offer is only there once the script ran.
+SITE = "https://site.example"
+TEA = "/recipes/tea?foo=bar"
+# The time is only there once the script ran.
 PAGE = """<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Fincan</title></head>
 <body><main>
   <h1> Çay &amp; Kahve </h1>
-  <p>1.250,00&nbsp;TL</p>
-  <a href="seller">Örnek Mağaza</a>
+  <p id="time"></p>
+  <a href="author">Örnek Yazar</a>
   <img src="cup.jpg" alt="Fincan">
-</main><aside>Diğer ürünler 25 TL</aside>
-<script>document.head.append(Object.assign(document.createElement('script'),
-  { type: 'application/ld+json', textContent: JSON.stringify(%s) }))</script></body></html>""" % DATA
-EXPECTED = dict(title="Çay & Kahve", price="1.250,00 TL", availability="Stokta var", seller="Örnek Mağaza")
+</main><aside>Diğer yazılar</aside>
+<script>document.getElementById('time').textContent = 'Üç dakika'</script></body></html>"""
+EXPECTED = dict(title="Fincan", text="Çay & Kahve\n\nÜç dakika\n\nÖrnek Yazar\nDiğer yazılar")
 ARTICLE = "<title>Yazı</title><h1>Yazı</h1>"
 # WebRTC sends UDP by itself. The page is complete once it gave up looking for a way out.
 CALLS = """<script>
@@ -45,7 +42,7 @@ CALLS = """<script>
 </script><img src="/slow">"""
 # What a visitor does to pass a check, without the visitor.
 PASSES = "<script>setTimeout(() => { document.cookie = 'passed=1'; location.reload() }, 700)</script>"
-# Each part comes from the server once the one before it scrolls into view, as shops do it.
+# Each part comes from the server once the one before it scrolls into view.
 LAZY = PAGE.replace("</main>", """</main><div style="height: 5000px"></div><section id="part-1">Bekleyin</section>
 <script>
   const seen = new IntersectionObserver(async entries => {
@@ -63,11 +60,11 @@ LAZY = PAGE.replace("</main>", """</main><div style="height: 5000px"></div><sect
   seen.observe(document.getElementById('part-1'))
 </script>""")
 # What CSS keeps off the screen: first what only gets in the way, then what a visitor can open.
-NOISE = ["Gönderilemedi", "ham veri", "Mağaza menüsü", "Çerez tercihleri", "veri kutusu", "2 / 5", "Kaydedilemedi"]
+NOISE = ["Gönderilemedi", "ham veri", "Site menüsü", "Çerez tercihleri", "veri kutusu", "2 / 5", "Kaydedilemedi"]
 CLOSED = ["Ağırlık", "Uzun açıklama", "Sık sorulan", "İçteki yanıt", "Dıştaki yanıt", "Yorum sekmesi", "Katlanmış", "Sonradan"]
 HIDDEN = PAGE.replace("</main>", """</main><style>.off { display: none }</style>
 <div class="off">Gönderilemedi</div><div class="off">{"ham veri": 1}</div>
-<nav><div class="off"><h2>Mağaza menüsü</h2><h2>Çay</h2></div></nav>
+<nav><div class="off"><h2>Site menüsü</h2><h2>Çay</h2></div></nav>
 <div class="off" role="dialog"><h2>Çerez tercihleri</h2><h2>Reklam</h2></div>
 <div class="off"><p>veri kutusu</p><meta name="kept" content="1"><script type="application/ld+json">{"name": "Kutudaki"}</script></div>
 <div class="off"><img src="second.jpg" alt=""><span>2 / 5</span></div>
@@ -85,9 +82,6 @@ HIDDEN = PAGE.replace("</main>", """</main><style>.off { display: none }</style>
 <details><summary>Daha</summary>Katlanmış</details>
 <p class="off" id="later">Sonradan</p><div style="height: 3000px"></div>
 <script>addEventListener('scroll', () => document.getElementById('later').classList.remove('off'))</script>""")
-# The heading that shows comes after one that does not, and says more than the page's data.
-TWO_HEADINGS = PAGE.replace("<h1> Çay &amp; Kahve </h1>",
-                            '<h1 style="display: none">Çay &amp; Kahve 1 kg</h1><h1>Çay &amp; Kahve 40 g</h1>')
 ENDLESS = ARTICLE + """<script>
   const more = () => { while (scrollY + 2 * innerHeight > document.documentElement.scrollHeight) {
     document.body.append(Object.assign(document.createElement('p'), { textContent: 'Satır', style: 'height: 500px' })) } }
@@ -103,7 +97,7 @@ import json, os, socket
 from playwright.sync_api import BrowserType
 
 PORT = int(os.environ["TEST_PORT"])
-ADDRESSES = {"shop.example": "1.2.3.4", "www.shop.example": "1.2.3.4", "inside.example": "10.0.0.7"}
+ADDRESSES = {"site.example": "1.2.3.4", "www.site.example": "1.2.3.4", "inside.example": "10.0.0.7"}
 look_up, connect, launch = socket.getaddrinfo, socket.create_connection, BrowserType.launch
 
 def log(*entry):
@@ -136,27 +130,23 @@ class Site(BaseHTTPRequestHandler):
         self.server.hits.append(host + self.path)
         port = self.server.server_port
         moves = {
-            "/cup-p-5078?ref=listing": ITEM,
-            "/to-www": "https://www.shop.example" + ITEM,
+            "/tea?ref=list": TEA,
+            "/to-www": "https://www.site.example" + TEA,
             "/to-inside": "https://inside.example/private",
             "/to-loopback": f"https://127.0.0.1:{port}/private",
-            "/to-missing": "https://www.shop.example/missing",
+            "/to-missing": "https://www.site.example/missing",
             "/to-login": "/login",
         }
         pages = {
-            ITEM: PAGE,
-            "/dollar": PAGE.replace('"1250.00"', '"12.99"').replace('"TRY"', '"USD"'),
-            "/sold-out": PAGE.replace('"offers"', '"none"'),
-            "/wrong-p-5078": PAGE.replace("5078", "9999"),
+            TEA: PAGE,
             "/challenge": CHALLENGE,
             "/images": ARTICLE + '<img src="/to-inside"><img src="/to-loopback">',
             "/article": ARTICLE,
             "/lazy": LAZY,
-            "/part-1": "<h2>Benzer ürünler</h2>",
+            "/part-1": "<h2>Benzer yazılar</h2>",
             "/part-2": "<h2>Yorumlar</h2><p>Güzel</p>",
             "/endless": ENDLESS,
             "/hidden": HIDDEN,
-            "/two-headings": TWO_HEADINGS,
             "/frozen": ARTICLE + "<script>window.setTimeout = () => 0</script>",
             "/unscrollable": ARTICLE + "<script>window.scrollBy = () => { throw Error() }</script>",
             "/expires": "<title>Yasak</title>" if passed else PAGE + PASSES,
@@ -255,7 +245,7 @@ def check(binary, root, pool):
 
     def fetch(path, *args, **more):
         args = args if "--show-browser" in args else ["--browser", *args]
-        return run("fetch", SHOP + path, *(args if "--timeout" in args else [*args, "--timeout", "15"]), **more)
+        return run("fetch", SITE + path, *(args if "--timeout" in args else [*args, "--timeout", "15"]), **more)
 
     def expect(what, r, holds):
         checks.append((what, r, holds))
@@ -269,46 +259,39 @@ def check(binary, root, pool):
             return page and {key: page.get(key) for key in fields} == fields
         expect(what, r, holds)
 
-    final = SHOP + "/products"
-    whole = dict(EXPECTED, url=SHOP + ITEM, headings=[{"level": 1, "text": EXPECTED["title"]}],
-                 links=[{"href": f"{final}/seller", "text": EXPECTED["seller"]}],
-                 images=[{"src": f"{final}/cup.jpg", "alt": "Fincan"}])
-    r = fetch("/cup-p-5078?ref=listing", "--json")
-    shows("an item after a redirect", r, **whole)
-    expect("the page has all its text", r, lambda r: "Diğer ürünler 25 TL" in r.out)
+    folder = SITE + "/recipes"
+    whole = dict(EXPECTED, url=SITE + TEA, headings=[{"level": 1, "text": "Çay & Kahve"}],
+                 links=[{"href": f"{folder}/author", "text": "Örnek Yazar"}],
+                 images=[{"src": f"{folder}/cup.jpg", "alt": "Fincan"}])
+    r = fetch("/tea?ref=list", "--json")
+    shows("a page after a redirect", r, **whole)
     expect("Chrome runs in its sandbox without a window", r, lambda r: ["launch", True, True] in r.log)
     expect("the address that was checked is used", r, lambda r: ["connect", "1.2.3.4", 443] in r.log)
-    r = fetch("/cup-p-5078?ref=listing", "--show-browser", "--dump", "json")
-    shows("an item in a window", r, **whole)
+    r = fetch("/tea?ref=list", "--show-browser", "--dump", "json")
+    shows("a page in a window", r, **whole)
     expect("--show-browser opens a window", r, lambda r: ["launch", False, True] in r.log)
-    shows("an item on another host of the shop", fetch("/to-www", "--json"),
-          **EXPECTED, url="https://www.shop.example" + ITEM)
-    expect("an item as Markdown", fetch(ITEM, "--markdown"),
-           lambda r: r.out.startswith("# Çay & Kahve\n") and "1.250,00 TL" in r.out and "Diğer ürünler 25 TL" in r.out)
+    shows("a page on another host of the site", fetch("/to-www", "--json"),
+          **EXPECTED, url="https://www.site.example" + TEA)
+    expect("a page as Markdown", fetch(TEA, "--markdown"),
+           lambda r: r.out.startswith("# Çay & Kahve\n") and "Üç dakika" in r.out and "Diğer yazılar" in r.out)
     for flag in ["--json", "--markdown"]:
         expect(f"{flag} has what loads on scrolling", fetch("/lazy", flag),
-               lambda r: r.code == 0 and "Benzer ürünler" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)
+               lambda r: r.code == 0 and "Benzer yazılar" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)
         expect(f"{flag} leaves out what stays off the screen", fetch("/hidden", flag),
                lambda r: r.code == 0 and [t for t in NOISE + CLOSED if t in r.out] == CLOSED)
     r = fetch("/hidden", "--json")
-    shows("an offer next to hidden boxes", r, **EXPECTED)
-    expect("data in a hidden box", r, lambda r: {"name": "Kutudaki"} in json.loads(r.out)["jsonld"])
+    shows("a page with hidden boxes", r, title="Fincan")
+    expect("data in a hidden box", r, lambda r: json.loads(r.out)["jsonld"] == [{"name": "Kutudaki"}])
     expect("metadata and pictures in a hidden box", r, lambda r: '"name":"kept"' in r.out and "second.jpg" in r.out)
-    expect("links of an image map", r, lambda r: SHOP + "/from-a-map" in r.out)
-    shows("the heading that is on the screen", fetch("/two-headings", "--json"), **{**EXPECTED, "title": "Çay & Kahve 40 g"})
+    expect("links of an image map", r, lambda r: SITE + "/from-a-map" in r.out)
     shows("a page without an end", fetch("/endless", "--json", "--show-browser", "--timeout", "6"), title="Yazı")
     for path in ["/frozen", "/unscrollable"]:
         shows(f"{path} without scrolling", fetch(path, "--json", "--show-browser", "--timeout", "4"), title="Yazı")
     for path in ["/expires", "/leaves"]:
-        shows(f"{path} from before it moved on", fetch(path, "--json"), **EXPECTED, url=SHOP + path)
-    for path, title, price in [("/dollar", "Çay & Kahve", "12.99 USD"), ("/sold-out", "Fincan", None)]:
-        expect(f"Markdown of {path}", fetch(path, "--markdown"),
-               lambda r, price=price: r.code == 0 and "Örnek Mağaza" in r.out and (price or "# Çay & Kahve") in r.out)
-        shows(f"JSON of {path}", fetch(path, "--json"), title=title, price=price)
-    shows("a page without an offer", fetch("/article", "--json"), title="Yazı", price=None)
-    shows("a login page keeps its own address", fetch("/to-login", "--json"), title="Giriş", url=SHOP + "/login")
+        shows(f"{path} from before it moved on", fetch(path, "--json"), **EXPECTED, url=SITE + path)
+    shows("a short page", fetch("/article", "--json"), title="Yazı", text="Yazı")
+    shows("a login page keeps its own address", fetch("/to-login", "--json"), title="Giriş", url=SITE + "/login")
 
-    refuses("another item", fetch("/wrong-p-5078", "--json"), "different item")
     refuses("a missing page", fetch("/missing", "--json"), "answered 404")
     refuses("a check without a visitor", fetch("/challenge", "--json", "--timeout", "4"), "--show-browser")
     for path in ["/check-200", "/check-403"]:
@@ -318,24 +301,24 @@ def check(binary, root, pool):
 
     r = fetch("/images", "--json", "--show-browser")
     shows("a page with images from private addresses", r, title="Yazı")
-    expect("the images were redirected", r, lambda r: {"shop.example/to-inside", "shop.example/to-loopback"} <= set(r.hits))
+    expect("the images were redirected", r, lambda r: {"site.example/to-inside", "site.example/to-loopback"} <= set(r.hits))
     expect("no image from a private address", r, lambda r: not any("/private" in hit for hit in r.hits))
     for path in ["/to-inside", "/to-loopback"]:
         r = fetch(path, "--json", "--show-browser", "--timeout", "4")
         refuses(f"no page from a private address {path}", r, "Could not open")
         expect(f"no request to a private address {path}", r,
-               lambda r, path=path: "shop.example" + path in r.hits and not any("/private" in hit for hit in r.hits))
+               lambda r, path=path: "site.example" + path in r.hits and not any("/private" in hit for hit in r.hits))
     r = fetch("/calls", "--json", "--show-browser")
     shows("a page that makes calls", r, title="Arıyor")
     expect("no UDP around the proxy", r, lambda r: r.udp == 0)
     shows("a page with a stalled image", fetch("/stalled", "--json", "--show-browser"), title="Yazı")
     refuses("a private name", run("fetch", "https://inside.example/", "--json", "--browser"), "public")
 
-    refuses("no Python", fetch(ITEM, "--json", env=dict(env, PATH=str(install))), "Python 3.11+")
-    refuses("a helper that hangs", fetch(ITEM, "--json", "--timeout", "1", program=hanging / "vein"), "hangs")
-    refuses("no helper", fetch(ITEM, "--json", program=alone), "vein-browser.py")
-    saved = PAGE.replace("</head>", f'<script type="application/ld+json">{DATA}</script></head>')
-    shows("a saved page needs no helper", run("parse", SHOP + ITEM, "--json", program=alone, stdin=saved), **whole)
+    refuses("no Python", fetch(TEA, "--json", env=dict(env, PATH=str(install))), "Python 3.11+")
+    refuses("a helper that hangs", fetch(TEA, "--json", "--timeout", "1", program=hanging / "vein"), "hangs")
+    refuses("no helper", fetch(TEA, "--json", program=alone), "vein-browser.py")
+    saved = PAGE.replace('<p id="time">', '<p id="time">Üç dakika')
+    shows("a saved page needs no helper", run("parse", SITE + TEA, "--json", program=alone, stdin=saved), **whole)
     # The native address guard rejects the literal before a connection can be made.
     refuses("private addresses in the native client", run("fetch", "https://127.0.0.1/", "--json", "--no-browser"),
             "private network")

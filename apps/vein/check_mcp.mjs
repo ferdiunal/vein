@@ -26,7 +26,7 @@ const site = {
   '/image': () => [200, { 'content-type': 'image/png' }, 'x'],
   '/app': () => page('<title>App</title><div id=root></div><script>render()</script>'),
   '/big': () => page(big),
-  '/price': () => page('<p><b>749,00 TL</b><b aria-hidden=true>749,00TL</b></p>'),
+  '/length': () => page('<p><b>749,00 km</b><b aria-hidden=true>749,00km</b></p>'),
   '/nested': () => page('<section>'.repeat(110) + ('<div aria-hidden=true>'.repeat(200) + '</div>'.repeat(200)).repeat(2300)),
   '/attributes': () => page('<section>'.repeat(470) + `<u ${Array.from({ length: 2000 }, (_, i) => 'a' + i).join(' ')}></u>${'<i aria-hidden=true>'.repeat(14)}x${'</i>'.repeat(14)}`.repeat(240)),
   '/slow': () => page('late'),
@@ -82,8 +82,8 @@ function start(...args) {
 /** Text that is there twice, and a page that makes looking for such text as slow as it can be. */
 async function checkCopies(base) {
   const { call, child, closed } = start('--allow-private-network')
-  await call('browser_navigate', { url: base + '/price' })
-  same('a price once', await call('browser_extract', { schema: { price: 'p' } }), '{"price":"749,00 TL"}')
+  await call('browser_navigate', { url: base + '/length' })
+  same('a length once', await call('browser_extract', { schema: { length: 'p' } }), '{"length":"749,00 km"}')
   for (const path of ['/nested', '/attributes']) {
     await call('browser_navigate', { url: base + path })
     const began = Date.now()

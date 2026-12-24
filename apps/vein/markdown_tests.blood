@@ -65,7 +65,7 @@ test "markdown breaks lines so that they stay apart when it is shown" {
 
 test "markdown links the heading of a card, or else its first line" {
     assert markdown_of("<a href='x'><p>Spor</p><h2>Başlık</h2><p>Özet</p></a><p>Son</p>")? == "Spor\n\n## [Başlık]($PAGES/x)\n\nÖzet\n\nSon"
-    assert markdown_of("<a href='x'><div>Ad</div><div>Fiyat</div></a><a href='y'>Diğer</a>")? == "[Ad]($PAGES/x)  \nFiyat  \n[Diğer]($PAGES/y)"
+    assert markdown_of("<a href='x'><div>Ad</div><div>Yol</div></a><a href='y'>Diğer</a>")? == "[Ad]($PAGES/x)  \nYol  \n[Diğer]($PAGES/y)"
     assert markdown_of("<a href='x'><h2 hidden>Gizli</h2><h3> </h3>Ad</a>")? == "[Ad]($PAGES/x)"
     assert markdown_of("<a href='x'><table><tr><td>Boy<td>10<tr><td>En<td>5</table></a>")? == "[Boy 10]($PAGES/x)  \nEn 5"
 }
@@ -132,7 +132,7 @@ test "markdown leaves out empty table rows" {
 }
 
 test "markdown has one copy of a text that comes twice" {
-    assert markdown_of("<a href='x'>$PRICE</a><p>Son</p>")? == "[**749,00\u{a0}TL**](https://docs.example/guide/x)\n\nSon"
+    assert markdown_of("<a href='x'>$LENGTH</a><p>Son</p>")? == "[**749,00\u{a0}km**](https://docs.example/guide/x)\n\nSon"
     assert markdown_of("<a href='x'>Fincan</a> <a href='y'><i aria-hidden=true>Fincan</i></a>")?
         == "[Fincan](https://docs.example/guide/x) [*Fincan*](https://docs.example/guide/y)"
 }
