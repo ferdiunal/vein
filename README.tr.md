@@ -223,6 +223,8 @@ Linux x86-64 üzerinde Docker ile tüm Blood testlerini çalıştırmak için pr
 `./tools/test.sh` komutunu verin. İlk çalıştırmada Blood ve test bağımlılıkları bir Fedora imajına
 kurulur. Testler dış ağa bağlanmadan çalışır. Yalnızca JavaScript motorunu sınamak için
 `./tools/test.sh pkg/v8` kullanın.
+`./tools/test.sh --ci` ayrıca türleri ve izinleri denetler, dağıtım için programı derler
+ve komut satırı ile MCP sunucusunu yerel sitelerle sınar.
 
 Docker olmadan `pkg/v8` testleri için aynı sürüme ait [V8 13.6 başlık dosyaları ve kütüphaneleri](docs/DESIGN.md#v8)
 gerekir (Fedora 43'te `v8-13.6-devel` ve `nodejs24-libs`). Ağ testleri Node.js ve Python 3 kullanır.

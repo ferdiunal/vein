@@ -221,6 +221,8 @@ How the parts were compared with Firefox and other tools is in [the design notes
 To run all Blood tests on Linux x86-64 with Docker, run `./tools/test.sh` from the checkout.
 The first run downloads Blood and the test dependencies into a Fedora image. Tests run without
 external network access. Use `./tools/test.sh pkg/v8` for just the JavaScript engine.
+Run `./tools/test.sh --ci` to also check types and permissions, build the release binary
+and test the CLI and MCP server against local sites.
 
 For local tests, `pkg/v8` needs matching [V8 13.6 headers and libraries](docs/DESIGN.md#v8)
 (`v8-13.6-devel` and `nodejs24-libs` on Fedora 43). The network tests use Node.js and Python 3.

@@ -19,5 +19,11 @@ WORKDIR /tmp
 USER nobody
 DOCKERFILE
 
-tar cf - workspace.blood apps pkg | docker run --rm -i --network none --platform linux/amd64 \
-    vein-tests:local bash -ec 'cd "$(mktemp -d)"; tar xf -; exec blood test "$@"' test "$@"
+if [[ $# == 1 && $1 == --ci ]]; then
+    set -- bash -ex tools/ci.sh
+else
+    set -- blood test "$@"
+fi
+
+tar cf - workspace.blood apps pkg tools/ci.sh | docker run --rm -i --network none --platform linux/amd64 \
+    vein-tests:local bash -ec 'cd "$(mktemp -d)"; tar xf -; exec "$@"' test "$@"
