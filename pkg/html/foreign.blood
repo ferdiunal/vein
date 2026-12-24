@@ -92,6 +92,7 @@ priv fn namespace_of(t: dom.DomTree, id: dom.NodeId) -> dom.Namespace {
 priv fn insert_foreign(mut b: Builder, mut tag: Tag, ns: dom.Namespace) -> Outcome {
     let attrs = std.mem.take(mut tag.attrs)
     for a in mut attrs { adjust_attribute(mut a.name, ns) }
+    charge_attributes(mut b, attrs.len())
     let node = create_element(mut b.tree, dom.QualName { ns: ns.clone(), local: tag.name.clone() }, move attrs)
     insert_node(mut b, node)
     if !tag.self_closing { push_open(mut b, foreign_entry(b.tree, node, tag.key)) }

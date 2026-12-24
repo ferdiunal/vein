@@ -1,0 +1,34 @@
+/// Tests of the parts of the session that need no network. `check_mcp.mjs` tests the tools.
+namespace vein
+
+test "the attribute at the end of a selector" {
+    assert split_attribute("a.next@href") == ("a.next", "href") && split_attribute("a@data-x_1") == ("a", "data-x_1")
+    for whole in ["h1", "a[href=\"mailto:x@y.example\"]", "a[href='@b']", "@href", "a@", "a@b c", ""] { assert split_attribute(whole) == (whole.clone(), "") }
+}
+
+test "a search finds the place in the page and not in its lower case" {
+    // `İ` is one byte longer than its lower case, and `Ⱥ` one byte shorter.
+    let (count, found) = find_in("İİȺȺ Ok ok", "ok", false, 9, 1)
+    assert count == 2 && found == ["{\"offset\":9,\"snippet\":\"Ok\"}", "{\"offset\":12,\"snippet\":\"ok\"}"]
+    let (all, first) = find_in("aaaa", "aa", true, 1, 0)
+    assert all == 2 && first == ["{\"offset\":0,\"snippet\":\"aa\"}"]
+    let (some, short) = find_in("ğüşiöç", "ş", true, 9, 2)
+    assert some == 1 && short == ["{\"offset\":4,\"snippet\":\"ğüşiö\"}"]
+}
+
+test "clipped text counts characters" {
+    assert clipped("ğüş", 3) == "ğüş" && clipped("ğüşi", 3) == "ğüş\n...(truncated, 1 more characters)"
+    assert clipped("abc", 0) == "\n...(truncated, 3 more characters)" && clipped("", 0) == ""
+}
+
+test "what a selector matches again and again is read up to a limit" {
+    provide { std.sys.Host } {
+        let page = Page { url: std.url.parse("https://a.example/")?, status: 200, content_type: .None, body: std.bytes.of_str("${std.text.repeat("<div>", 10_000)}${std.text.repeat("word ", 100_000)}") }
+        let d = open_document(page, 1)?
+        let all = Arguments { json: "{\"schema\":{\"a[]\":\"div\"}}" }
+        let refused = try { let _ = extract(d, all)?; false } catch { ToolError { message } => message.contains("Use narrower ones") }
+        let secret = open_document(Page { body: std.bytes.of_str("<input type=password value=s><input value=t><li value=3>"), ..page }, 1)?
+        assert extract(secret, Arguments { json: "{\"schema\":{\"v[]\":\"[value]@value\"}}" })? == "{\"v\":[\"\",\"t\",\"3\"]}"
+        assert refused && extract(d, Arguments { json: "{\"schema\":{\"a[]\":\"p\"}}" })? == "{\"a\":[]}"
+    }
+}

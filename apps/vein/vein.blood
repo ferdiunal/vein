@@ -1,4 +1,5 @@
-/// The program reads a page from the network or standard input and prints what was asked for.
+/// The program reads a page from the network or standard input and prints what was asked for, or serves pages
+/// to another program.
 namespace vein
 
 pub fn main() -> u8 {
@@ -10,15 +11,25 @@ pub fn main() -> u8 {
             .Ok(.Parse { options, base }) => parse_stdin(options, base)
             .Ok(.Fetch(o)) => {
                 if use_browser(o) { return browser_fetch(o) }
-                // Behind a proxy, the only name looked up here is the proxy's own, which the user chose.
-                if o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_) {
+                if looks_up_any(o) {
                     provide { wire.Services, wire.Resolver.System } { fetch(o) }
                 } else {
                     provide { wire.Services, Guarded } { fetch(o) }
                 }
             }
+            .Ok(.Mcp(o)) => if looks_up_any(o) {
+                provide { wire.Services, wire.Resolver.System } { serve(o) }
+            } else {
+                provide { wire.Services, Guarded } { serve(o) }
+            }
         }
     }
+}
+
+/// Whether names may lead to any address. Behind a proxy, the only name looked up here is the proxy's own,
+/// which the user chose.
+priv fn looks_up_any(o: Options) -> bool needs { std.sys.Env } {
+    o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_)
 }
 
 /// The URL is only a base for relative links. No network services are available here.
@@ -36,7 +47,10 @@ priv fn fetch(asked: Options) -> u8
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
     let o = asked.clone()
     if ssrf.env_allows_private_network() { o.allow_private = true }
-    try { output(visit(o)?, o) } catch {
+    try {
+        let trail = Trail { jar: net.CookieJar.new()? }
+        output(visit(o, mut trail)?, o)
+    } catch {
         VisitError { message } => report(message)
         std.sys.IoError { .. } => report("cannot read or write a file")
     }
@@ -144,9 +158,11 @@ priv fn is_html(content_type: Option<str>) -> bool {
 
 priv const LINK: str = "a[href], area[href]"
 
+/// What relative links on the page start from: its first `<base href>`, or its own address. A page can put a
+/// very long base in front of every link, so such a base does not count.
 priv fn document_base(t: dom.DomTree, address: std.url.Url) -> std.url.Url {
     if (try selectors.query_selector(t, "base[href]")) is .Ok(.Some(id)) {
-        if (try address.resolve(href_of(t, id))) is .Ok(b) { return b.clone() }
+        if (try address.resolve(href_of(t, id))) is .Ok(b) && b.text.len() <= MAX_ADDRESS { return b.clone() }
     }
     address.clone()
 }

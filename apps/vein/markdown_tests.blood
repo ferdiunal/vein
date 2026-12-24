@@ -73,3 +73,14 @@ test "markdown has one copy of a text that comes twice" {
 test "markdown walks deeply nested elements without recursion" {
     assert markdown_of("${std.text.repeat("<div>", 20_000)}deep")? == "deep"
 }
+
+test "markdown ends soon after its limit" {
+    let base = std.url.parse("https://docs.example/")?
+    let quoted_code = html.parse_html("${std.text.repeat("<blockquote>", 30)}<pre>x${std.text.repeat("\n", 100_000)}y</pre>")
+    assert markdown(quoted_code, quoted_code.document(), base, 5_000).len() < 6_000
+    let long = std.url.parse("https://docs.example/${std.text.repeat("a", 7_900)}/")?
+    let links = html.parse_html(std.text.repeat("<a href=x>l</a>", 5_000))
+    assert markdown(links, links.document(), long, 50_000).len() < 60_000
+    let empty = html.parse_html("${std.text.repeat("<a href=x></a>", 14_000)}<p>end")
+    assert markdown(empty, empty.document(), long, 50_000).contains("the page goes on")
+}

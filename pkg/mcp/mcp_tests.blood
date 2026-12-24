@@ -1,0 +1,135 @@
+/// Tests of the protocol, in the words that clients send.
+namespace mcp
+
+priv fn server() -> Server {
+    Server.new("demo", "1.2", "Say \"hi\".", [
+        Tool { name: "echo", description: "Repeats", schema: "{\"type\":\"object\"}", read_only: true }
+        Tool { name: "reset", description: "Forgets", schema: "{\"type\":\"object\"}", read_only: false }
+    ])
+}
+
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+priv const INFO: str = "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"demo\",\"version\":\"1.2\"}}"
+
+/// What the server says to one message, or `-` for silence and `call ...` for a tool to run.
+priv fn said(mut s: Server, message: str) -> str {
+    match s.receive(std.bytes.of_str(message)) {
+        .Silent => "-"
+        .Reply(text) => text
+        .Call(c) => "call ${c.name} ${c.arguments}"
+    }
+}
+
+priv fn code_of(mut s: Server, message: str) -> i64 {
+    let text = said(mut s, message)
+    try { std.json.Cursor.new(std.bytes.of_str(text)).field("error")?.field("code")?.as_i64()? } catch { std.json.Bad { .. } => 0 }
+}
+
+test "discovery names the version, the server and what it can do" {
+    let s = server()
+    let got = said(mut s, "{\"jsonrpc\":\"2.0\",\"id\":\"probe-1\",\"method\":\"server/discover\",\"params\":{$META}}")
+    assert got == "{\"jsonrpc\":\"2.0\",\"id\":\"probe-1\",\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"instructions\":\"Say \\\"hi\\\".\",\"ttlMs\":3600000,\"cacheScope\":\"public\",$INFO}}"
+}
+
+test "a client of 2026 needs no handshake" {
+    let s = server()
+    let list = said(mut s, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{$META}}")
+    assert list == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"tools\":[{\"name\":\"echo\",\"description\":\"Repeats\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"reset\",\"description\":\"Forgets\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":false}}],\"ttlMs\":3600000,\"cacheScope\":\"public\",$INFO}}"
+    assert said(mut s, "{\"id\":8,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\",\"arguments\":{\"a\": [1]}}}") == "call echo {\"a\": [1]}"
+    assert said(mut s, "{\"id\":8,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\"}}") == "call echo {}"
+}
+
+test "answers of a tool" {
+    let s = server()
+    let .Call(new) = s.receive(std.bytes.of_str("{\"id\":\"x\",\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\"}}")) else { assert false; return }
+    assert s.answer(new, "a\n\"b\"", false) == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"a\\n\\\"b\\\"\"}],$INFO}}"
+    assert s.answer(new, "no", true) == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"no\"}],\"isError\":true,$INFO}}"
+    let _ = said(mut s, "{\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}")
+    let .Call(old) = s.receive(std.bytes.of_str("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}")) else { assert false; return }
+    assert s.answer(old, "ok", false) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+}
+
+test "a client before 2026 opens with a handshake" {
+    let s = server()
+    let hello = said(mut s, "{\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}")
+    assert hello == "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"demo\",\"version\":\"1.2\"},\"instructions\":\"Say \\\"hi\\\".\"}}"
+    assert said(mut s, "{\"method\":\"notifications/initialized\"}") == "-"
+    assert said(mut s, "{\"id\":1,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    let list = said(mut s, "{\"id\":2,\"method\":\"tools/list\"}")
+    assert list.starts_with("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\"") && !list.contains("resultType") && !list.contains("ttlMs")
+    assert said(mut s, "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":null}}") == "call echo {}"
+    // Both kinds of client may share one process.
+    assert said(mut s, "{\"id\":4,\"method\":\"tools/list\",\"params\":{$META}}").contains("resultType")
+}
+
+test "an unknown old version gets the newest one with a handshake" {
+    for asked in ["2025-03-26", "2030-01-01", ""] {
+        let s = server()
+        assert said(mut s, "{\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\"}}").contains("\"protocolVersion\":\"2025-11-25\"")
+    }
+    let s = server()
+    assert said(mut s, "{\"id\":0,\"method\":\"initialize\"}").contains("\"protocolVersion\":\"2025-11-25\"")
+}
+
+test "an unknown new version is refused with the one that works" {
+    let s = server()
+    let got = said(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2027-01-01\"}}}")
+    assert got == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2024-11-05\"],\"requested\":\"2027-01-01\"}}}"
+    assert said(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2025-11-25\"}}}").contains("2025-11-25 starts with initialize")
+}
+
+test "requests without what the protocol asks for" {
+    let s = server()
+    // Neither a handshake nor a version.
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/list\"}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"server/discover\",\"params\":{}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":5}}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":[]}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":5}}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/call\",\"params\":{$META}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"nope\"}}") == -32602
+    assert code_of(mut s, "{\"id\":1,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\",\"arguments\":[1]}}") == -32602
+    for gone in ["ping", "initialize", "resources/list", "nonsense"] {
+        assert code_of(mut s, "{\"id\":1,\"method\":\"$gone\",\"params\":{$META}}") == -32601
+    }
+}
+
+test "what is not a request" {
+    let s = server()
+    for broken in ["{", "nonsense", "{\"id\":1,}", "{\"id\":1} {}", ""] { assert code_of(mut s, broken) == -32700 }
+    for wrong in ["[]", "[{\"id\":1,\"method\":\"ping\"}]", "1", "{}", "{\"id\":null,\"method\":\"ping\"}", "{\"id\":[1],\"method\":\"ping\"}", "{\"id\":1,\"method\":2}"] {
+        assert code_of(mut s, wrong) == -32600
+    }
+    assert !said(mut s, "{").contains("\"id\"")
+    // Answers and notifications ask for nothing.
+    for quiet in ["{\"id\":1,\"result\":{}}", "{\"id\":1,\"error\":{\"code\":1,\"message\":\"\"}}", "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}", "{\"method\":\"tools/list\"}"] {
+        assert said(mut s, quiet) == "-"
+    }
+}
+
+test "ids come back as they were sent, and no answer has a line break" {
+    let s = server()
+    for id in ["\"a\\nb\"", "-3", "\"\"", "12345678901234567890"] {
+        let got = said(mut s, "{\"id\": $id ,\"method\":\"ping\"}")
+        assert got == "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+    }
+    let .Call(c) = s.receive(std.bytes.of_str("{\"id\":1,\"method\":\"tools/call\",\"params\":{$META,\"name\":\"echo\",\"arguments\":{\n}}}")) else { assert false; return }
+    assert !s.answer(c, "a\r\nb\u{2028}c\u{1}", false).contains("\n")
+}
+
+test "bytes that are not text and endless nesting are only broken JSON" {
+    let s = server()
+    let bytes = std.bytes.of_str("{\"id\":1,\"method\":\"")
+    bytes.push(255)
+    bytes.push('"')
+    bytes.push('}')
+    let .Reply(text) = s.receive(bytes) else { assert false; return }
+    assert text.contains("-32700")
+    assert code_of(mut s, "{\"id\":1,\"method\":\"ping\",\"params\":${std.text.repeat("[", 100_000)}") == -32700
+    assert code_of(mut s, "{\"id\":1,\"method\":\"ping\",\"params\":${std.text.repeat("[", 100_000)}${std.text.repeat("]", 100_000)}}") == -32700
+}
+
+test "a refusal without a message to go with" {
+    assert refusal("too long") == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"too long\"}}"
+}
