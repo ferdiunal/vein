@@ -21,17 +21,19 @@ from tempfile import TemporaryDirectory
 
 CERTIFICATE = Path(__file__).parents[2] / "pkg/wire/testdata/good.pem"
 SHOP = "https://shop.example"
-ITEM = "/products/dp/ABCDEF1234?foo=bar"
+ITEM = "/products/cup-p-5078?foo=bar"
+DATA = """{"@type": "Product", "name": "Çay & Kahve", "sku": "5078", "offers": {"@type": "Offer", "price": "1250.00",
+  "priceCurrency": "TRY", "availability": "https://schema.org/InStock", "seller": {"name": "Örnek Mağaza"}}}"""
+# The offer is only there once the script ran.
 PAGE = """<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Fincan</title></head>
 <body><main>
-  <input type="hidden" id="ASIN" value="ABCDEF1234">
-  <h1><span id="productTitle"> Çay &amp; Kahve </span></h1>
-  <div><span id="apex-pricetopay-accessibility-label">%20 tasarruf ile 1.250,00&nbsp;TL</span></div>
-  <div id="availability"></div>
-  <a id="sellerProfileTriggerId" href="seller">Örnek Mağaza</a>
+  <h1> Çay &amp; Kahve </h1>
+  <p>1.250,00&nbsp;TL</p>
+  <a href="seller">Örnek Mağaza</a>
   <img src="cup.jpg" alt="Fincan">
 </main><aside>Diğer ürünler 25 TL</aside>
-<script>document.getElementById('availability').textContent = 'Stokta var'</script></body></html>"""
+<script>document.head.append(Object.assign(document.createElement('script'),
+  { type: 'application/ld+json', textContent: JSON.stringify(%s) }))</script></body></html>""" % DATA
 EXPECTED = dict(title="Çay & Kahve", price="1.250,00 TL", availability="Stokta var", seller="Örnek Mağaza")
 ARTICLE = "<title>Yazı</title><h1>Yazı</h1>"
 # WebRTC sends UDP by itself. The page is complete once it gave up looking for a way out.
@@ -83,11 +85,9 @@ HIDDEN = PAGE.replace("</main>", """</main><style>.off { display: none }</style>
 <details><summary>Daha</summary>Katlanmış</details>
 <p class="off" id="later">Sonradan</p><div style="height: 3000px"></div>
 <script>addEventListener('scroll', () => document.getElementById('later').classList.remove('off'))</script>""")
-# The price that shows comes after one that does not, and the stock is only in the page's own data.
-HIDDEN_OFFER = PAGE.replace('id="availability"', 'id="availability" style="display: none"').replace(
-    '<span id="apex-pricetopay-accessibility-label">%20 tasarruf ile 1.250,00&nbsp;TL</span>', """<div id="corePrice_feature_div">
-<div style="display: none"><span class="a-price"><span class="a-offscreen">10,00 TL</span></span></div>
-<span class="a-price"><span class="a-offscreen">1.250,00 TL</span></span></div>""")
+# The heading that shows comes after one that does not, and says more than the page's data.
+TWO_HEADINGS = PAGE.replace("<h1> Çay &amp; Kahve </h1>",
+                            '<h1 style="display: none">Çay &amp; Kahve 1 kg</h1><h1>Çay &amp; Kahve 40 g</h1>')
 ENDLESS = ARTICLE + """<script>
   const more = () => { while (scrollY + 2 * innerHeight > document.documentElement.scrollHeight) {
     document.body.append(Object.assign(document.createElement('p'), { textContent: 'Satır', style: 'height: 500px' })) } }
@@ -136,35 +136,34 @@ class Site(BaseHTTPRequestHandler):
         self.server.hits.append(host + self.path)
         port = self.server.server_port
         moves = {
-            "/dp/ABCDEF1234?ref=listing": ITEM,
-            "/to-www/dp/ABCDEF1234": "https://www.shop.example" + ITEM,
+            "/cup-p-5078?ref=listing": ITEM,
+            "/to-www": "https://www.shop.example" + ITEM,
             "/to-inside": "https://inside.example/private",
             "/to-loopback": f"https://127.0.0.1:{port}/private",
             "/to-missing": "https://www.shop.example/missing",
-            "/to-login/dp/ABCDEF1234": ITEM if passed else "/login",
+            "/to-login": "/login",
         }
         pages = {
             ITEM: PAGE,
-            "/dollar/dp/ABCDEF1234": PAGE.replace("1.250,00&nbsp;TL", "$12.99"),
-            "/sold-out/dp/ABCDEF1234": PAGE.replace("%20 tasarruf ile 1.250,00&nbsp;TL", ""),
-            "/untitled/dp/ABCDEF1234": ARTICLE,
-            "/wrong/dp/ABCDEF1234": PAGE.replace("ABCDEF1234", "WRONG12345"),
-            "/challenge/dp/ABCDEF1234": CHALLENGE,
+            "/dollar": PAGE.replace('"1250.00"', '"12.99"').replace('"TRY"', '"USD"'),
+            "/sold-out": PAGE.replace('"offers"', '"none"'),
+            "/wrong-p-5078": PAGE.replace("5078", "9999"),
+            "/challenge": CHALLENGE,
             "/images": ARTICLE + '<img src="/to-inside"><img src="/to-loopback">',
             "/article": ARTICLE,
-            "/lazy/dp/ABCDEF1234": LAZY,
+            "/lazy": LAZY,
             "/part-1": "<h2>Benzer ürünler</h2>",
             "/part-2": "<h2>Yorumlar</h2><p>Güzel</p>",
             "/endless": ENDLESS,
-            "/hidden/dp/ABCDEF1234": HIDDEN,
-            "/hidden-offer/dp/ABCDEF1234": HIDDEN_OFFER,
+            "/hidden": HIDDEN,
+            "/two-headings": TWO_HEADINGS,
             "/frozen": ARTICLE + "<script>window.setTimeout = () => 0</script>",
             "/unscrollable": ARTICLE + "<script>window.scrollBy = () => { throw Error() }</script>",
-            "/expires/dp/ABCDEF1234": "<title>Yasak</title>" if passed else PAGE + PASSES,
-            "/leaves/dp/ABCDEF1234": PAGE + "<script>setTimeout(() => { location = '/article' }, 700)</script>",
+            "/expires": "<title>Yasak</title>" if passed else PAGE + PASSES,
+            "/leaves": PAGE + "<script>setTimeout(() => { location = '/article' }, 700)</script>",
             "/stalled": ARTICLE + '<img src="/never">',
             "/calls": ARTICLE + CALLS % self.server.udp.getsockname(),
-            "/login": "<title>Giriş</title><script>setTimeout(() => { document.cookie = 'passed=1; path=/'; location = '/to-login/dp/ABCDEF1234' }, 700)</script>",
+            "/login": "<title>Giriş</title>",
             "/check-200": ARTICLE if passed else CHALLENGE + PASSES,
             "/check-403": ARTICLE if passed else "<title>Kontrol</title>" + PASSES,
         }
@@ -172,7 +171,7 @@ class Site(BaseHTTPRequestHandler):
             threading.Event().wait(30 if self.path == "/never" else 2)
         if self.path in moves:
             return self.answer(302, "", Location=moves[self.path])
-        denied = passed if self.path.startswith("/expires/") else self.path == "/check-403" and not passed
+        denied = passed if self.path == "/expires" else self.path == "/check-403" and not passed
         status = 403 if denied else 200 if self.path in pages else 404
         self.answer(status, pages.get(self.path, "<title>Yok</title>"))
 
@@ -255,6 +254,7 @@ def check(binary, root, pool):
         return pool.submit(Result, [program, *args], root, env, stdin)
 
     def fetch(path, *args, **more):
+        args = args if "--show-browser" in args else ["--browser", *args]
         return run("fetch", SHOP + path, *(args if "--timeout" in args else [*args, "--timeout", "15"]), **more)
 
     def expect(what, r, holds):
@@ -269,50 +269,51 @@ def check(binary, root, pool):
             return page and {key: page.get(key) for key in fields} == fields
         expect(what, r, holds)
 
-    final = SHOP + "/products/dp"
+    final = SHOP + "/products"
     whole = dict(EXPECTED, url=SHOP + ITEM, headings=[{"level": 1, "text": EXPECTED["title"]}],
                  links=[{"href": f"{final}/seller", "text": EXPECTED["seller"]}],
                  images=[{"src": f"{final}/cup.jpg", "alt": "Fincan"}])
-    r = fetch("/dp/ABCDEF1234?ref=listing", "--json")
+    r = fetch("/cup-p-5078?ref=listing", "--json")
     shows("an item after a redirect", r, **whole)
     expect("the page has all its text", r, lambda r: "Diğer ürünler 25 TL" in r.out)
     expect("Chrome runs in its sandbox without a window", r, lambda r: ["launch", True, True] in r.log)
     expect("the address that was checked is used", r, lambda r: ["connect", "1.2.3.4", 443] in r.log)
-    r = fetch("/dp/ABCDEF1234?ref=listing", "--show-browser", "--dump", "json")
+    r = fetch("/cup-p-5078?ref=listing", "--show-browser", "--dump", "json")
     shows("an item in a window", r, **whole)
     expect("--show-browser opens a window", r, lambda r: ["launch", False, True] in r.log)
-    shows("an item on another host of the shop", fetch("/to-www/dp/ABCDEF1234", "--json"),
+    shows("an item on another host of the shop", fetch("/to-www", "--json"),
           **EXPECTED, url="https://www.shop.example" + ITEM)
     expect("an item as Markdown", fetch(ITEM, "--markdown"),
            lambda r: r.out.startswith("# Çay & Kahve\n") and "1.250,00 TL" in r.out and "Diğer ürünler 25 TL" in r.out)
     for flag in ["--json", "--markdown"]:
-        expect(f"{flag} has what loads on scrolling", fetch("/lazy/dp/ABCDEF1234", flag),
+        expect(f"{flag} has what loads on scrolling", fetch("/lazy", flag),
                lambda r: r.code == 0 and "Benzer ürünler" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)
-        expect(f"{flag} leaves out what stays off the screen", fetch("/hidden/dp/ABCDEF1234", flag),
+        expect(f"{flag} leaves out what stays off the screen", fetch("/hidden", flag),
                lambda r: r.code == 0 and [t for t in NOISE + CLOSED if t in r.out] == CLOSED)
-    r = fetch("/hidden/dp/ABCDEF1234", "--json")
-    shows("data in a hidden box", r, **EXPECTED, jsonld=[{"name": "Kutudaki"}])
+    r = fetch("/hidden", "--json")
+    shows("an offer next to hidden boxes", r, **EXPECTED)
+    expect("data in a hidden box", r, lambda r: {"name": "Kutudaki"} in json.loads(r.out)["jsonld"])
     expect("metadata and pictures in a hidden box", r, lambda r: '"name":"kept"' in r.out and "second.jpg" in r.out)
-    expect("links of an image map", r, lambda r: "dp/from-a-map" in r.out)
-    shows("an offer that is partly off the screen", fetch("/hidden-offer/dp/ABCDEF1234", "--json"), **EXPECTED)
+    expect("links of an image map", r, lambda r: SHOP + "/from-a-map" in r.out)
+    shows("the heading that is on the screen", fetch("/two-headings", "--json"), **{**EXPECTED, "title": "Çay & Kahve 40 g"})
     shows("a page without an end", fetch("/endless", "--json", "--show-browser", "--timeout", "6"), title="Yazı")
     for path in ["/frozen", "/unscrollable"]:
         shows(f"{path} without scrolling", fetch(path, "--json", "--show-browser", "--timeout", "4"), title="Yazı")
-    for path in ["/expires/dp/ABCDEF1234", "/leaves/dp/ABCDEF1234"]:
+    for path in ["/expires", "/leaves"]:
         shows(f"{path} from before it moved on", fetch(path, "--json"), **EXPECTED, url=SHOP + path)
-    for path, text in [("/dollar/dp/ABCDEF1234", "$12.99"), ("/sold-out/dp/ABCDEF1234", "Örnek Mağaza")]:
+    for path, title, price in [("/dollar", "Çay & Kahve", "12.99 USD"), ("/sold-out", "Fincan", None)]:
         expect(f"Markdown of {path}", fetch(path, "--markdown"),
-               lambda r, text=text: r.code == 0 and "Çay & Kahve" in r.out and text in r.out)
-        shows(f"JSON of {path}", fetch(path, "--json"), title="Fincan", price=None)
-    shows("a page that is marked up differently", fetch("/untitled/dp/ABCDEF1234", "--json"), title="Yazı")
+               lambda r, price=price: r.code == 0 and "Örnek Mağaza" in r.out and (price or "# Çay & Kahve") in r.out)
+        shows(f"JSON of {path}", fetch(path, "--json"), title=title, price=price)
+    shows("a page without an offer", fetch("/article", "--json"), title="Yazı", price=None)
+    shows("a login page keeps its own address", fetch("/to-login", "--json"), title="Giriş", url=SHOP + "/login")
 
-    refuses("another item", fetch("/wrong/dp/ABCDEF1234", "--json"), "different item")
-    refuses("a login page", fetch("/to-login/dp/ABCDEF1234", "--json"), "different item")
-    refuses("a missing page", fetch("/missing/dp/ABCDEF1234", "--json"), "answered 404")
-    refuses("a check without a visitor", fetch("/challenge/dp/ABCDEF1234", "--json", "--timeout", "4"), "--show-browser")
-    for path, title in [("/check-200", "Yazı"), ("/check-403", "Yazı"), ("/to-login/dp/ABCDEF1234", EXPECTED["title"])]:
-        shows(f"{path} after the visitor passed", fetch(path, "--json", "--show-browser"), title=title)
-    for path in ["/missing", "/to-missing", "/challenge/dp/ABCDEF1234"]:
+    refuses("another item", fetch("/wrong-p-5078", "--json"), "different item")
+    refuses("a missing page", fetch("/missing", "--json"), "answered 404")
+    refuses("a check without a visitor", fetch("/challenge", "--json", "--timeout", "4"), "--show-browser")
+    for path in ["/check-200", "/check-403"]:
+        shows(f"{path} after the visitor passed", fetch(path, "--json", "--show-browser"), title="Yazı")
+    for path in ["/missing", "/to-missing", "/challenge"]:
         refuses(f"{path} in a window", fetch(path, "--json", "--show-browser", "--timeout", "4"), "timed out")
 
     r = fetch("/images", "--json", "--show-browser")
@@ -328,15 +329,15 @@ def check(binary, root, pool):
     shows("a page that makes calls", r, title="Arıyor")
     expect("no UDP around the proxy", r, lambda r: r.udp == 0)
     shows("a page with a stalled image", fetch("/stalled", "--json", "--show-browser"), title="Yazı")
-    refuses("a private name", run("fetch", "https://inside.example/dp/ABCDEF1234", "--json"), "public")
+    refuses("a private name", run("fetch", "https://inside.example/", "--json", "--browser"), "public")
 
     refuses("no Python", fetch(ITEM, "--json", env=dict(env, PATH=str(install))), "Python 3.11+")
     refuses("a helper that hangs", fetch(ITEM, "--json", "--timeout", "1", program=hanging / "vein"), "hangs")
     refuses("no helper", fetch(ITEM, "--json", program=alone), "vein-browser.py")
-    saved = PAGE.replace('id="availability">', 'id="availability">Stokta var')
+    saved = PAGE.replace("</head>", f'<script type="application/ld+json">{DATA}</script></head>')
     shows("a saved page needs no helper", run("parse", SHOP + ITEM, "--json", program=alone, stdin=saved), **whole)
     # The native address guard rejects the literal before a connection can be made.
-    refuses("private addresses in the native client", run("fetch", "https://127.0.0.1/dp/ABCDEF1234", "--json", "--no-browser"),
+    refuses("private addresses in the native client", run("fetch", "https://127.0.0.1/", "--json", "--no-browser"),
             "private network")
 
     for what, future, holds in checks:

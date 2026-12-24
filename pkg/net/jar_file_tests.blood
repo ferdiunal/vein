@@ -125,12 +125,12 @@ test "test_cookie_from_file_load_then_send_in_request" {
         let path = dir.join("cookies.json")?
         // The fields a Chrome export has, without the ones that are optional here.
         std.sys.write_text(path, r#"[
-            {"name": "a1", "value": "testval", "domain": "xiaohongshu.com", "path": "/", "secure": false, "httpOnly": false},
-            {"name": "web_session", "value": "sess123", "domain": "xiaohongshu.com", "path": "/", "secure": false, "httpOnly": true}
+            {"name": "a1", "value": "testval", "domain": "example.com", "path": "/", "secure": false, "httpOnly": false},
+            {"name": "web_session", "value": "sess123", "domain": "example.com", "path": "/", "secure": false, "httpOnly": true}
         ]"#)?
         let jar = CookieJar.new()?
         assert jar.load_from_file(path)? == 2
-        let header = jar.get_cookie_header_same_site(std.url.parse("https://www.xiaohongshu.com/explore")?)
+        let header = jar.get_cookie_header_same_site(std.url.parse("https://www.example.com/explore")?)
         assert header.contains("a1=testval")
         assert header.contains("web_session=sess123")
     }

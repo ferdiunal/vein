@@ -581,8 +581,8 @@ test "test_set_cookies_from_cdp_expired_does_not_persist" {
 test "test_domain_matches_subdomain_without_leading_dot" {
     provide { JarWorld } {
         let jar = CookieJar.new()?
-        jar.set_cookies_from_cdp([CookieInfo { http_only: true, ..cdp("session", "abc", "xiaohongshu.com", "/") }])
-        assert jar.get_cookie_header(std.url.parse("https://www.xiaohongshu.com/explore")?).contains("session=abc")
+        jar.set_cookies_from_cdp([CookieInfo { http_only: true, ..cdp("session", "abc", "example.com", "/") }])
+        assert jar.get_cookie_header(std.url.parse("https://www.example.com/explore")?).contains("session=abc")
     }
 }
 

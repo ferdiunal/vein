@@ -169,19 +169,6 @@ priv fn first_offer(product: std.json.Value) -> Option<Offer> {
     .None
 }
 
-priv fn item_code(path: str) -> str {
-    for marker in ["/dp/", "/gp/product/"] {
-        let .Ok(start) = try path.find(marker) else { continue }
-        let at = start + marker.len()
-        let end = path.find_byte_in(at, path.len(), '/')
-        if end - at != 10 { continue }
-        for i in at..end { if !std.text.is_ascii_alnum(path.byte(i)) { return "" } }
-        let code: str = path[at..end].clone()
-        return std.text.ascii_upper_str(code)
-    }
-    ""
-}
-
 /// A final -p- segment can identify an offer with a numeric or mixed SKU.
 priv fn path_sku(path: str) -> str {
     let .Ok(mark) = try path.rfind("-p-") else { return "" }
@@ -195,63 +182,17 @@ priv fn path_sku(path: str) -> str {
     if digit { path[mark + 3..end].clone() } else { "" }
 }
 
-priv fn local_price(text: str) -> str {
-    let clean = std.text.replace(text, " ", " ")
-    for currency in ["TL", "₺"] {
-        let .Ok(end) = try clean.find(currency) else { continue }
-        let before = clean[..end].trim()
-        let start = before.len()
-        while start > 0 {
-            let c = before.byte(start - 1)
-            if !std.text.is_ascii_digit(c) && c != '.' && c != ',' { break }
-            start -= 1
-        }
-        if start < before.len() && std.text.is_ascii_digit(before.byte(start)) {
-            return "${before[start..]} $currency"
-        }
-    }
-    ""
-}
-
-/// These checks apply to the whole document even when only a subtree will be printed.
+/// The code that the address gives the item, if any. The check applies to the whole document even when only a
+/// subtree will be printed.
 priv fn checked_sku(t: dom.DomTree, path: str) -> str fails { selectors.SelectorError, VisitError } {
-    let code = item_code(path)
-    if !code.is_empty() && selectors.query_selector(t, "#ASIN:not([value=\"$code\"])")? is .Some(_) {
-        fail VisitError { message: "the page identifies a different item" }
+    if selectors.query_selector(t, "#challenge-form")? is .Some(_) {
+        fail VisitError { message: "the response is a verification page" }
     }
-    if selectors.query_selector(t, "form[action*='validateCaptcha'], #challenge-form")? is .Some(_) {
-        fail VisitError { message: "no item or price in the response. Verification may be required" }
-    }
-    if code.is_empty() { path_sku(path) } else { code }
-}
-
-/// Whether the page shows the item with the `code` from its address. A verification page does not.
-priv fn shows_item(t: dom.DomTree, code: str, base: std.url.Url) -> bool {
-    if !first_text(t, "#productTitle").is_empty() { return true }
-    if (try selectors.query_selector(t, "#ASIN[value=\"$code\"]")) is .Ok(.Some(_)) { return true }
-    let products = Products {}
-    for value in page_data(t, [t.document()], "", base, false).jsonld { products.read(value, code, 0) }
-    products.is_named || products.main_offer() is .Some(_)
+    path_sku(path)
 }
 
 priv fn page_offer(t: dom.DomTree, expected: str, jsonld: Vec<std.json.Value>) -> Option<Offer>
     fails { VisitError } {
-    let name = first_text(t, "#productTitle")
-    if !name.is_empty() {
-        for selector in ["#apex-pricetopay-accessibility-label", "#corePrice_feature_div .a-price .a-offscreen", "#priceblock_ourprice"] {
-            let price = local_price(first_text(t, selector))
-            if !price.is_empty() {
-                let seller = ""
-                // The name itself comes before the box around it, which can hold a popover too.
-                for css in ["#sellerProfileTriggerId", "#merchantInfoFeature_feature_div .offer-display-feature-text-message",
-                    "#merchantInfoFeature_feature_div .offer-display-feature-text"] {
-                    if seller.is_empty() { seller = first_text(t, css) }
-                }
-                return .Some(Offer { title: name.clone(), price, availability: present(first_text(t, "#availability")),
-                    seller: present(seller) })
-            }
-        }
-    }
     let products = Products {}
     for value in jsonld { products.read(value, expected, 0) }
     if products.main_offer() is .Some(found) {
@@ -259,8 +200,6 @@ priv fn page_offer(t: dom.DomTree, expected: str, jsonld: Vec<std.json.Value>) -
         // The heading can include a package size omitted from the structured name.
         let heading = first_text(t, "h1")
         if heading.starts_with(result.title) { result.title = heading }
-        let seller = first_text(t, "[data-test-id=buyBox-seller] a[title]")
-        if !seller.is_empty() { result.seller = .Some(seller) }
         return .Some(result)
     }
     if products.has_other && !products.is_named && products.title is .None { fail VisitError { message: "the page identifies a different item" } }

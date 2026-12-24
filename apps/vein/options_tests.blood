@@ -23,19 +23,20 @@ test "JSON and Markdown work as flags and dump formats in either command" {
     for (name, expected) in [("json", Dump.Json), ("markdown", .Markdown)] {
         for args in [["fetch", "--$name", "example.com", "--no-browser"], ["fetch", "example.com", "--dump", name.clone()]] {
             let .Fetch(o) = parse_command(args.to_vec())? else { assert false; return }
-            assert o.dump == expected && o.browser_headers && !o.show_browser
+            assert o.dump == expected && o.browser_headers && o.chrome is .Off
             assert o.user_agent == net.StealthPlatform.host().user_agent()
-            assert o.no_browser == (args[3] == "--no-browser")
         }
-        let .Fetch(window) = parse_command(["fetch", "--show-browser", "--$name", "example.com"])? else { assert false; return }
-        assert window.dump == expected && window.show_browser && !window.no_browser
+        for (flag, chrome) in [("--browser", Chrome.Headless), ("--show-browser", .Window)] {
+            let .Fetch(o) = parse_command(["fetch", flag.clone(), "--$name", "example.com"])? else { assert false; return }
+            assert o.dump == expected && o.chrome == chrome
+        }
         let .Parse { options, .. } = parse_command(["parse", "example.com", "--$name"])? else { assert false; return }
         assert options.dump == expected && !options.browser_headers
         let .Parse { options, .. } = parse_command(["parse", "--dump", name.clone(), "example.com"])? else { assert false; return }
         assert options.dump == expected && !options.browser_headers
     }
     let .Fetch(plain) = parse_command(["fetch", "example.com", "--no-browser"])? else { assert false; return }
-    assert plain.no_browser && !plain.show_browser && !plain.browser_headers && plain.dump is .Html
+    assert plain.chrome is .Off && !plain.browser_headers && plain.dump is .Html
 }
 
 test "each command takes one format and fetch takes one browser mode" {
@@ -47,12 +48,14 @@ test "each command takes one format and fetch takes one browser mode" {
         }
         assert refusal([action.clone(), "a", "--dump", "links", "--dump", "markdown"]) != ""
     }
-    for flag in ["--no-browser", "--show-browser"] {
-        for other in ["--no-browser", "--show-browser"] {
+    for flag in ["--browser", "--no-browser", "--show-browser"] {
+        for other in ["--browser", "--no-browser", "--show-browser"] {
             assert refusal(["fetch", flag.clone(), "a", "--json", other.clone()]) != ""
         }
     }
-    assert refusal(["fetch", "a", "--show-browser"]) == "--show-browser needs JSON or Markdown output"
+    for flag in ["--browser", "--show-browser"] {
+        assert refusal(["fetch", "a", flag.clone()]) == "$flag needs JSON or Markdown output"
+    }
     assert refusal(["fetch", "a", "--browser-headers", "--browser-headers"]) != ""
 }
 
@@ -63,11 +66,14 @@ test "browser rendering never overrides the requested network policy" {
         if flag == "--proxy" { args.push("https://proxy.example") }
         if flag == "--header" { args.push("User-Agent: Reader") }
         let .Fetch(o) = parse_command(args)? else { assert false; return }
-        assert o.no_browser && !o.show_browser && o.browser_headers
+        assert o.chrome is .Off && o.browser_headers
         if flag == "--user-agent" { assert o.user_agent == AGENT }
         if flag == "--header" { assert o.user_agent == "Reader" }
-        args.push("--show-browser")
-        assert refusal(args).starts_with("--show-browser cannot")
+        for browser in ["--browser", "--show-browser"] {
+            let both = args.clone()
+            both.push(browser.clone())
+            assert refusal(both).starts_with("$browser cannot")
+        }
     }
 }
 
@@ -81,7 +87,7 @@ test "parse needs a document URL and only accepts output options" {
     for bad in ["file:///tmp/page", "ftp://example.com", "mailto:a@example.com", "https://[bad", "http://", "/page.html"] {
         assert refusal(["parse", bad.clone()]) == "parse needs an http or https URL"
     }
-    for flag in ["--no-browser", "--show-browser", "--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
+    for flag in ["--browser", "--no-browser", "--show-browser", "--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
         assert refusal(["parse", "example.com", flag.clone()]) == "$flag is only for fetch"
     }
 }
@@ -111,7 +117,7 @@ test "require checks the page independently of the selected output" {
         content_type: .None
         body: std.bytes.of_str("<h1>Şehir</h1><script>{\"item\":\"a  b\"}</script>")
     }
-    assert render(page, o)?.text == "{\"item\":\"a  b\"}\n"
+    assert render(page, o)? == "{\"item\":\"a  b\"}\n"
     assert requirement_error(page, "section") == "--require matched no elements: section"
     assert requirement_error(page, "..") == "--require has no valid selector"
     page.content_type = .Some("application/json")
@@ -134,7 +140,7 @@ test "mcp takes the options of requests, without headers and output" {
     assert o.user_agent == net.StealthPlatform.host().user_agent()
     assert parse_command(["mcp"])? is .Mcp(_)
     assert refusal(["mcp", "example.com"]) == "mcp takes no URL. Its client asks for pages"
-    for flag in ["--header", "--dump", "--select", "--require", "--output", "-o", "--json", "--markdown", "--no-browser", "--show-browser"] { assert refusal(["mcp", flag.clone(), "x"]) == "$flag is not for mcp" }
+    for flag in ["--header", "--dump", "--select", "--require", "--output", "-o", "--json", "--markdown", "--browser", "--no-browser", "--show-browser"] { assert refusal(["mcp", flag.clone(), "x"]) == "$flag is not for mcp" }
     assert refusal(["mcp", "--http"]) == "unknown option: --http"
 }
 
