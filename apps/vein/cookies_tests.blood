@@ -1,0 +1,142 @@
+/// Tests of the cookies that the user brings along.
+namespace vein
+
+priv fn options_for(args: Vec<str>) -> Options {
+    match try parse_command(args) { .Ok(.Fetch(o)) => o.clone(), _ => Options {} }
+}
+
+priv fn sent_to(jar: net.CookieJar, address: str) -> str needs { std.sys.Clock } fails { std.Malformed } {
+    jar.get_cookie_header(std.url.parse(address)?)
+}
+
+priv fn first_visit(mut trail: Trail, address: str) -> str needs { std.sys.Clock } fails { std.Malformed } {
+    lend(mut trail, std.url.parse(address)?.host)
+    sent_to(trail.jar, address)?
+}
+
+/// The jar that a file with this text gives.
+priv fn jar_of(text: str) -> net.CookieJar needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let jar = net.CookieJar.new()?
+    jar.set_cookies_from_cdp_with_scope(cookies_in(text))
+    jar
+}
+
+test "a cookie goes to the whole site and to no other" {
+    provide { std.sys.Host } {
+        let trail = begin(options_for(["fetch", "https://www.example.co.uk/a", "--cookie", "id=1; lang=en;", "--cookie", "t=a=b"]))?
+        for host in ["www.example.co.uk", "example.co.uk", "news.example.co.uk"] {
+            assert first_visit(mut trail, "https://$host/x")? == "id=1; lang=en; t=a=b"
+        }
+        for other in ["https://other.co.uk/", "https://example.com/", "https://badexample.co.uk/", "http://www.example.co.uk/"] {
+            assert first_visit(mut trail, other)? == ""
+        }
+    }
+}
+
+test "a cookie for an address or a public suffix stays with that host" {
+    provide { std.sys.Host } {
+        for (host, below) in [("co.uk", "evil.co.uk"), ("127.0.0.1", "a.127.0.0.1.example"), ("localhost", "other.example")] {
+            let trail = begin(options_for(["fetch", "http://$host/", "--cookie", "id=1"]))?
+            assert first_visit(mut trail, "http://$host/a")? == "id=1" && first_visit(mut trail, "http://$below/")? == ""
+        }
+    }
+}
+
+test "a __Host- cookie stays with its host" {
+    provide { std.sys.Host } {
+        for name in ["__Host-id", "__host-id"] {
+            let trail = begin(options_for(["fetch", "https://www.example.com", "--cookie", "$name=1"]))?
+            assert first_visit(mut trail, "https://www.example.com/")? == "$name=1"
+            assert first_visit(mut trail, "https://example.com/")? == "" && first_visit(mut trail, "https://a.www.example.com/")? == ""
+        }
+    }
+}
+
+test "a cookie that cannot be used is an error without its value" {
+    provide { std.sys.Host } {
+        for (cookie, reason) in [("__Secure-id=hush", "a browser would refuse the cookie __Secure-id"), ("id=hüsh", "the cookie id has a character that cannot be sent")] {
+            let said: str = try {
+                let _ = begin(options_for(["fetch", "http://example.com", "--cookie", cookie.clone()]))?
+                ""
+            } catch { VisitError { message } => message.clone(), std.sys.IoError { .. } => "" }
+            assert said == reason
+        }
+    }
+}
+
+test "a host that sets the cookie of the command line changes its own copy" {
+    provide { std.sys.Host } {
+        let www = "https://www.example.com/a/b"
+        // What `www` and another host of the site get after an answer from an address, `www` when it is empty.
+        for (from, header, at_www, at_other) in [
+            ("", "id=new; Path=/", "id=new", "id=old"), ("https://www.example.com/a", "id=new", "id=new", "id=old")
+            ("", "id=new; Path=/; Domain=example.com", "id=new", "id=new"), ("", "id=; Path=/; Max-Age=0", "", "id=old")
+            ("", "id=; Path=/; Domain=example.com; Max-Age=0", "", ""), ("", "id=new", "id=new; id=old", "id=old")
+            ("", "id=new; Path=/admin", "id=old", "id=old"), ("", "other=1; Path=/", "id=old; other=1", "id=old")
+            // Hosts that may not speak for `www`.
+            ("https://sso.example.com/", "id=new; Path=/", "id=old", "id=old"), ("https://example.com/", "id=new; Path=/", "id=old", "id=old")
+            ("https://example.org/", "id=new; Path=/", "id=old", "id=old")
+            // Headers that the jar drops.
+            ("http://www.example.com/", "id=new; Path=/", "id=old", "id=old"), ("", "id=new; Path=/; SameSite=None", "id=old", "id=old")
+            ("", "id=new; Path=/; Domain=example.org", "id=old", "id=old"), ("", "id=new; Path=/; Domain=com", "id=old", "id=old")
+            ("", "id=new; Path=/; Domain=m.example.com", "id=old", "id=old"), ("", "id; Path=/", "id=old; id", "id=old")
+        ] {
+            let trail = begin(options_for(["fetch", www.clone(), "--cookie", "id=old"]))?
+            let address = if from == "" { www.clone() } else { from.clone() }
+            let _ = first_visit(mut trail, address)?
+            keep_cookie(mut trail, header, std.url.parse(address)?)
+            assert first_visit(mut trail, www)? == at_www
+            assert first_visit(mut trail, "https://news.example.com/")? == at_other
+        }
+    }
+}
+
+test "a cookie for the whole site leaves alone what a host set itself" {
+    provide { std.sys.Host } {
+        // The site may send the same value again, to give it more time.
+        for value in ["own", "old"] {
+            for (header, at_www, at_other) in [
+                ("id=all; Path=/; Domain=example.com", "id=$value; id=all", "id=all"), ("id=; Path=/; Domain=example.com; Max-Age=0", "id=$value", "")
+            ] {
+                let trail = begin(options_for(["fetch", "https://www.example.com/", "--cookie", "id=old"]))?
+                let url = std.url.parse("https://www.example.com/")?
+                keep_cookie(mut trail, "id=$value; Path=/; Max-Age=3600", url)
+                keep_cookie(mut trail, header, url)
+                assert first_visit(mut trail, "https://www.example.com/")? == at_www
+                assert first_visit(mut trail, "https://m.example.com/")? == at_other
+            }
+        }
+    }
+}
+
+test "the JSON of browsers and their add-ons" {
+    provide { std.sys.Host } {
+        let list = "[{\"name\":\"a\",\"value\":\"1\",\"domain\":\".example.com\",\"path\":\"/\",\"secure\":true,\"expirationDate\":4102444800.5,\"sameSite\":\"no_restriction\",\"hostOnly\":false},{\"name\":\"b\",\"value\":\"2\",\"domain\":\"www.example.com\",\"path\":\"/\",\"sameSite\":\"unspecified\",\"hostOnly\":true,\"session\":true},{\"name\":\"old\",\"value\":\"3\",\"domain\":\".example.com\",\"path\":\"/\",\"expirationDate\":1000000000},{\"name\":\"__Host-c\",\"value\":\"4\",\"domain\":\"www.example.com\",\"path\":\"/\",\"secure\":true,\"expires\":-1,\"sameSite\":\"Lax\"},{\"name\":\"d\",\"value\":\"5\",\"domain\":\"www.example.com\",\"path\":\"/\",\"expiry\":1000000000},{\"name\":\"e\",\"value\":\"6\",\"domain\":\"www.example.com\",\"path\":\"/\",\"expires\":4.1e9}]"
+        for text in [list, "{\"cookies\":$list,\"origins\":[]}", "\u{feff}$list"] {
+            let jar = jar_of(text)?
+            assert sent_to(jar, "https://www.example.com/")? == "a=1; b=2; __Host-c=4; e=6"
+            assert sent_to(jar, "https://m.www.example.com/")? == "a=1"
+            assert sent_to(jar, "https://example.org/")? == ""
+        }
+        for flag in ["true", "1", "\"true\""] {
+            assert sent_to(jar_of("[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"example.com\",\"secure\":$flag}]")?, "http://example.com/")? == ""
+        }
+    }
+}
+
+test "the older cookies.txt" {
+    provide { std.sys.Host } {
+        let first = ".example.com\tTRUE\t/\ttrue\t4102444800\ta\t1\r\n"
+        let rest = "#HttpOnly_www.example.com\tFALSE\t/\tFALSE\t0\tb\tx=y\r\n.example.com\tTRUE\t/\tFALSE\t1000000000\told\t3\nnot a cookie\nwww.example.com\tFALSE\t/\tFALSE\t0\tempty\n"
+        for text in ["# Netscape HTTP Cookie File\r\n\n$first$rest", "\u{feff}$first$rest"] {
+            let jar = jar_of(text)?
+            assert sent_to(jar, "https://www.example.com/")? == "a=1; b=x=y; empty="
+            assert sent_to(jar, "http://m.example.com/")? == ""
+            for c in jar.get_all_cookies() { assert c.http_only == (c.name == "b") }
+        }
+    }
+}
+
+test "a file without cookies" {
+    for text in ["", "{}", "[]", "[1,null]", "{\"cookies\":1}", "<html>"] { assert cookies_in(text).is_empty() }
+}

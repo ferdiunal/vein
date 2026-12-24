@@ -3,7 +3,9 @@
 //     node apps/vein/check.mjs out/vein
 import http from 'node:http'
 import { execFile } from 'node:child_process'
-import { readFileSync, rmSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 const program = process.argv[2]
@@ -226,6 +228,39 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   r = await open('/one', '--dump', 'text', '--no-cookies', '--same-origin-redirects', '--header', 'X-Test: yes')
   same('same-origin redirects without cookies', r.out.split('\n')[0], 'cookie: undefined')
   has('same-origin custom header', r.out, 'x: yes\n')
+  r = await open('/one', '--dump', 'text', '--cookie', 'mine=1; a=old')
+  same('own cookies next to those of the site', r.out.split('\n')[0], 'cookie: mine=1; a=1; d=4')
+  r = await open('/one', '--dump', 'text', '--cookie', 'a=old')
+  same('the site renews it', r.out.split('\n')[0], 'cookie: a=1; d=4')
+  const jar = join(tmpdir(), `vein-cookies-${process.pid}`)
+  try {
+    const cookie = { name: 'mine', value: 'hush', domain: '127.0.0.1', path: '/' }
+    writeFileSync(jar, JSON.stringify([cookie, { ...cookie, name: 'other', domain: 'example.com' }]))
+    r = await open('/three?x=1', '--dump', 'text', '--cookies', jar, '--verbose')
+    same('cookies of a file', r.out.split('\n')[0], 'cookie: mine=hush')
+    same('no message shows a cookie', r.err.includes('hush'), false)
+    r = await open('/three?x=1', '--dump', 'text', '--cookies', jar, '--cookie', 'mine=typed')
+    same('the command line wins over the file', r.out.split('\n')[0], 'cookie: mine=typed')
+    // More than a jar holds. The site of the page keeps its cookie.
+    writeFileSync(jar, JSON.stringify([cookie, { ...cookie, name: 'odd', value: 'ğ-hush' }, { ...cookie, domain: 'example.com', value: 'ğ-hush' },
+      ...Array.from({ length: 3400 }, (_, i) => ({ ...cookie, name: `n${i}`, domain: `s${i >> 5}.example` }))]))
+    r = await open('/three?x=1', '--dump', 'text', '--cookies', jar)
+    same('cookies of a large file', r.out.split('\n')[0], 'cookie: mine=hush')
+    same('one that cannot be sent', r.err, 'vein: left out cookies with a character that cannot be sent: "odd" 1 of other sites\n')
+    for (const text of ['nothing', '[]', JSON.stringify([{ ...cookie, expires: 1e9 }])]) {
+      writeFileSync(jar, text)
+      hits = []
+      r = await open('/', '--cookies', jar)
+      same(`a file with ${text}`, `${r.code} ${r.out}${hits}`, '1 ')
+      has(`reason for ${text}`, r.err, 'no cookies to use in')
+    }
+  } finally { rmSync(jar, { force: true }) }
+  r = await open('/', '--cookies', jar)
+  same('a missing file of cookies', `${r.code} ${r.out}${r.err}`, '1 vein: cannot read the file of --cookies\n')
+  for (const slip of [['--cookies', 'id=hush'], ['--cookie=id=hush'], ['--cookie', 'a=1', 'id=hush'], ['--cookie', 'id=1; hush'], ['--cookie', 'a=1', 'hush']]) {
+    r = await open('/', ...slip)
+    same(`no message shows the value after ${slip[0]}`, `${r.code !== 0} ${r.err.includes('hush')}`, 'true false')
+  }
   hits = []
   r = await open('/there-and-back', '--same-origin-redirects')
   same('a different port ends the visit', `${r.code} ${r.out}${r.err}`, '1 vein: --same-origin-redirects refused a redirect to another origin\n')

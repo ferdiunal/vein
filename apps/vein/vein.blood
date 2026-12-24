@@ -48,7 +48,7 @@ priv fn fetch(asked: Options) -> u8
     let o = asked.clone()
     if ssrf.env_allows_private_network() { o.allow_private = true }
     try {
-        let trail = Trail { jar: net.CookieJar.new()? }
+        let trail = begin(o)?
         output(visit(o, mut trail)?, o)
     } catch {
         VisitError { message } => report(message)

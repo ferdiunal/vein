@@ -5,6 +5,20 @@ priv fn refusal(args: Vec<str>) -> str {
     match try parse_command(args) { .Err(e) => e.message.clone(), .Ok(_) => "" }
 }
 
+test "cookies of the command line" {
+    let .Fetch(o) = parse_command(["fetch", "a", "--cookie", " id = 1 ;b=2; ", "--cookie", "c=", "--cookies", "jar.json", "--json"])? else { assert false; return }
+    assert o.cookies.len() == 3 && o.cookies[0].0 == "id" && o.cookies[0].1 == "1" && o.cookies[1].1 == "2" && o.cookies[2].1 == ""
+    assert o.cookie_file == .Some("jar.json") && o.chrome is .Off
+    for bad in ["", ";", "id", "=1", "a=1; hush"] { assert refusal(["fetch", "a", "--cookie", bad.clone()]) == "--cookie takes \"name=value\"" }
+    assert refusal(["fetch", "a", "--cookie", "id=1", "hush"]) == "only one URL at a time"
+    for flag in ["--cookie", "--cookies"] {
+        assert refusal(["fetch", "a", flag.clone(), "a=b", "--no-cookies"]) == "--no-cookies cannot be used with --cookie or --cookies"
+        assert refusal(["fetch", "a", flag.clone(), "a=b", "--header", "cookie: c=d"]) == "a Cookie header cannot be used with --cookie or --cookies"
+        assert refusal(["fetch", "a", flag.clone(), "a=b", "--json", "--browser"]).contains("custom headers or cookies")
+        assert refusal(["mcp", flag.clone(), "a=b"]) != "" && refusal(["parse", "a", flag.clone(), "a=b"]) != ""
+    }
+}
+
 test "a full command line" {
     let args: Vec<str> = ["fetch", "--dump", "links", "example.com/a", "--header", "X-A: b: c ", "-o", "f", "--timeout", "5", "--obey-robots", "-v", "--select", "main"]
     let .Fetch(o) = parse_command(args)? else { assert false; return }

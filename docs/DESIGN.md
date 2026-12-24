@@ -92,7 +92,14 @@ so the page is not loaded. The flag does not restrict the first URL or replace p
 
 `--no-cookies` ignores `Set-Cookie` ([RFC 6265 §5.2](https://www.rfc-editor.org/rfc/rfc6265#section-5.2))
 and skips the jar when building a request. An explicit `Cookie` header conflicts with the option.
-This is not an anonymous mode: a site still sees the network address and other request headers.
+`--cookie` and `--cookies` fill the jar before the first request, so the rules for domains, paths, `Secure`
+and expiry hold. Unlike a `Cookie` header, which ends at the first other origin, they follow a redirect within
+their site, and no further. Nobody says whether a cookie from `--cookie` was for one host or for all. Sharing one
+cookie would leave the old value next to the new one when a host renews it. So every host of the site gets a copy
+before the first request there: a host replaces its own copy alone, and a cookie for the whole site ends them all. `mcp` has neither option: its client can read every
+cookie, and a page can talk to that client.
+
+`--no-cookies` is not an anonymous mode: a site still sees the network address and other request headers.
 
 **`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
 `robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow

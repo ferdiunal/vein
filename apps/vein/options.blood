@@ -32,6 +32,8 @@ fetch only:
   --show-browser            The same with a window, to pass a recognised verification by hand
   --no-browser              Use Vein's HTTP client. This is the default
   --header "Name: value"    Send one more header. Can be repeated
+  --cookie "name=value"     A cookie for the site of the URL. Can be repeated
+  --cookies FILE            Cookies of a browser: its JSON or a cookies.txt. Each goes only to its own site
 
 fetch and mcp:
   --timeout SECONDS         For everything a page takes together. Default: 30
@@ -75,6 +77,9 @@ pub struct Options {
     pub obey_robots: bool = false
     pub same_origin_redirects: bool = false
     pub no_cookies: bool = false
+    /// For the site of `url`.
+    pub cookies: Vec<(str, str)> = []
+    pub cookie_file: Option<str> = .None
     pub allow_private: bool = false
     pub verbose: bool = false
     /// How many bytes of a page count. No option of the command line changes it.
@@ -112,7 +117,10 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         at += 1
         if !name.starts_with("-") {
             if serves { fail UsageError { message: "mcp takes no URL. Its client asks for pages" } }
-            if o.url != "" { fail UsageError { message: "only one URL at a time: $name" } }
+            if o.url != "" {
+                // After a cookie without quotes, this may be the rest of its value.
+                fail UsageError { message: if o.cookies.is_empty() { "only one URL at a time: ${before_sign(name)}" } else { "only one URL at a time" } }
+            }
             o.url = name
             continue
         }
@@ -141,7 +149,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             "--no-cookies" => { o.no_cookies = true; continue }
             "--allow-private-network" => { o.allow_private = true; continue }
             "--verbose" | "-v" => { o.verbose = true; continue }
-            _ => if !is_for_output(name) && !is_for_requests(name) { fail UsageError { message: "unknown option: $name" } }
+            _ => if !is_for_output(name) && !is_for_requests(name) { fail UsageError { message: "unknown option: ${before_sign(name)}" } }
         }
         if at == args.len() { fail UsageError { message: "$name needs a value" } }
         let value: str = args[at].clone()
@@ -161,6 +169,18 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             "--output" | "-o" => o.output = .Some(value)
             "--user-agent" => { o.user_agent = value; explicit_agent = true }
             "--proxy" => o.proxy = .Some(value)
+            "--cookies" => o.cookie_file = .Some(value)
+            // The value may be a secret, so no message repeats it.
+            "--cookie" => for pair in value.split(";") {
+                let text = pair.trim()
+                // A copied header may end with a semicolon.
+                if text.is_empty() && !o.cookies.is_empty() { continue }
+                let sign = text.find_byte_in(0, text.len(), '=')
+                if sign == 0 || sign == text.len() { fail UsageError { message: "--cookie takes \"name=value\"" } }
+                let cookie_name: str = text[..sign].trim().clone()
+                let cookie_value: str = text[sign + 1..].trim().clone()
+                o.cookies.push((cookie_name, cookie_value))
+            }
             "--timeout" => {
                 let seconds: Option<u64> = try std.num.parse_u64(value)
                 match seconds {
@@ -186,15 +206,18 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     let structured = o.dump is .Json | .Markdown
     if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON or Markdown output" } }
     // An external browser cannot apply Vein's request policy.
-    let custom_headers = explicit_agent || o.browser_headers || !o.headers.is_empty()
+    let brings_cookies = !o.cookies.is_empty() || o.cookie_file is .Some(_)
+    if brings_cookies && o.no_cookies { fail UsageError { message: "--no-cookies cannot be used with --cookie or --cookies" } }
+    let custom_headers = brings_cookies || explicit_agent || o.browser_headers || !o.headers.is_empty()
     if !(o.chrome is .Off) && (custom_headers || o.proxy is .Some(_) || o.obey_robots || o.allow_private || o.no_cookies || o.same_origin_redirects) {
-        fail UsageError { message: "$browser_option cannot use custom headers, a proxy, --obey-robots, --allow-private-network, --no-cookies or --same-origin-redirects" }
+        fail UsageError { message: "$browser_option cannot use custom headers or cookies, a proxy, --obey-robots, --allow-private-network, --no-cookies or --same-origin-redirects" }
     }
     if structured { o.browser_headers = true }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
     // --header wins, including for the agent whose robots.txt rules apply.
     for (name, value) in o.headers {
         if o.no_cookies && name.eq_ignore_ascii_case("Cookie") { fail UsageError { message: "--no-cookies cannot be used with a Cookie header" } }
+        if brings_cookies && name.eq_ignore_ascii_case("Cookie") { fail UsageError { message: "a Cookie header cannot be used with --cookie or --cookies" } }
         if name.eq_ignore_ascii_case("User-Agent") { o.user_agent = value.clone() }
     }
     if serves { return .Mcp(o) }
@@ -202,19 +225,23 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     .Fetch(o)
 }
 
+/// For a message about something unexpected. After the sign may be the value of a cookie.
+priv fn before_sign(text: str) -> str { text[..text.find_byte_in(0, text.len(), '=')].clone() }
+
 priv fn is_for_output(name: str) -> bool {
     match name { "--select" | "--require" | "--dump" | "--json" | "--markdown" | "--output" | "-o" => true, _ => false }
 }
 
-/// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here.
+/// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here. That
+/// client can also read every cookie, so the ones of a browser are not here either.
 priv fn is_for_server(name: str) -> bool {
-    match name { "--header" | "--browser" | "--show-browser" | "--no-browser" => false, _ => is_for_requests(name) }
+    match name { "--header" | "--cookie" | "--cookies" | "--browser" | "--show-browser" | "--no-browser" => false, _ => is_for_requests(name) }
 }
 
 priv fn is_for_requests(name: str) -> bool {
     match name {
         "--browser" | "--show-browser" | "--no-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
-            | "--user-agent" | "--proxy" | "--timeout" | "--header" | "--same-origin-redirects" | "--no-cookies" => true
+            | "--user-agent" | "--proxy" | "--timeout" | "--header" | "--same-origin-redirects" | "--no-cookies" | "--cookie" | "--cookies" => true
         _ => false
     }
 }

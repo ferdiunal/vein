@@ -74,13 +74,20 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--timeout SECONDS` | One limit for everything together. The default is 30 |
 | `--browser-headers` | Send Chrome's user agent, client hints and navigation headers |
 | `--header "Name: value"` | Add or replace a header. Can be repeated |
+| `--cookie "name=value"` | A cookie for the site of the URL, subdomains included. Can be repeated, and takes `a=1; b=2` |
+| `--cookies FILE` | Start with the cookies of a browser: exported JSON or a `cookies.txt`. Each goes only to its own site |
 | `--user-agent TEXT` | Override the user agent, including with `--browser-headers` |
 | `--proxy URL` | `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h` |
 | `--obey-robots` | Do not fetch what the site's `robots.txt` forbids |
 | `--same-origin-redirects` | Stop before following a redirect to another scheme, host or effective port, including for `robots.txt` |
-| `--no-cookies` | Ignore `Set-Cookie` and send no cookies. Cannot be combined with a `Cookie` header |
+| `--no-cookies` | Ignore `Set-Cookie` and send no cookies. Cannot be combined with `--cookie`, `--cookies` or a `Cookie` header |
 | `--allow-private-network` | Allow addresses such as `127.0.0.1` and `192.168.0.1` |
 | `--verbose`, `-v` | Print every request and its status on standard error |
+
+Cookies given with `--cookie` and `--cookies` are kept with the ones that the site sets on the way. When a host
+sets or removes a cookie that you gave with `--cookie`, that counts there. `--cookie` wins over the file, which
+Vein never changes. Cookies can hold your session: anyone with them is signed in as you. Prefer the file for
+those, since other users of the computer can see a command line. In `vein mcp`, use the `browser_set_cookie` tool instead.
 
 Vein exits with 0 on success, 1 on failure or a partial page, and 2 for a command line error.
 HTTP status alone does not determine success. A sign-in page can return 200, for example.
@@ -129,8 +136,8 @@ Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Us
 pages that Vein recognises as a verification and for HTTP errors. Any other page, such as a
 sign-in page that answers 200, is printed as it is. Chrome's connections go through a proxy
 inside the helper, which only allows public addresses on port 443. Chrome cannot follow custom
-network options, including `--obey-robots`, so Vein refuses the two together. Offline `parse`
-never launches Chrome.
+network options, including `--cookies` and `--obey-robots`, so Vein refuses the two together. Offline
+`parse` never launches Chrome.
 
 In Chrome, Vein scrolls to the end of the page before it reads it, so parts that load on
 scrolling are included. This takes about ten seconds at most, or half of the time left if

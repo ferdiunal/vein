@@ -76,13 +76,21 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--timeout SANİYE` | Her şey için tek süre sınırı. Varsayılan 30 |
 | `--browser-headers` | Chrome'un kullanıcı aracısını, istemci ipuçlarını ve gezinme başlıklarını gönderir |
 | `--header "Ad: değer"` | Başlık ekler veya değiştirir. Birden çok kez verilebilir |
+| `--cookie "ad=değer"` | Adresin sitesi için çerez, alt alan adları dahil. Birden çok kez verilebilir, `a=1; b=2` de olur |
+| `--cookies DOSYA` | Tarayıcı çerezleriyle başlar: dışa aktarılmış JSON veya `cookies.txt`. Her çerez yalnızca kendi sitesine gider |
 | `--user-agent METİN` | Kullanıcı aracısını değiştirir; `--browser-headers` ile birlikte de geçerlidir |
 | `--proxy ADRES` | `http`, `https`, `socks4`, `socks4a`, `socks5` veya `socks5h` |
 | `--obey-robots` | Sitenin `robots.txt` dosyasının yasakladığı sayfayı indirmez |
 | `--same-origin-redirects` | Şema, sunucu adı veya etkin port değişiyorsa yönlendirmeyi izlemez. `robots.txt` için de geçerlidir |
-| `--no-cookies` | `Set-Cookie` başlıklarını yok sayar ve çerez göndermez. `Cookie` başlığıyla birlikte kullanılamaz |
+| `--no-cookies` | `Set-Cookie` başlıklarını yok sayar ve çerez göndermez. `--cookie`, `--cookies` veya `Cookie` başlığıyla birlikte kullanılamaz |
 | `--allow-private-network` | `127.0.0.1` ve `192.168.0.1` gibi adreslere izin verir |
 | `--verbose`, `-v` | Her isteği ve durum kodunu standart hataya yazar |
+
+`--cookie` ve `--cookies` ile verilen çerezler, sitenin yolda verdikleriyle birlikte tutulur. Bir sunucu `--cookie` ile
+verdiğiniz çerezi yeniler veya silerse orada onunki geçerli olur. `--cookie` dosyadakinin yerine geçer; Vein dosyayı
+değiştirmez. Çerezlerde oturumunuz olabilir ve onları alan herkes sizin adınıza giriş yapmış olur. Böyle çerezler
+için dosyayı kullanın, çünkü komut satırını bilgisayarın diğer kullanıcıları da görebilir. `vein mcp` içinde bunun
+yerine `browser_set_cookie` aracı vardır.
 
 Vein başarılı olduğunda 0, hata olduğunda veya sayfa eksik geldiğinde 1, komut satırı yanlışsa 2 ile çıkar.
 HTTP durum kodu tek başına başarıyı göstermez; örneğin bir giriş sayfası da 200 döndürebilir. Beklediğiniz
@@ -129,7 +137,7 @@ Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüst
 `--show-browser` kullanın. Pencere, Vein'in doğrulama olarak tanıdığı sayfalarda ve HTTP hatalarında açık
 kalır. 200 ile yanıt veren bir oturum açma sayfası gibi diğer sayfalar olduğu gibi yazdırılır. Chrome'un
 bağlantıları yardımcının içindeki bir vekil sunucudan geçer; o da yalnızca herkese açık adreslere ve 443
-numaralı porta izin verir. Chrome, `--obey-robots` dahil özel ağ seçeneklerini uygulayamaz; bu yüzden Vein
+numaralı porta izin verir. Chrome, `--cookies` ve `--obey-robots` dahil özel ağ seçeneklerini uygulayamaz; bu yüzden Vein
 ikisinin birlikte kullanılmasını reddeder. Çevrimdışı `parse` hiçbir zaman Chrome başlatmaz.
 
 Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böylece kaydırdıkça yüklenen bölümler

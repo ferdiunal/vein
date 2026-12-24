@@ -1,0 +1,203 @@
+/// Cookies that the user brings along: `--cookie` for the site that is asked, and a file with `--cookies`.
+namespace vein
+
+/// A cookie from `--cookie`. Nobody knows whether it was for one host or for the whole site, so each host of the
+/// site gets a copy of its own. Then a host can replace or remove its copy, and no other one.
+priv struct Brought {
+    name: str
+    value: str
+    secure: bool
+    site: str
+    /// `site` is one host, and those below it get nothing.
+    is_exact: bool
+    /// Who had a copy.
+    hosts: Vec<str> = []
+    /// Who set or removed the cookie since, maybe with the same value.
+    owners: Vec<str> = []
+    /// The site set or removed the cookie for all of such a domain.
+    settled: Vec<str> = []
+}
+
+priv fn Brought.is_for(b: Brought, host: str) -> bool { host == b.site || !b.is_exact && is_within(host, b.site) }
+
+/// A trail that starts with the cookies of the command line.
+priv fn begin(o: Options) -> Trail
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { VisitError, std.sys.IoError } {
+    let trail = Trail { jar: net.CookieJar.new()? }
+    let asked: Option<std.url.Url> = try std.url.parse(o.url)
+    let site = if asked is .Some(url) { site_of(url.host) } else { "" }
+    if o.cookie_file is .Some(path) { read_cookies(mut trail.jar, path, site)? }
+    // Any other address fails later, with a better reason.
+    if asked is .Some(url) && (url.scheme == "https" || url.scheme == "http") {
+        for (name, value) in o.cookies { add_for_site(mut trail, url, name, value)? }
+    }
+    trail
+}
+
+priv fn read_cookies(mut jar: net.CookieJar, path: str, site: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { VisitError } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    // Not the path, which is a cookie when the option was mistaken for `--cookie`.
+    let .Some(text) = read else { fail VisitError { message: "cannot read the file of --cookies" } }
+    let others: Vec<(net.CookieInfo, bool)> = []
+    let own: Vec<(net.CookieInfo, bool)> = []
+    let refused = ""
+    let more: u64 = 0
+    for (cookie, host_only) in cookies_in(text) {
+        let entry = (cookie.clone(), host_only)
+        let is_own = is_within(net.canonical_domain(cookie.domain), site)
+        if cookie.value.is_ascii() && cookie.name.is_ascii() {
+            if is_own { own.push(entry) } else { others.push(entry) }
+        } else if is_own {
+            refused = "$refused ${quoted(cookie.name)}"
+        } else {
+            more += 1
+        }
+    }
+    if more > 0 { refused = "$refused $more of other sites" }
+    if refused != "" { std.sys.Stdio.eprintln("vein: left out cookies with a character that cannot be sent:$refused") }
+    // A full jar drops the oldest, so the ones of the site come last.
+    jar.set_cookies_from_cdp_with_scope(others)
+    jar.set_cookies_from_cdp_with_scope(own)
+    if jar.get_all_cookies().is_empty() {
+        fail VisitError { message: "no cookies to use in $path. Either all have expired, or it is neither a cookies.txt nor JSON from a browser" }
+    }
+}
+
+/// The cookie takes the place of those with its name from the file.
+priv fn add_for_site(mut trail: Trail, url: std.url.Url, name: str, value: str)
+    needs { std.sys.Clock } fails { VisitError } {
+    if !value.is_ascii() || !name.is_ascii() { fail VisitError { message: "the cookie $name has a character that cannot be sent" } }
+    let site = site_of(url.host)
+    let is_exact = std.text.ascii_lower_str(name).starts_with("__host-") || net.registrable_domain(url.host) is .None
+    if is_exact { site = url.host.clone() }
+    let brought = Brought { name: name.clone(), value: value.clone(), secure: url.scheme == "https", site, is_exact }
+    for c in trail.jar.get_all_cookies() {
+        if c.name == name && brought.is_for(c.domain) { trail.jar.delete_cookie(c.name, c.domain) }
+    }
+    trail.brought.retain { other => other.name != name }
+    trail.brought.push(brought)
+    lend(mut trail, url.host)
+    if !has_copy(trail, name, value, url.host) { fail VisitError { message: "a browser would refuse the cookie $name" } }
+}
+
+/// Gives `host` its copies before the first request to it.
+priv fn lend(mut trail: Trail, host: str) needs { std.sys.Clock } {
+    for i in 0..trail.brought.len() {
+        let b = trail.brought[i].clone()
+        if !b.is_for(host) || b.hosts.contains(host) { continue }
+        trail.brought[i].hosts.push(host.clone())
+        let is_settled = false
+        for domain in b.settled { if is_within(host, domain) { is_settled = true } }
+        if is_settled { continue }
+        let copy = net.CookieInfo { name: b.name, value: b.value, domain: host.clone(), path: "/", secure: b.secure, http_only: false }
+        trail.jar.set_cookies_from_cdp_with_scope([(copy, true)])
+    }
+}
+
+/// Keeps what the site sets. The jar does the rest when that is for one host, or for one path.
+priv fn keep_cookie(mut trail: Trail, set_cookie: str, url: std.url.Url) needs { std.sys.Clock } {
+    let .Some(change) = trail.jar.take_set_cookie(set_cookie, url) else { return }
+    if change.path != "/" { return }
+    for i in 0..trail.brought.len() {
+        let b = trail.brought[i].clone()
+        if b.name != change.name { continue }
+        trail.brought[i].owners.push(change.domain.clone())
+        if change.host_only { continue }
+        trail.brought[i].settled.push(change.domain.clone())
+        for host in b.hosts {
+            if host != change.domain && is_within(host, change.domain) && !b.owners.contains(host) {
+                trail.jar.delete_cookies_filtered(b.name, host, .Some("/"))
+            }
+        }
+    }
+}
+
+priv fn has_copy(trail: Trail, name: str, value: str, host: str) -> bool needs { std.sys.Clock } {
+    let domain = net.canonical_domain(host)
+    for c in trail.jar.get_all_cookies() {
+        if c.name == name && c.value == value && c.domain == domain && c.path == "/" { return true }
+    }
+    false
+}
+
+/// What somebody registered, such as `example.co.uk`, or the host itself when it is an address or a suffix.
+priv fn site_of(host: str) -> str {
+    if net.registrable_domain(host) is .Some(site) { return site.to_owned() }
+    host.clone()
+}
+
+priv fn is_within(host: str, site: str) -> bool { host == site || host.ends_with(".$site") }
+
+/// The cookies of a file and whether only their very host gets them. Browsers and their add-ons write JSON, as
+/// a list or under `cookies`, or the older cookies.txt.
+priv fn cookies_in(file: str) -> Vec<(net.CookieInfo, bool)> {
+    let found: Vec<(net.CookieInfo, bool)> = []
+    let text: str = if file.starts_with("\u{feff}") { file["\u{feff}".len()..].clone() } else { file.clone() }
+    if (try std.json.Value.parse(text)) is .Ok(all) {
+        let list = all.clone()
+        if all.get_view("cookies") is .Some(inner) { list = inner.to_owned() }
+        if !list.is_array() { return found }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(one) && one.is_object() { found.push(cookie_of(one)) }
+        }
+        return found
+    }
+    for line in text.lines() {
+        // The mark for a cookie that scripts cannot read looks like a comment.
+        let is_http_only = line.starts_with("#HttpOnly_")
+        if line.starts_with("#") && !is_http_only { continue }
+        let parts: Vec<str> = []
+        for part in line.split("\t") { parts.push(part.clone()) }
+        // Editors cut the last tab when the value is empty.
+        if parts.len() == 6 { parts.push("") }
+        if parts.len() != 7 { continue }
+        let cookie = net.CookieInfo {
+            name: parts[5].clone(), value: parts[6].trim_end().clone(), domain: parts[0].replace("#HttpOnly_", ""), path: parts[2].clone()
+            secure: parts[3].eq_ignore_ascii_case("true"), http_only: is_http_only, expires: until(parts[4])
+        }
+        found.push((cookie, !parts[1].eq_ignore_ascii_case("true")))
+    }
+    found
+}
+
+priv fn cookie_of(one: std.json.Value) -> (net.CookieInfo, bool) {
+    let is_secure = is_true(one, "secure")
+    let expires = ""
+    for key in ["expires", "expirationDate", "expiry"] { if expires == "" { expires = told(one, key) } }
+    let cookie = net.CookieInfo {
+        name: told(one, "name"), value: told(one, "value"), domain: told(one, "domain"), path: told(one, "path")
+        secure: is_secure, http_only: is_true(one, "httpOnly")
+        same_site: match std.text.ascii_lower_str(told(one, "sameSite")) {
+            "strict" => "Strict"
+            "none" | "no_restriction" => if is_secure { "None" } else { "" }
+            _ => ""
+        }
+        expires: until(expires)
+    }
+    // Add-ons say it. For browsers, a dot in front says that subdomains get the cookie too.
+    let host_only = if told(one, "hostOnly") != "" { is_true(one, "hostOnly") } else { !cookie.domain.starts_with(".") }
+    (cookie, host_only)
+}
+
+/// The text, number, `true` or `false` under `key`.
+priv fn told(one: std.json.Value, key: str) -> str {
+    let .Some(v) = one.get_view(key) else { return "" }
+    if v.is_number() { return v.encode() }
+    if v.as_str() is .Some(text) { return text.clone() }
+    let raw = v.encode()
+    if raw == "true" || raw == "false" { raw } else { "" }
+}
+
+priv fn is_true(one: std.json.Value, key: str) -> bool {
+    let text = told(one, key)
+    text.eq_ignore_ascii_case("true") || text == "1"
+}
+
+/// Seconds since 1970, maybe with a fraction. Zero, less or nothing is a cookie for the session.
+priv fn until(text: str) -> Option<i64> {
+    let seconds = std.num.parse_f64(text) ?? 0.0
+    if seconds >= 1.0 && seconds <= 253_402_300_799.0 { .Some(seconds.to_u64().to_i64()) } else { .None }
+}
