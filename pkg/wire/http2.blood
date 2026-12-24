@@ -31,6 +31,11 @@ priv linear struct Session {
     deaf: bool
     /// It is of no use any more, because of an error or because the server closed it.
     dead: bool
+    /// When something last came from the server.
+    read_at: u64
+    /// A request was given up although nothing had come since it went out, at this time. The way to the server
+    /// may be cut, and nobody would say so.
+    silent_since: Option<u64>
     /// When the last request left.
     since: u64
 }
@@ -42,8 +47,11 @@ priv struct Mail {
     waiting: bool
     /// The number of its stream, or 0 while the server takes no more requests at once.
     stream: u32
-    /// The connection had already given an answer when this request went out.
-    reused: bool
+    /// It may go out a second time if this connection, which had already given an answer, closes without one.
+    /// Chrome does that for every method, Firefox never does. An order placed twice is worse than an error.
+    may_repeat: bool
+    /// When it went out.
+    sent_at: u64
     /// Something came for this request.
     heard: bool
     head: Option<Head>
@@ -62,6 +70,11 @@ priv const STREAM_WINDOW: u32 = 1_048_576
 /// How often one turn at the socket reads or writes before it looks at the clock.
 priv const TURN_STEPS: u64 = 8
 priv const FRAME: u64 = 16_384
+
+/// Asks the server for a sign of life. The engine takes no notice of the answer, but [[take_turn]] does.
+priv const PING_FRAME: [u8; 17] = [0, 0, 8, 6, 0, 0, 0, 0, 0, 'v', 'e', 'i', 'n', 'p', 'i', 'n', 'g']
+/// How long a connection may leave a [[PING_FRAME]] unanswered before new requests go elsewhere.
+priv const MAX_SILENCE: u64 = 1_000_000_000
 
 /// What a request waits for.
 priv enum Want {
@@ -86,14 +99,14 @@ priv fn new_session(move conn: Conn) -> Session needs { Native, std.sys.Clock } 
         max_header_list: MAX_HEAD_BYTES, max_header_fields: MAX_HEAD_FIELDS, initial_stream_window: STREAM_WINDOW,
         // The engine gives this credit back as soon as something arrives. So a body that nobody reads uses
         // up the credit of its own stream, and not that of the others.
-        connection_window: 16_777_216, ..h2.H2Config.streaming(),
+        connection_window: 16_777_216, loose_answers: true, ..h2.H2Config.streaming(),
     }
     let out = std.bytes.Bytes.new()
     // The engine sorts streams by a keyed hash. We number them ourselves, so nobody can make them collide.
     let engine = h2.H2Conn.open(.Client, config, mut out)
     let s = Session {
         conn, engine, mail: [], seats: 0, driver: 0, proven: false, replies: 0, deaf: false, dead: false,
-        since: std.sys.Clock.now(),
+        read_at: std.sys.Clock.now(), silent_since: .None, since: std.sys.Clock.now(),
     }
     emit(mut s, out)
     s
@@ -114,8 +127,11 @@ priv fn start_http2(move session: Shared<Mutex<Session>>, move bell: std.os.Fd, 
     let seat = session.with_mutex { mut s =>
         s.seats += 1
         s.mail.push(Mail {
-            seat: s.seats, bell: raw, waiting: false, stream: 0, reused: false, heard: false, head: .None, data: [],
-            ended: false, failure: .None, upload: req.body.clone(), queued: 0,
+            seat: s.seats, bell: raw, waiting: false, stream: 0, may_repeat: is_repeatable(req), sent_at: 0, heard: false,
+            head: .None, data: [], ended: false,
+            // The connection may have closed since somebody looked.
+            failure: if s.dead { .Some(never_sent("the server closed the connection")) } else { .None },
+            upload: req.body.clone(), queued: 0,
         })
         s.seats
     }
@@ -165,10 +181,15 @@ priv fn close_http2(move x: Http2, mut w: Waiter) needs { Services } {
     session.with_mutex { mut s =>
         let i = place(s, seat)
         let stream = s.mail[i].stream
+        let sent_at = s.mail[i].sent_at
         let over = s.mail[i].ended && s.mail[i].queued == s.mail[i].upload.len()
         s.mail.retain { m => m.seat != seat }
         if stream != 0 && !over && !s.dead {
             let out = std.bytes.Bytes.new()
+            if s.read_at <= sent_at {
+                if s.silent_since is .None { out.push_bytes(PING_FRAME) }
+                s.silent_since = .Some(std.num.min(s.silent_since ?? sent_at, sent_at))
+            }
             s.engine.cancel(stream, mut out)
             emit(mut s, out)
             deliver_output(mut s)
@@ -216,10 +237,12 @@ priv fn work(x: Http2, want: Want, mut w: Waiter) needs { Services } fails { Err
     }
 }
 
-priv fn look(mut s: Session, seat: u64, want: Want) -> Step needs { std.sys.Net, Native } {
+priv fn look(mut s: Session, seat: u64, want: Want) -> Step needs { std.sys.Net, Native, std.sys.Clock } {
     let i = place(s, seat)
     s.mail[i].waiting = false
     if outcome_of(mut s, i, want) is .Some(step) { return step.clone() }
+    // Everybody on it has heard why by now. Waiting for its socket would never end.
+    if s.dead { return .Failed { error: protocol("the connection closed before the whole answer came") } }
     if s.driver == 0 { s.driver = seat }
     if s.driver != seat {
         s.mail[i].waiting = true
@@ -231,7 +254,7 @@ priv fn look(mut s: Session, seat: u64, want: Want) -> Step needs { std.sys.Net,
 }
 
 /// How the wait ends, or `None` if it goes on.
-priv fn outcome_of(mut s: Session, i: u64, want: Want) -> Option<Step> needs { std.sys.Net, Native } {
+priv fn outcome_of(mut s: Session, i: u64, want: Want) -> Option<Step> needs { std.sys.Net, Native, std.sys.Clock } {
     let there = match want {
         .Slot { fields } => {
             if s.mail[i].stream == 0 && s.mail[i].failure is .None { take_slot(mut s, i, fields) }
@@ -256,12 +279,13 @@ priv fn leave(mut s: Session, seat: u64) needs { Native } {
 }
 
 /// Sends the request if the server takes one more.
-priv fn take_slot(mut s: Session, i: u64, fields: Vec<h2.H2Field>) needs { std.sys.Net, Native } {
+priv fn take_slot(mut s: Session, i: u64, fields: Vec<h2.H2Field>) needs { std.sys.Net, Native, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
     match try s.engine.open_stream(fields.clone(), s.mail[i].upload.is_empty(), mut out) {
         .Ok(stream) => {
             s.mail[i].stream = stream
-            s.mail[i].reused = s.proven
+            s.mail[i].may_repeat = s.mail[i].may_repeat && s.proven
+            s.mail[i].sent_at = std.sys.Clock.now()
             emit(mut s, out)
             if send_uploads(mut s) || !s.conn.out.is_empty() { ring_driver(s) }
             ring_for_slot(s)
@@ -277,16 +301,21 @@ priv fn take_slot(mut s: Session, i: u64, fields: Vec<h2.H2Field>) needs { std.s
 }
 
 /// One turn at the socket for everybody. True when there may be more to do at once.
-priv fn take_turn(mut s: Session) -> bool needs { std.sys.Net, Native } {
+priv fn take_turn(mut s: Session) -> bool needs { std.sys.Net, Native, std.sys.Clock } {
     if s.dead { return false }
     let more = send_uploads(mut s)
     for _ in 0..TURN_STEPS {
-        match try pull(mut s.conn) {
+        let pulled = try pull(mut s.conn)
+        if pulled is .Ok(.Data | .Busy) {
+            s.read_at = std.sys.Clock.now()
+            s.silent_since = .None
+        }
+        match pulled {
             .Ok(.Data) => take_frames(mut s)
             .Ok(.Busy) => {}
             // What came may have given new credit, or asked for a reply.
             .Ok(.Blocked) => return send_uploads(mut s) || more
-            .Ok(.Closed) => lose(mut s, error(.Reset, "the server closed the connection without an answer"))
+            .Ok(.Closed) => lose(mut s, error(.Reset, UNANSWERED))
             .Err(e) => lose(mut s, e)
         }
         if s.dead { return false }
@@ -424,13 +453,23 @@ priv fn head_of_fields(fields: Vec<h2.H2Field>) -> Head {
     for f in fields {
         if f.named(":status") {
             status = h2.parse_status_bytes(f.value.view_of()) ?? 0
-        } else {
+        } else if !is_about_connection(f.name.view_of()) {
             // HTTP/1.1 has no blanks around a value either.
             push_field(mut headers, std.text.from_utf8_lossy(f.name.view_of()), std.bytes.trim_ascii(f.value.view_of()).to_vec())
         }
     }
     Head { status, old: false, headers, sloppy: false }
 }
+
+/// Headers that some servers pass on from HTTP/1.1. They mean nothing here.
+priv fn is_about_connection(name: [u8]) -> bool {
+    for one in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+        if std.bytes.eq(name, std.bytes.of_str(one)) { return true }
+    }
+    false
+}
+
+priv const UNANSWERED: str = "the server closed the connection without an answer"
 
 /// The connection is over for everybody whose answer has not ended.
 priv fn lose(mut s: Session, why: Error) needs { Native } {
@@ -443,7 +482,8 @@ priv fn lose(mut s: Session, why: Error) needs { Native } {
         } else if m.heard {
             fail_mail(mut m, protocol("the connection closed before the whole answer came"))
         } else {
-            fail_mail(mut m, Error { resend: if m.reused { .Once } else { .No }, ..why.clone() })
+            // Whether its last words arrive before the end is a matter of luck, so they do not count.
+            fail_mail(mut m, Error { resend: if m.may_repeat { .Once } else { .No }, ..error(.Reset, UNANSWERED) })
         }
     }
 }

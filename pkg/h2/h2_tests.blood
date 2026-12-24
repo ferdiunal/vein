@@ -531,23 +531,11 @@ priv fn h2_incoming_response(status: str, length: Option<str>) -> Option<H2Error
     try { let _ = client.receive(b.view_of(), mut at, mut a)?; Option.None } catch { err => Option.Some(err) }
 }
 
-test "HTTP/2 incoming 204 with any and 205 only with a zero content-length" {
-    assert h2_incoming_response("204", .Some("0"))? is .None
-    assert h2_incoming_response("204", .Some("10"))? is .None
+test "HTTP/2 incoming 204 never and 205 only with a zero content-length" {
+    assert h2_incoming_response("204", .Some("0"))? == .Some(h2_error(1, .Protocol))
+    assert h2_incoming_response("204", .Some("10"))? == .Some(h2_error(1, .Protocol))
     assert h2_incoming_response("205", .Some("5"))? == .Some(h2_error(1, .Protocol))
     assert h2_incoming_response("205", .Some("0"))? is .None
-}
-
-test "HTTP/2 a blank around a value is accepted in an answer and refused in a request" {
-    for value in [" x", "x ", "\tx \t", " "] {
-        let fields = [H2Field.new(":status", "200"), H2Field.new("x-note", value)].to_vec()
-        assert (try h2_meta(1, fields, .Response(false), 10_000, 100)) is .Ok(_)
-        let asked = h2_get().headers
-        asked.push(H2Field.new("x-note", value))
-        assert (try h2_meta(1, asked, .Request, 10_000, 100)) is .Err(e) && e.code is .Protocol
-    }
-    let bad = [H2Field.new(":status", "200"), H2Field.new("x-note", "a\nb")].to_vec()
-    assert (try h2_meta(1, bad, .Response(false), 10_000, 100)) is .Err(e) && e.code is .Protocol
 }
 
 test "HTTP/2 a rapid reset burst is refused with EnhanceYourCalm" {

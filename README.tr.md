@@ -102,7 +102,7 @@ içeriğin geldiğinden emin olmak için `--require` kullanın.
 | Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
 | Çerezler, `robots.txt`, yönlendirmeler | Tamam |
 | TLS 1.2 ve 1.3 üzerinden HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
-| HTTP/2 | Protokol hazır, TLS'e henüz bağlanmadı |
+| TLS üzerinden HTTP/2 | Tamam. 0.2.0'dan sonraki sürümle gelecek |
 | JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
 | Chrome DevTools Protokolü, ekran görüntüsü, sayfa düzeni | Planlandı |
 

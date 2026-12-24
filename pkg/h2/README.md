@@ -11,8 +11,10 @@ Changed here:
 
 - `compat.blood` holds the few helpers that the files shared with the HTTP/1.1 half.
 - A request path may hold everything a parsed URL can, such as `|` and `%zz`. Browsers send those.
-- An answer may have blanks around a header value, and a 204 may have a `Content-Length`. The RFC forbids
-  both, but curl and Node take them.
+- `H2Config.loose_answers` reads answers as browsers do: headers of HTTP/1.1, blanks around a value, a
+  `content-length` that is wrong, and up to 100 hints do not cost the page. It is off by default.
+- The ids of 512 closed streams are remembered, not 128, because a page can give up many requests at once.
+- Credit that a peer gives back for bytes that went out does not count towards the limit on idle frames.
 - `H2Message.request` is gone. A browser builds its fields itself, in its own order.
 
 To update, copy the same files from a newer release and make the same changes.

@@ -72,23 +72,36 @@ test "what must not be repeated is sent once" {
     }
 }
 
-test "a request that met a closing connection goes out once more, whatever its method" {
+test "a request that met a closing connection goes out once more if that does no harm" {
     provide { Rig } {
-        for method in ["POST", "GET", "DELETE", "PATCH"] {
+        for method in ["GET", "HEAD", "OPTIONS"] {
             let s = set_stage(Config {})?
             defer strike(move s)
             let base = std.url.parse(url(s, "/"))?
             let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Hear], [.Hear, .Say { text: HELLO }]]) {
                 assert outcome(s.client, Request.new("GET", base)).0 == 200
                 let req = Request.new(method, base)
-                req.body = std.bytes.of_str("again")
                 req.retry = false
                 let start = std.sys.Clock.now()
                 let (status, tries, body, problem) = outcome(s.client, req)
-                assert told(problem) == "fine" && status == 200 && body == "hello" && tries == 1
-                assert elapsed_ms(start) < 100
+                assert told(problem) == "fine" && status == 200 && body == if method == "HEAD" { "" } else { "hello" }
+                assert tries == 1 && elapsed_ms(start) < 100
             }
-            assert heard.len() == 5 && heard[1].starts_with("$method / ") && heard[1].ends_with("again") && heard[1] == heard[3]
+            assert heard.len() == 5 && heard[1].starts_with("$method / ") && heard[1] == heard[3]
+        }
+        // The server may have acted on these before it closed, and nobody wants the same order twice.
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let s = set_stage(Config {})?
+            defer strike(move s)
+            let base = std.url.parse(url(s, "/"))?
+            let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Hear], [.Hear, .Say { text: HELLO }]]) {
+                assert outcome(s.client, Request.new("GET", base)).0 == 200
+                let req = Request.new(method, base)
+                req.body = std.bytes.of_str("order")
+                assert told(outcome(s.client, req).3) == "ErrorKind.Reset: the server closed the connection without an answer"
+                assert outcome(s.client, Request.new("GET", base)).0 == 200
+            }
+            assert heard.len() == 5 && heard[1].starts_with("$method / ") && heard[3].starts_with("GET / ")
         }
     }
 }
@@ -98,7 +111,7 @@ test "it goes out once more, not twice, and not after a first byte" {
         for (second, want) in [("", "ErrorKind.Reset: the server closed the connection without an answer"), ("H", "ErrorKind.Protocol: the connection closed before the headers ended")] {
             let s = set_stage(Config {})?
             defer strike(move s)
-            let req = Request.new("POST", std.url.parse(url(s, "/"))?)
+            let req = Request { retry: false, ..get(url(s, "/"))? }
             let script: Vec<Vec<Act>> = [[.Hear, .Say { text: HELLO }, .Hear, .Say { text: second.clone() }], [.Hear], [.Hear, .Say { text: HELLO }]]
             if !second.is_empty() { script.truncate(1) }
             let heard = against(s.listener, script) {

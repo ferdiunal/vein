@@ -30,6 +30,8 @@ pub struct Stream {
     priv len: u64
     priv last: bool
     priv tables: BlockTables
+    /// How much input there has to be before the tables are worth another try.
+    priv retry_at: u64
     priv st: ChunkState
     /// Kept until the output from before it is handed over.
     priv failure: Option<Error>
@@ -57,7 +59,7 @@ pub fn Stream.new() -> Stream {
     }
     let st = chunk_state_new(d, tables.mb, 0)
     Stream {
-        phase: .Window, d, input: [], made: [], len: 0, last: false, tables: move tables, st, failure: .None,
+        phase: .Window, d, input: [], made: [], len: 0, last: false, tables: move tables, retry_at: 0, st, failure: .None,
         sc: huff_scratch_new(), pool: std.buf.new<u16>(), cmd_pool: std.buf.new<u64>(), lit_cache: std.buf.new<u16>(),
         ctx_cache: std.buf.new<u32>(),
     }
@@ -84,10 +86,21 @@ pub fn Stream.step(mut s: Stream, mut out: Vec<u8>) -> Progress fails { Error } 
     if s.failure is .Some(e) { fail e }
     let start = s.made.len()
     let bits = s.d.bits
+    let in_tables = s.phase is .Tables
+    if in_tables && s.d.streams && s.input.len() - bits.at < s.retry_at { return .Hungry }
     let progress = match try step_phase(mut s) {
         .Ok(p) => p
         // Only the commands take back what they began by themselves.
-        .Err(.Truncated) if s.d.streams => { s.d.bits = bits; Progress.Hungry }
+        .Err(.Truncated) if s.d.streams => {
+            s.d.bits = bits
+            // The tables are read from their start each time. If that happened for every byte that arrives, long
+            // ones would take quadratic time.
+            if in_tables {
+                let have = s.input.len() - bits.at
+                s.retry_at = have + if have < 4096 { 1 } else { have / 8 }
+            }
+            Progress.Hungry
+        }
         .Err(e) => {
             s.failure = .Some(e)
             Progress.More
@@ -143,6 +156,7 @@ priv fn step_header(mut s: Stream) fails { Error } {
             s.len = mlen
             s.last = islast
             s.phase = .Tables
+            s.retry_at = 0
         }
         .Uncompressed { mlen } => {
             align_checked(s.input, mut s.d.bits)?

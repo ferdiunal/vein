@@ -45,6 +45,21 @@ int main(void) {
   vwire_lookup_end(b);
   vwire_lookup_end(c);
 
+  // Names that nobody waits for any more do not hold up a new one.
+  settles(&running, 0);
+  uint64_t slow[MAX_WANTED];
+  for (int i = 0; i < MAX_WANTED; i++) { char name[16]; snprintf(name, sizeof name, "slow%d", i); slow[i] = start(name); }
+  check(settles(&running, MAX_WANTED), "as many run as are wanted");
+  uint64_t fresh = start("fresh");
+  usleep(20000);
+  check(running == MAX_WANTED, "one more has to wait");
+  vwire_lookup_end(slow[0]);
+  check(settles(&running, MAX_WANTED + 1), "it goes on once another one is given up");
+  for (int i = 1; i < MAX_WANTED; i++) vwire_lookup_end(slow[i]);
+  answers = MAX_WANTED + 1;
+  check(answered(fresh, 4000), "it is answered");
+  vwire_lookup_end(fresh);
+
   // Nobody answers, and the requests give up and come back.
   settles(&running, 0);
   asked = 0;
@@ -52,16 +67,18 @@ int main(void) {
     uint64_t all[300];
     char name[16];
     for (int i = 0; i < 300; i++) { snprintf(name, sizeof name, "host%d", i); all[i] = start(name); check(all[i] != 0, "a place in the line"); }
-    check(settles(&running, MAX_THREADS), "all threads are busy");
+    for (int i = 0; i < 4000 && running < MAX_WANTED; i++) usleep(500);
+    check(running >= MAX_WANTED, "as many run as are wanted, or more");
     for (int i = 0; i < 300; i++) vwire_lookup_end(all[i]);
   }
-  check(asked == MAX_THREADS, "only as many lookups as threads were started, and those are shared by later rounds");
+  usleep(20000);
+  check(asked == running && asked <= MAX_THREADS, "later rounds share the lookups that still run");
   uint64_t late = start("late");
-  answers = MAX_THREADS + 1;
+  answers = 10 * MAX_THREADS;
   check(answered(late, 4000), "one that waits in line gets its turn");
   vwire_lookup_end(late);
-  check(most == MAX_THREADS, "there are never more threads than allowed");
+  check(most <= MAX_THREADS, "there are never more threads than allowed");
   for (int i = 0; i < 4000 && threads_now() > 0; i++) usleep(500);
-  check(threads_now() == 0 && open_lookups == NULL && asked == MAX_THREADS + 1, "nothing is left over");
+  check(threads_now() == 0 && open_lookups == NULL && abandoned == 0, "nothing is left over");
   return failures > 0;
 }

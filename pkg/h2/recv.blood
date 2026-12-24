@@ -920,12 +920,18 @@ priv fn h2_decline(mut c: H2Conn, slot: u64, status: u16, end: bool, mut out: st
     h2_drop(mut c, slot)
 }
 
+priv fn reads_loosely(c: H2Conn) -> bool { c.cfg.loose_answers && c.role is .Client }
+
 priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field>, mut out: std.bytes.Bytes, mut made_progress: bool) -> Option<H2RecvEvent> fails { H2Error } {
     let id = c.streams[slot].id
     if c.streams[slot].incoming is .Complete { fail h2_error(id, .StreamClosed) }
     if c.streams[slot].incoming is .Body {
         if !end || c.streams[slot].meta.no_content { fail h2_error(id, .Protocol) }
-        let _ = h2_meta(id, fields, .Trailers, c.cfg.max_header_list, c.cfg.max_header_fields)?
+        if reads_loosely(c) {
+            let _ = h2_loose_meta(id, fields, false, true, c.cfg.max_header_list, c.cfg.max_header_fields)?
+        } else {
+            let _ = h2_meta(id, fields, .Trailers, c.cfg.max_header_list, c.cfg.max_header_fields)?
+        }
         if c.cfg.mode is .Streaming {
             h2_check_length(id, c.streams[slot].meta, c.streams[slot].recv_body, true)?
             c.streams[slot].incoming = .Complete
@@ -937,10 +943,14 @@ priv fn h2_section(mut c: H2Conn, slot: u64, end: bool, move fields: Vec<H2Field
     }
     let server = c.role is .Server
     let kind: H2Section = if server { .Request } else { .Response(c.streams[slot].meta.head_only) }
-    let meta = h2_meta(id, fields, kind, c.cfg.max_header_list, c.cfg.max_header_fields)?
+    let meta = if reads_loosely(c) {
+        h2_loose_meta(id, fields, c.streams[slot].meta.head_only, false, c.cfg.max_header_list, c.cfg.max_header_fields)?
+    } else {
+        h2_meta(id, fields, kind, c.cfg.max_header_list, c.cfg.max_header_fields)?
+    }
     if !server && meta.status < 200 {
         if end { fail h2_error(id, .Protocol) }
-        if c.streams[slot].interim >= FETCH_MAX_INTERIM { fail h2_error(id, .EnhanceYourCalm) }
+        if c.streams[slot].interim >= (if reads_loosely(c) { LOOSE_MAX_INTERIM } else { FETCH_MAX_INTERIM }) { fail h2_error(id, .EnhanceYourCalm) }
         c.streams[slot].interim += 1
         return .Some(H2RecvEvent.Informational { stream: id, headers: fields })
     }

@@ -3,7 +3,8 @@
 // getaddrinfo cannot be interrupted and may block for longer than a request is allowed to take, so it runs on
 // threads of its own. A lookup that nobody waits for any more still keeps its thread until the system answers.
 // With a name server that does not answer, every request would leave one behind. So requests for the same
-// name share one lookup, and there are never more than MAX_THREADS threads. The next lookups wait in line.
+// name share one lookup, and at most MAX_WANTED run for somebody. The next ones wait in line. Those that nobody
+// waits for do not count, so that slow names cannot hold up the others, until there are MAX_THREADS in all.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -18,8 +19,8 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-// As many as Chrome has.
-enum { MAX_THREADS = 64 };
+// Chrome runs 64 at once.
+enum { MAX_WANTED = 64, MAX_THREADS = 256 };
 
 // An event that stays raised. Returns -1 when the process is out of descriptors.
 int32_t vwire_event_new(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
@@ -37,12 +38,14 @@ struct lookup {
   char host[];
 };
 
-// Guards the list, the number of threads, and `next`, `state` and `users` of every lookup. The answer in a
+// Guards the list, the numbers of threads, and `next`, `state` and `users` of every lookup. The answer in a
 // lookup does not change once its state is DONE.
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 // Those without an answer, the oldest first.
 static struct lookup *open_lookups;
 static int threads;
+// How many of them work for nobody.
+static int abandoned;
 
 static struct lookup *lookup_of(uint64_t raw) { return (struct lookup *)(uintptr_t)raw; }
 
@@ -79,6 +82,7 @@ static void *run(void *unused) {
     if (l->users > 0) {
       vwire_event_raise(l->done);
     } else {
+      abandoned--;
       dispose(l);
     }
   }
@@ -97,6 +101,11 @@ static bool start_thread(void) {
   return started;
 }
 
+// Puts one more thread to work if a lookup waits for one.
+static void hire(void) {
+  if (next_waiting() && threads - abandoned < MAX_WANTED && threads < MAX_THREADS && start_thread()) threads++;
+}
+
 // Adds a lookup to the end of the line. NULL when there is no memory, descriptor or thread for it.
 static struct lookup *add_lookup(const uint8_t *host, size_t len) {
   struct lookup *l = calloc(1, sizeof *l + len + 1);
@@ -110,7 +119,7 @@ static struct lookup *add_lookup(const uint8_t *host, size_t len) {
   struct lookup **end = &open_lookups;
   while (*end) end = &(*end)->next;
   *end = l;
-  if (threads < MAX_THREADS && start_thread()) threads++;
+  hire();
   // Any thread that runs will come to it in the end.
   if (threads > 0) return l;
   *end = NULL;
@@ -125,7 +134,7 @@ uint64_t vwire_lookup_start(const uint8_t *host, size_t len) {
   struct lookup *l = open_lookups;
   while (l && !(strlen(l->host) == len && memcmp(l->host, host, len) == 0)) l = l->next;
   if (!l) l = add_lookup(host, len);
-  if (l) l->users++;
+  if (l && l->users++ == 0 && l->state == RUNNING) abandoned--;
   pthread_mutex_unlock(&lock);
   return (uint64_t)(uintptr_t)l;
 }
@@ -178,6 +187,10 @@ void vwire_lookup_end(uint64_t raw) {
   pthread_mutex_lock(&lock);
   bool last = --l->users == 0 && l->state != RUNNING;
   if (last && l->state == WAITING) unlink_lookup(l);
+  if (l->users == 0 && l->state == RUNNING) {
+    abandoned++;
+    hire();
+  }
   pthread_mutex_unlock(&lock);
   if (last) dispose(l);
 }

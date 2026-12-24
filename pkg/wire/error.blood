@@ -38,11 +38,12 @@ pub struct Error {
     priv resend: Resend = .No
 }
 
-/// Whether the request may go out again whatever its method.
+/// Whether the request may go out again at once, even if the caller wants no retries.
 @derive(Copy, Eq)
 priv enum Resend {
     No
-    /// The server cannot have acted on it, or the connection was an old one that it was just closing.
+    /// The server cannot have acted on it. Or it may have, on an old connection that it was just closing, but
+    /// doing it twice does no harm.
     Once
     /// The same, but the server wants to hear it in HTTP/1.1.
     OverHttp1

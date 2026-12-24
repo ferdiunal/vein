@@ -128,3 +128,91 @@ test "a damaged stream never gives more than a whole decoder would, and always e
         }
     }
 }
+
+/// Writes numbers of a few bits each, the lowest bit first.
+priv struct BitWriter { out: Vec<u8>, held: u64, n: u64 }
+
+priv fn BitWriter.put(mut w: BitWriter, v: u64, n: u64) {
+    w.held |= v << w.n
+    w.n += n
+    while w.n >= 8 {
+        w.out.push((w.held & 255).to_u8())
+        w.held >>= 8
+        w.n -= 8
+    }
+}
+
+/// Writes a prefix code in which each of `size` symbols has a length of k or k + 1.
+priv fn BitWriter.full_code(mut w: BitWriter, size: u64) {
+    let k: u64 = 0
+    while (2u64 << k) <= size { k += 1 }
+    let short = (2u64 << k) - size
+    let mixed = short < size
+    w.put(0, 2)
+    // First the code for the lengths. It is over once it is complete.
+    let space: u64 = 32
+    for symbol in [1u64, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if space == 0 { break }
+        if symbol == k || (mixed && symbol == k + 1) {
+            w.put(7, 4)
+            space -= 16
+        } else {
+            w.put(0, 2)
+        }
+    }
+    if mixed { for i in 0..size { w.put(if i < short { 0 } else { 1 }, 1) } }
+}
+
+/// A stream of one meta-block with 256 block types and 256 codes of each kind: the longest header there is,
+/// more or less. The C library accepts it.
+priv fn longest_tables() -> Vec<u8> {
+    let w = BitWriter { out: [], held: 0, n: 0 }
+    w.put(0, 1)
+    w.put(0, 1)
+    w.put(0, 2)
+    w.put(0, 16)
+    w.put(0, 1)
+    for _ in 0u64..3 {
+        w.put(2047, 11)
+        w.full_code(258)
+        w.full_code(26)
+        w.put(0, 6)
+    }
+    w.put(63, 6)
+    for _ in 0u64..256 { w.put(0, 2) }
+    for contexts in [64u64, 4] {
+        w.put(2047, 11)
+        w.put(0, 1)
+        w.full_code(256)
+        for _ in 0..contexts * 256 { w.put(0, 8) }
+        w.put(0, 1)
+    }
+    for size in [256u64, 704, 520] { for _ in 0u64..256 { w.full_code(size) } }
+    w.put(0, 8)
+    w.put(0, 8)
+    w.out.clone()
+}
+
+test "long tables that arrive byte by byte are not read again for every byte" {
+    let packed = longest_tables()
+    assert packed.len() > 59_000
+    let start = packed.len() - 2000
+    let s = Stream.new()
+    let out: Vec<u8> = []
+    s.feed(packed.view_of()[..start])
+    let tries: u64 = 0
+    let at = start
+    while !(s.phase is .Commands) && at < packed.len() {
+        // The next limit moves whenever the tables were tried.
+        let limit = s.retry_at
+        while s.step(mut out)? is .More {}
+        if s.retry_at != limit { tries += 1 }
+        s.feed(packed.view_of()[at..at + 1])
+        at += 1
+    }
+    assert tries == 1
+    // The end of the input is a reason to try, however little came since.
+    s.finish()
+    while s.phase is .Tables { assert s.step(mut out)? is .More }
+    assert s.phase is .Commands
+}

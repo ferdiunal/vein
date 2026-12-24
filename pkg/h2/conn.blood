@@ -17,7 +17,8 @@ priv const H2_MAX_IDLE_FRAMES: u64 = 512
 /// rapid-reset burst.
 priv const H2_MAX_RESETS: u64 = 128
 /// How many recently reset or closed stream IDs are remembered for in-flight frame tolerance.
-priv const H2_STREAM_MEMORY: u64 = 128
+/// It has to be a power of two, and larger than the number of streams that can be given up at once.
+priv const H2_STREAM_MEMORY: u64 = 512
 
 /// RFC 9113 §6. Other type codes belong to extensions and have no built-in semantics.
 @derive(Copy, Eq, Show)
@@ -123,6 +124,8 @@ pub struct H2Config {
     /// Connection receive window. Above 65,535 an opening stream-0 WINDOW_UPDATE carries the
     /// difference. Ordinary default 65,535 keeps the old wire bytes.
     pub connection_window: u32 = 65_535,
+    /// For a client: accept answers with headers of HTTP/1.1 or a wrong content-length, as browsers do.
+    pub loose_answers: bool = false,
 }
 
 /// Streaming preset: 4 MiB + 64 KiB stream window, 16 MiB connection window. The outbound
@@ -304,6 +307,10 @@ pub struct H2Conn {
     priv queued_send_total: u64 = 0,
     priv recv_buffered_total: u64 = 0,
     priv send_cursor: u64 = 0,
+    /// All the credit that the peer ever gave the connection, without what it starts with.
+    priv credit_total: i64 = 0,
+    /// Credit for bytes that really went out, of streams and the connection, that counted as progress.
+    priv credit_returned: i64 = 0,
     /// Set when send_window is raised outside a flushing path (e.g. h2_refund_conn_credit).
     priv pending_flush: bool = false,
     priv last_request: u32 = 0,
@@ -955,8 +962,16 @@ priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut
         fail h2_error(0, .Protocol)
     }
     if inc == 0 { fail h2_error(id, .Protocol) }
+    // Some servers give the credit for a large upload back in many small portions. As long as it is for bytes
+    // that went out, once for the stream and once for the connection, those are no idle frames.
+    let went_out = H2_WINDOW.to_i64() + c.credit_total - c.send_window
+    if inc >= 256 && c.credit_returned + inc <= 2 * went_out {
+        c.credit_returned += inc
+        made_progress = true
+    }
     if id == 0 {
         if c.send_window + inc > H2_MAX_WINDOW { fail h2_error(0, .FlowControl) }
+        c.credit_total += inc
         c.send_window += inc
     } else {
         let .Some(i) = h2_find(c, id) else { return }

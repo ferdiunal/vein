@@ -191,7 +191,7 @@ priv fn ask_http1(move conn: Conn, req: Request, via: Option<Proxy>, key: str, r
         }
         .Err(e) => {
             close_http1(move x)
-            fail Error { resend: if reused && e.kind is .Reset { .Once } else { .No }, ..e }
+            fail Error { resend: if reused && e.kind is .Reset && is_repeatable(req) { .Once } else { .No }, ..e }
         }
     }
 }

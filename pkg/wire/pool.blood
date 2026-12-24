@@ -263,7 +263,8 @@ priv fn is_usable(c: Client, session: Shared<Mutex<Session>>) -> bool needs { Se
     let limit = c.setup.with { s => s.pool_idle }
     session.with_mutex { mut s =>
         if s.driver == 0 && take_turn(mut s) { leave(mut s, 0) }
-        !s.dead && !s.deaf && !s.engine.draining() && !is_stale(s, limit)
+        let is_silent = s.silent_since is .Some(t) && std.sys.Clock.now() >= t + MAX_SILENCE
+        !s.dead && !s.deaf && !is_silent && !s.engine.draining() && !is_stale(s, limit)
     }
 }
 

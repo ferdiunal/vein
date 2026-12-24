@@ -99,7 +99,7 @@ Use `--require` to check that the expected content is present.
 | Character encodings | Done. All 39 of the web, found out as browsers do |
 | Cookies, `robots.txt`, redirects | Done |
 | HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
-| HTTP/2 | The protocol is there, not yet connected to TLS |
+| HTTP/2 over TLS | Done. Comes with the release after 0.2.0 |
 | JavaScript (V8) | Scripts, values and callbacks work inside `pkg/v8`. No web APIs yet |
 | Chrome DevTools Protocol, screenshots, layout | Planned |
 
