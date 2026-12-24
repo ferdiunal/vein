@@ -19,6 +19,17 @@ test "cookies of the command line" {
     }
 }
 
+test "a Chrome profile" {
+    let .Fetch(o) = parse_command(["fetch", "a", "--profile", "my chrome", "--json"])? else { assert false; return }
+    assert o.profile == .Some("my chrome") && o.chrome is .Headless
+    let .Fetch(shown) = parse_command(["fetch", "a", "--profile", "p", "--show-browser", "--markdown"])? else { assert false; return }
+    assert shown.chrome is .Window
+    assert refusal(["fetch", "a", "--profile", "p"]) == "--profile needs JSON or Markdown output"
+    assert refusal(["fetch", "a", "--profile", "p", "--json", "--no-browser"]) == "--profile opens Chrome and cannot be used with --no-browser"
+    assert refusal(["fetch", "a", "--profile", "p", "--json", "--cookie", "a=b"]).starts_with("--profile cannot use custom headers or cookies")
+    assert refusal(["mcp", "--profile", "p"]) != "" && refusal(["parse", "a", "--profile", "p"]) != ""
+}
+
 test "a full command line" {
     let args: Vec<str> = ["fetch", "--dump", "links", "example.com/a", "--header", "X-A: b: c ", "-o", "f", "--timeout", "5", "--obey-robots", "-v", "--select", "main"]
     let .Fetch(o) = parse_command(args)? else { assert false; return }

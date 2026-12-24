@@ -101,6 +101,13 @@ cookie, and a page can talk to that client.
 
 `--no-cookies` is not an anonymous mode: a site still sees the network address and other request headers.
 
+**`--profile` must not harm the profile.** Tools that drive Chrome start it with a fixed key, and Chrome then
+deletes every cookie that it cannot read. So the helper leaves the key to the keyring, and Chrome first has
+to keep every cookie of a copy. The data folder is a new one with a link to the profile: a copy that was
+taken while Chrome ran still has the lock of that Chrome, and nothing is written next to the profile. Chrome goes on
+with the last session, because many sign-ins end with it. The proxy lets nothing out until the old tabs are closed.
+Chrome's own folder is refused, since Chrome protects it from being driven, and a link would get around that.
+
 **`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
 `robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow
 links on their own.

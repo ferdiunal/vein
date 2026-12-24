@@ -75,6 +75,7 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
 | `--timeout SANİYE` | Her şey için tek süre sınırı. Varsayılan 30 |
 | `--browser-headers` | Chrome'un kullanıcı aracısını, istemci ipuçlarını ve gezinme başlıklarını gönderir |
+| `--profile KLASÖR` | Sayfayı kendi Chrome profilinizle açar (JSON veya Markdown için). [Aşağıya](#kendi-chrome-profilinizi-kullanın) bakın |
 | `--header "Ad: değer"` | Başlık ekler veya değiştirir. Birden çok kez verilebilir |
 | `--cookie "ad=değer"` | Adresin sitesi için çerez, alt alan adları dahil. Birden çok kez verilebilir, `a=1; b=2` de olur |
 | `--cookies DOSYA` | Tarayıcı çerezleriyle başlar: dışa aktarılmış JSON veya `cookies.txt`. Her çerez yalnızca kendi sitesine gider |
@@ -144,6 +145,27 @@ Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böyle
 de gelir. Bu, en çok yaklaşık on saniye ya da kalan sürenin yarısı kadar sürer; hangisi kısaysa o geçerlidir.
 Ardından sayfanın `display: none` ile ekranda göstermediği metni atlar: iletiler, şablonlar, menüler gibi.
 Dolu bir tablosu, iki başlığı ya da onu açan bir düğmesi olan kapalı bölümler ise kalır.
+
+### Kendi Chrome profilinizi kullanın
+
+`--profile` ile Chrome, sayfayı sizin bir profilinizin çerezleri, oturumları ve site verileriyle açar. Chrome'u
+kapatın, klasörünü bir kez kopyalayın ve Vein'e kopyayı verin:
+
+```sh
+cp -r ~/.config/google-chrome/. chrome-kopyam
+vein fetch https://example.com/hesap --markdown --profile chrome-kopyam
+```
+
+- Vein `Default` adlı profili alır. Başka biri için klasörünü yazın: `--profile "chrome-kopyam/Profile 1"`.
+- Sitelerin değiştirdikleri kopyada kalır. Böylece yenilenen bir oturum veya `--show-browser` ile geçtiğiniz bir
+  doğrulama sonraki sefer de geçerli olur. Bir profili aynı anda tek bir Vein kullanabilir.
+- Chrome kendi klasöründe programların çalışmasına izin vermez. Vein bu yüzden `~/.config/google-chrome`
+  klasörünün kendisini ve aynı aileden diğer tarayıcılarınkini kabul etmez.
+- Chrome çerezleri bilgisayarınızın anahtarlığıyla şifreler. Kopya yalnızca o bilgisayarda ve sizin kullanıcınızla
+  çalışır. Başka yerde Vein onu kabul etmez, çünkü Chrome çerezleri silerdi. Orada çerezleri dışa aktarıp
+  `--cookies` kullanın.
+- Eklentiler kapalı kalır, son seferki sekmeler yüklenmeden kapatılır.
+- Klasörü alan herkes sizin adınıza giriş yapmış olabilir. Onu gizli tutun ve depolara eklemeyin.
 
 ## Yapay zekâ asistanıyla kullanım
 

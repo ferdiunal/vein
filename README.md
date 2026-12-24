@@ -73,6 +73,7 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--output FILE`, `-o` | Write to a file |
 | `--timeout SECONDS` | One limit for everything together. The default is 30 |
 | `--browser-headers` | Send Chrome's user agent, client hints and navigation headers |
+| `--profile FOLDER` | Open the page in Chrome with your own profile, for JSON or Markdown. See [below](#use-your-own-chrome-profile) |
 | `--header "Name: value"` | Add or replace a header. Can be repeated |
 | `--cookie "name=value"` | A cookie for the site of the URL, subdomains included. Can be repeated, and takes `a=1; b=2` |
 | `--cookies FILE` | Start with the cookies of a browser: exported JSON or a `cookies.txt`. Each goes only to its own site |
@@ -144,6 +145,26 @@ scrolling are included. This takes about ten seconds at most, or half of the tim
 that is shorter. Vein then leaves out text that the page keeps off the screen with
 `display: none`, such as messages, templates and menus. A closed section stays if it has a
 filled table, two headings or a control that opens it.
+
+### Use your own Chrome profile
+
+With `--profile`, Chrome opens the page with the cookies, sign-ins and site data of a profile of yours. Close
+Chrome, copy its folder once, and give Vein the copy:
+
+```sh
+cp -r ~/.config/google-chrome/. my-chrome
+vein fetch https://example.com/account --markdown --profile my-chrome
+```
+
+- Vein takes the profile called `Default`. For another one, name its folder: `--profile "my-chrome/Profile 1"`.
+- What a site changes stays in the copy, so a renewed sign-in or a check that you passed with `--show-browser`
+  also counts next time. One Vein can use a profile at a time.
+- Chrome does not let programs work in its own folder, so Vein refuses `~/.config/google-chrome` itself, and those
+  of other browsers of its family.
+- Chrome encrypts cookies with the keyring of your computer. The copy works for you on that computer only.
+  Elsewhere Vein refuses it, since Chrome would delete the cookies. Export them and use `--cookies` there.
+- Extensions stay off, and tabs of the last time are closed before they load.
+- Whoever has the folder can be signed in as you. Keep it private and out of repositories.
 
 ## Use it from an AI assistant
 

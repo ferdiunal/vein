@@ -31,6 +31,7 @@ fetch only:
   --browser                 Open the page in Chrome without a window, for JSON or Markdown
   --show-browser            The same with a window, to pass a recognised verification by hand
   --no-browser              Use Vein's HTTP client. This is the default
+  --profile FOLDER          Open the page in Chrome with this copy of a profile, its cookies and site data
   --header "Name: value"    Send one more header. Can be repeated
   --cookie "name=value"     A cookie for the site of the URL. Can be repeated
   --cookies FILE            Cookies of a browser: its JSON or a cookies.txt. Each goes only to its own site
@@ -73,6 +74,8 @@ pub struct Options {
     pub user_agent: str = AGENT
     pub browser_headers: bool = false
     pub chrome: Chrome = .Off
+    /// The folder of a Chrome profile.
+    pub profile: Option<str> = .None
     pub proxy: Option<str> = .None
     pub obey_robots: bool = false
     pub same_origin_redirects: bool = false
@@ -169,6 +172,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             "--output" | "-o" => o.output = .Some(value)
             "--user-agent" => { o.user_agent = value; explicit_agent = true }
             "--proxy" => o.proxy = .Some(value)
+            "--profile" => o.profile = .Some(value)
             "--cookies" => o.cookie_file = .Some(value)
             // The value may be a secret, so no message repeats it.
             "--cookie" => for pair in value.split(";") {
@@ -204,6 +208,11 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         return .Parse { options: o, base }
     }
     let structured = o.dump is .Json | .Markdown
+    if o.profile is .Some(_) {
+        if browser_option == "--no-browser" { fail UsageError { message: "--profile opens Chrome and cannot be used with --no-browser" } }
+        if browser_option == "" { browser_option = "--profile" }
+        if !(o.chrome is .Window) { o.chrome = .Headless }
+    }
     if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON or Markdown output" } }
     // An external browser cannot apply Vein's request policy.
     let brings_cookies = !o.cookies.is_empty() || o.cookie_file is .Some(_)
@@ -235,13 +244,13 @@ priv fn is_for_output(name: str) -> bool {
 /// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here. That
 /// client can also read every cookie, so the ones of a browser are not here either.
 priv fn is_for_server(name: str) -> bool {
-    match name { "--header" | "--cookie" | "--cookies" | "--browser" | "--show-browser" | "--no-browser" => false, _ => is_for_requests(name) }
+    match name { "--header" | "--cookie" | "--cookies" | "--profile" | "--browser" | "--show-browser" | "--no-browser" => false, _ => is_for_requests(name) }
 }
 
 priv fn is_for_requests(name: str) -> bool {
     match name {
         "--browser" | "--show-browser" | "--no-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
-            | "--user-agent" | "--proxy" | "--timeout" | "--header" | "--same-origin-redirects" | "--no-cookies" | "--cookie" | "--cookies" => true
+            | "--user-agent" | "--proxy" | "--timeout" | "--header" | "--same-origin-redirects" | "--no-cookies" | "--cookie" | "--cookies" | "--profile" => true
         _ => false
     }
 }

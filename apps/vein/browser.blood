@@ -14,6 +14,7 @@ priv fn browser_fetch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std
     if !(std.sys.Fs.exists(helper) ?? false) { return report("put vein-browser.py next to vein") }
     let args: Vec<str> = ["-P", helper, url.text.clone(), "${o.timeout_s}"]
     if o.chrome is .Window { args.push("--show-browser") }
+    if o.profile is .Some(folder) { args.push("--profile"); args.push(folder.clone()) }
     if o.verbose { std.sys.Stdio.eprintln("vein: opening ${url.text} in Chrome") }
     // The helper keeps the time itself and says what it waited for. This limit is for a helper that hangs.
     let cmd = std.sys.Command { args, stdout: .Capture, stderr: .Inherit, timeout_ns: (o.timeout_s + 5) * 1_000_000_000,
