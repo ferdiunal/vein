@@ -26,9 +26,9 @@ indirin. OpenSSL 3 ve en az glibc 2.34 ister; yani Ubuntu 22.04, Debian 12, Fedo
 sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de gerekir.
 
 ```sh
-sha256sum -c vein-0.4.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.4.0-linux-x86_64.tar.gz
-./vein-0.4.0/vein --version
+sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.5.0-linux-x86_64.tar.gz
+./vein-0.5.0/vein --version
 ```
 
 Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -136,7 +136,7 @@ verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hi
 
 `vein mcp`, Claude gibi asistanların sayfa açıp okumasını sağlar. Bunun için
 [Model Context Protocol](https://modelcontextprotocol.io) kullanır ve programı asistan kendisi başlatır.
-0.4.0 sürümünde bu komut henüz yok, bu yüzden Vein'i kaynaktan derleyin. Claude Code için:
+Claude Code için:
 
 ```sh
 claude mcp add vein -- /path/to/vein mcp
@@ -167,7 +167,7 @@ kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, 
 
 ## Bilmekte fayda var
 
-- **Varsayılan kullanıcı aracısı `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+- **Varsayılan kullanıcı aracısı `Vein/0.5.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
 - **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.

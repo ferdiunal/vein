@@ -24,9 +24,9 @@ It needs OpenSSL 3 and glibc 2.34 or newer, so it runs on Ubuntu 22.04, Debian 1
 and anything newer. A bare container also needs the `ca-certificates` package.
 
 ```sh
-sha256sum -c vein-0.4.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.4.0-linux-x86_64.tar.gz
-./vein-0.4.0/vein --version
+sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.5.0-linux-x86_64.tar.gz
+./vein-0.5.0/vein --version
 ```
 
 To build it yourself, you need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -137,7 +137,7 @@ network options, including `--obey-robots`, keep requests in the native client. 
 
 `vein mcp` lets assistants such as Claude open and read pages, through the
 [Model Context Protocol](https://modelcontextprotocol.io). The assistant starts the program itself.
-Version 0.4.0 does not have this command yet, so build Vein from source. For Claude Code:
+For Claude Code:
 
 ```sh
 claude mcp add vein -- /path/to/vein mcp
@@ -168,7 +168,7 @@ ends. Assistants that share one running server also share its active tab.
 
 ## Good to know
 
-- **The default user agent is `Vein/0.4.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
+- **The default user agent is `Vein/0.5.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
   different pages depending on the request headers. `--browser-headers` changes HTTP headers only.
   Vein keeps its own TLS stack and reports a 403 without retrying.
 - **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own.
