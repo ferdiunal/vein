@@ -35,7 +35,7 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
 | `pkg/browser` | Pages, frames, navigation | |
-| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON and Markdown output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients |
+| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON, Markdown and accessibility output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients |
 | `pkg/mcp` | The server side of the Model Context Protocol, without input or output | done |
 | `pkg/cdp` | DevTools protocol server | |
 | `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |

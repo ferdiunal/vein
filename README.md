@@ -56,8 +56,8 @@ and uses the URL to resolve links. It makes no network requests.
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--select`, `--require` and `--output`.
-The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
+`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--accessibility`, `--select`, `--require` and
+`--output`. The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 `--select 'script[type="application/ld+json"]' --dump content`.
 
 | Option | What it does |
@@ -65,7 +65,8 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--dump html\|text\|content\|links` | Parsed HTML (default), visible text, DOM `textContent` or links |
 | `--json` | Print the page as a single JSON value. Same as `--dump json` |
 | `--markdown` | Print Markdown. Same as `--dump markdown` |
-| `--browser` | Open the page in Chrome, without a window, for JSON or Markdown |
+| `--accessibility` | Print the [accessibility tree](#accessibility-tree). Same as `--dump accessibility` |
+| `--browser` | Open the page in Chrome, without a window, for JSON, Markdown or the accessibility tree |
 | `--show-browser` | The same with a window, to pass a recognised verification yourself |
 | `--no-browser` | Use Vein's HTTP client only, without Chrome or Python. This is the default |
 | `--select CSS` | Print only the elements that match |
@@ -73,7 +74,7 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--output FILE`, `-o` | Write to a file |
 | `--timeout SECONDS` | One limit for everything together. The default is 30 |
 | `--browser-headers` | Send Chrome's user agent, client hints and navigation headers |
-| `--profile FOLDER` | Open the page in Chrome with your own profile, for JSON or Markdown. See [below](#use-your-own-chrome-profile) |
+| `--profile FOLDER` | Open the page in Chrome with your own profile. See [below](#use-your-own-chrome-profile) |
 | `--header "Name: value"` | Add or replace a header. Can be repeated |
 | `--cookie "name=value"` | A cookie for the site of the URL, subdomains included. Can be repeated, and takes `a=1; b=2` |
 | `--cookies FILE` | Start with the cookies of a browser: exported JSON or a `cookies.txt`. Each goes only to its own site |
@@ -127,7 +128,7 @@ JavaScript. Markdown keeps headings, lists, links, code with its language, image
 a description, and tables. Tables that only arrange a page are read through as text. Use
 `--select` to print only a part of the page.
 
-JSON and Markdown requests use browser headers. Vein fetches the HTML directly and does not
+JSON, Markdown and accessibility requests use browser headers. Vein fetches the HTML directly and does not
 start Chrome by itself. Add `--browser` for a page that builds itself with JavaScript. HTTP
 errors and detected verification pages produce a nonzero exit status and no result.
 
@@ -145,6 +146,31 @@ scrolling are included. This takes about ten seconds at most, or half of the tim
 that is shorter. Vein then leaves out text that the page keeps off the screen with
 `display: none`, such as messages, templates and menus. A closed section stays if it has a
 filled table, two headings or a control that opens it.
+
+### Accessibility tree
+
+`--accessibility` prints what a screen reader gets: the role and name of each element, its ARIA states, `tabindex`,
+where links lead and what fields hold. It helps to test a page or to let a program find its way in it.
+
+```sh
+echo '<nav aria-label="Main"><a href="/tea" aria-current="page">Tea</a></nav>
+<label>Email <input type="email" required></label><button aria-expanded="false">More</button>' |
+  vein parse https://example.com/ --accessibility
+```
+
+```text
+- document "" url="https://example.com/"
+  - navigation "Main"
+    - link "Tea" url="https://example.com/tea" current=page
+  - text "Email"
+  - textbox "Email" type="email" required=true
+  - button "More" expanded=false
+```
+
+A box without a role of its own appears as `generic` when it has a `tabindex` or an ARIA attribute. Elements with
+`hidden` or `aria-hidden="true"` are left out, as is what is in a closed `<details>` or `<dialog>`. The value of a
+password field is never shown. The tree comes from the HTML and not from Chrome's own tree, so it does not know what
+a style sheet hides unless you add `--browser`.
 
 ### Use your own Chrome profile
 
@@ -182,12 +208,12 @@ For Claude Desktop and most other clients, add this to their configuration file:
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-A page is loaded once and can then be asked many questions. By default there are 22 tools:
+A page is loaded once and can then be asked many questions. By default there are 23 tools:
 
 | To | Tools, each starting with `browser_` |
 |---|---|
 | Open pages | `navigate`, `back`, `forward`, `reload` |
-| Read a page | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Read a page | `snapshot`, `markdown`, `accessibility_tree`, `links`, `search`, `extract`, `count`, `get_attribute` |
 | Find controls | `interactive_elements`, `detect_forms` |
 | Work with tabs | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
 | Look behind the page | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |

@@ -58,8 +58,8 @@ Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kul
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`--dump`, `--json`, `--markdown`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile çalışır. Diğer
-seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okumak için
+`--dump`, `--json`, `--markdown`, `--accessibility`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile
+çalışır. Diğer seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okumak için
 `--select 'script[type="application/ld+json"]' --dump content` kullanın.
 
 | Seçenek | Ne yapar |
@@ -67,7 +67,8 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--dump html\|text\|content\|links` | Ayrıştırılmış HTML (varsayılan), görünen metin, DOM `textContent` veya bağlantılar |
 | `--json` | Sayfayı tek bir JSON değeri olarak yazdırır. `--dump json` ile aynıdır |
 | `--markdown` | Markdown yazdırır. `--dump markdown` ile aynıdır |
-| `--browser` | JSON veya Markdown için sayfayı Chrome'da, pencere göstermeden açar |
+| `--accessibility` | [Erişilebilirlik ağacını](#erişilebilirlik-ağacı) yazdırır. `--dump accessibility` ile aynıdır |
+| `--browser` | JSON, Markdown veya erişilebilirlik ağacı için sayfayı Chrome'da, pencere göstermeden açar |
 | `--show-browser` | Aynısını pencereyle yapar; tanınan bir doğrulamayı elle tamamlayabilirsiniz |
 | `--no-browser` | Yalnızca Vein'in kendi HTTP istemcisini kullanır; Chrome ve Python gerekmez. Varsayılan budur |
 | `--select CSS` | Yalnızca eşleşen öğeleri yazdırır |
@@ -75,7 +76,7 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
 | `--timeout SANİYE` | Her şey için tek süre sınırı. Varsayılan 30 |
 | `--browser-headers` | Chrome'un kullanıcı aracısını, istemci ipuçlarını ve gezinme başlıklarını gönderir |
-| `--profile KLASÖR` | Sayfayı kendi Chrome profilinizle açar (JSON veya Markdown için). [Aşağıya](#kendi-chrome-profilinizi-kullanın) bakın |
+| `--profile KLASÖR` | Sayfayı kendi Chrome profilinizle açar. [Aşağıya](#kendi-chrome-profilinizi-kullanın) bakın |
 | `--header "Ad: değer"` | Başlık ekler veya değiştirir. Birden çok kez verilebilir |
 | `--cookie "ad=değer"` | Adresin sitesi için çerez, alt alan adları dahil. Birden çok kez verilebilir, `a=1; b=2` de olur |
 | `--cookies DOSYA` | Tarayıcı çerezleriyle başlar: dışa aktarılmış JSON veya `cookies.txt`. Her çerez yalnızca kendi sitesine gider |
@@ -129,7 +130,7 @@ JavaScript'i işlemez. Markdown başlıkları, listeleri, bağlantıları, diliy
 görselleri ve tabloları korur. Yalnızca sayfa düzeni için kullanılan tabloları düz metin olarak okur. Sayfanın
 yalnızca bir bölümünü almak için `--select` kullanın.
 
-JSON ve Markdown istekleri tarayıcı başlıklarıyla gönderilir. Vein HTML'i doğrudan indirir, Chrome'u
+JSON, Markdown ve erişilebilirlik istekleri tarayıcı başlıklarıyla gönderilir. Vein HTML'i doğrudan indirir, Chrome'u
 kendiliğinden başlatmaz. İçeriğini JavaScript ile oluşturan sayfalarda `--browser` ekleyin. HTTP hatalarında
 ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar.
 
@@ -145,6 +146,32 @@ Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böyle
 de gelir. Bu, en çok yaklaşık on saniye ya da kalan sürenin yarısı kadar sürer; hangisi kısaysa o geçerlidir.
 Ardından sayfanın `display: none` ile ekranda göstermediği metni atlar: iletiler, şablonlar, menüler gibi.
 Dolu bir tablosu, iki başlığı ya da onu açan bir düğmesi olan kapalı bölümler ise kalır.
+
+### Erişilebilirlik ağacı
+
+`--accessibility`, bir ekran okuyucunun gördüğünü yazar: her öğenin rolü ve adı, ARIA durumları, `tabindex` değeri,
+bağlantıların nereye gittiği ve alanların içeriği. Bir sayfayı sınamak veya bir programın sayfada yolunu bulması
+için kullanışlıdır.
+
+```sh
+echo '<nav aria-label="Ana menü"><a href="/cay" aria-current="page">Çay</a></nav>
+<label>E-posta <input type="email" required></label><button aria-expanded="false">Daha</button>' |
+  vein parse https://example.com/ --accessibility
+```
+
+```text
+- document "" url="https://example.com/"
+  - navigation "Ana menü"
+    - link "Çay" url="https://example.com/cay" current=page
+  - text "E-posta"
+  - textbox "E-posta" type="email" required=true
+  - button "Daha" expanded=false
+```
+
+Kendi rolü olmayan bir kutu, `tabindex` veya ARIA özniteliği varsa `generic` olarak görünür. `hidden` veya
+`aria-hidden="true"` olan öğeler ve kapalı bir `<details>` veya `<dialog>` içindekiler atlanır. Parola alanının değeri
+hiçbir zaman yazılmaz. Ağaç Chrome'un kendi ağacından değil HTML'den çıkarılır; bu yüzden stil dosyasının gizlediğini
+ancak `--browser` eklerseniz bilir.
 
 ### Kendi Chrome profilinizi kullanın
 
@@ -183,12 +210,12 @@ Claude Desktop ve diğer çoğu istemcide yapılandırma dosyasına şunu ekleyi
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. Varsayılan olarak 22 araç vardır:
+Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. Varsayılan olarak 23 araç vardır:
 
 | Ne için | Araçlar (hepsi `browser_` ile başlar) |
 |---|---|
 | Sayfa açmak | `navigate`, `back`, `forward`, `reload` |
-| Sayfayı okumak | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Sayfayı okumak | `snapshot`, `markdown`, `accessibility_tree`, `links`, `search`, `extract`, `count`, `get_attribute` |
 | Düğme ve alanları bulmak | `interactive_elements`, `detect_forms` |
 | Sekmeler | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
 | Sayfanın arkasına bakmak | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |

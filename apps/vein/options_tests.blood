@@ -19,12 +19,22 @@ test "cookies of the command line" {
     }
 }
 
+test "the accessibility tree is an output like JSON" {
+    for args in [["fetch", "a", "--accessibility", "--browser"], ["fetch", "a", "--dump", "accessibility"]] {
+        let .Fetch(o) = parse_command(args.to_vec())? else { assert false; return }
+        assert o.dump is .Accessibility && o.browser_headers
+    }
+    assert parse_command(["parse", "a", "--accessibility"])? is .Parse { .. }
+    assert refusal(["fetch", "a", "--accessibility", "--json"]).starts_with("choose one output format")
+    assert refusal(["mcp", "--accessibility"]) == "--accessibility is not for mcp"
+}
+
 test "a Chrome profile" {
     let .Fetch(o) = parse_command(["fetch", "a", "--profile", "my chrome", "--json"])? else { assert false; return }
     assert o.profile == .Some("my chrome") && o.chrome is .Headless
     let .Fetch(shown) = parse_command(["fetch", "a", "--profile", "p", "--show-browser", "--markdown"])? else { assert false; return }
     assert shown.chrome is .Window
-    assert refusal(["fetch", "a", "--profile", "p"]) == "--profile needs JSON or Markdown output"
+    assert refusal(["fetch", "a", "--profile", "p"]) == "--profile needs JSON, Markdown or accessibility output"
     assert refusal(["fetch", "a", "--profile", "p", "--json", "--no-browser"]) == "--profile opens Chrome and cannot be used with --no-browser"
     assert refusal(["fetch", "a", "--profile", "p", "--json", "--cookie", "a=b"]).starts_with("--profile cannot use custom headers or cookies")
     assert refusal(["mcp", "--profile", "p"]) != "" && refusal(["parse", "a", "--profile", "p"]) != ""
@@ -79,7 +89,7 @@ test "each command takes one format and fetch takes one browser mode" {
         }
     }
     for flag in ["--browser", "--show-browser"] {
-        assert refusal(["fetch", "a", flag.clone()]) == "$flag needs JSON or Markdown output"
+        assert refusal(["fetch", "a", flag.clone()]) == "$flag needs JSON, Markdown or accessibility output"
     }
     assert refusal(["fetch", "a", "--browser-headers", "--browser-headers"]) != ""
 }
@@ -126,10 +136,11 @@ test "parse distinguishes a malformed URL from a bare host with a URL in its pat
     }
 }
 
-priv fn requirement_error(page: Page, css: str) -> str {
+priv fn requirement_error(page: Page, css: str) -> str needs { std.sys.Random } {
     try { let _ = render(page, Options { require: .Some(css.clone()) })?; "" } catch {
         VisitError { message } => message
         selectors.SelectorError { .. } => "unexpected --select error"
+        std.sys.IoError { .. } => "unexpected error"
     }
 }
 
@@ -142,11 +153,13 @@ test "require checks the page independently of the selected output" {
         content_type: .None
         body: std.bytes.of_str("<h1>Şehir</h1><script>{\"item\":\"a  b\"}</script>")
     }
-    assert render(page, o)? == "{\"item\":\"a  b\"}\n"
-    assert requirement_error(page, "section") == "--require matched no elements: section"
-    assert requirement_error(page, "..") == "--require has no valid selector"
-    page.content_type = .Some("application/json")
-    assert requirement_error(page, "h1") == "--require needs an HTML page"
+    provide { std.sys.Host } {
+        assert render(page, o)? == "{\"item\":\"a  b\"}\n"
+        assert requirement_error(page, "section") == "--require matched no elements: section"
+        assert requirement_error(page, "..") == "--require has no valid selector"
+        page.content_type = .Some("application/json")
+        assert requirement_error(page, "h1") == "--require needs an HTML page"
+    }
 }
 
 test "explicit user agents win in either order and the last header wins over both" {
@@ -201,7 +214,7 @@ test "mistakes are named" {
     assert refusal(["fetch", "a", "b"]) == "only one URL at a time: b"
     assert refusal(["fetch", "a", "--fast"]) == "unknown option: --fast"
     assert refusal(["fetch", "a", "--dump"]) == "--dump needs a value"
-    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text, content, links, json or markdown, not pdf"
+    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text, content, links, json, markdown or accessibility, not pdf"
     assert refusal(["fetch", "a", "--timeout", "0"]) == "--timeout takes 1 to 86400 seconds"
     assert refusal(["fetch", "a", "--timeout", "x"]) == "--timeout takes a number of seconds, not x"
     assert refusal(["fetch", "a", "--header", "x"]) == "--header takes \"Name: value\", not x"

@@ -53,13 +53,18 @@ priv fn open_document(page: Page, number: u64) -> Document needs { std.sys.Rando
     } else {
         fail ToolError { message: "${page.url.text} is ${page.content_type ?? ""}, which Vein cannot show" }
     }
+    let broken = page.broken.clone()
+    if broken is .None && tree.is_document_incomplete() { broken = .Some("it has too many elements, so only the first part was read") }
+    Document { broken, weight, number, ..read_document(page, tree)? }
+}
+
+/// Finds the controls, labels and ids of a page.
+priv fn read_document(page: Page, move tree: dom.DomTree) -> Document needs { std.sys.Random } fails { std.sys.IoError } {
     let labels: std.SecureMap<str, dom.NodeId> = std.SecureMap.new()?
     let ids: std.SecureMap<str, dom.NodeId> = std.SecureMap.new()?
     let controls = find_controls(tree, mut labels, mut ids)
     let title = first_chars(title_of(tree), 256)
-    let broken = page.broken.clone()
-    if broken is .None && tree.is_document_incomplete() { broken = .Some("it has too many elements, so only the first part was read") }
-    Document { url: page.url.clone(), status: page.status, broken, title, tree, weight, number, controls, labels, ids }
+    Document { url: page.url.clone(), status: page.status, broken: .None, title, tree, weight: 0, number: 0, controls, labels, ids }
 }
 
 /// Whether a type that is not HTML can be read as text.

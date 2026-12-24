@@ -2,7 +2,7 @@
 /// offline parsing do not launch other processes.
 namespace vein
 
-priv fn browser_fetch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+priv fn browser_fetch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let .Ok(url) = try std.url.parse(o.url) else { return report("invalid URL") }
     if url.scheme != "https" || !url.userinfo.is_empty() {
         return report("Chrome needs a public HTTPS link without credentials")

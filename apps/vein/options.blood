@@ -17,18 +17,20 @@ mcp lets an AI client open and read pages. The client starts it and talks to it 
 output (Model Context Protocol).
 
 fetch and parse:
-  --dump html|text|content|links|json|markdown
+  --dump html|text|content|links|json|markdown|accessibility
                             Output format. The default is parsed HTML. Content includes script text
   --json                    Print page text, headings, links, images, tables, metadata and JSON-LD
                             as one JSON object (same as --dump json)
   --markdown                Print the page as Markdown (same as --dump markdown)
+  --accessibility           Print the accessibility tree: role, name, ARIA states and tabindex of each element
+                            (same as --dump accessibility)
   --select CSS              Only the elements that match a selector
   --require CSS             Fail without writing output unless the page has a match
   --output FILE, -o FILE    Write to a file and not to the terminal
   --help, --version
 
 fetch only:
-  --browser                 Open the page in Chrome without a window, for JSON or Markdown
+  --browser                 Open the page in Chrome without a window, for JSON, Markdown or accessibility
   --show-browser            The same with a window, to pass a recognised verification by hand
   --no-browser              Use Vein's HTTP client. This is the default
   --profile FOLDER          Open the page in Chrome with this copy of a profile, its cookies and site data
@@ -38,7 +40,7 @@ fetch only:
 
 fetch and mcp:
   --timeout SECONDS         For everything a page takes together. Default: 30
-  --browser-headers         Send browser headers (automatic for JSON and Markdown)
+  --browser-headers         Send browser headers (automatic for JSON, Markdown and accessibility)
   --user-agent TEXT         Say something else than Vein/0.5.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
@@ -52,12 +54,15 @@ Chrome runs the scripts of a page, which Vein's HTTP client does not. It needs P
 Chrome, and cannot use custom headers, proxy, robots, private network, cookie or redirect options.
 
 Exit status: 0 on success, 1 on failure, 2 for a command line error.
-JSON and Markdown treat HTTP errors as failures. Other formats can still print the error page.
+JSON, Markdown and accessibility treat HTTP errors as failures. Other formats can still print the error page.
 
 """
 
 @derive(Copy, Eq)
-pub enum Dump { Html, Text, Content, Links, Json, Markdown }
+pub enum Dump { Html, Text, Content, Links, Json, Markdown, Accessibility }
+
+/// Whether the output is for a page that has to be there, and not for whatever the server sent.
+priv fn reads_page(d: Dump) -> bool { d is .Json | .Markdown | .Accessibility }
 
 /// Whether Chrome opens the page, and how.
 @derive(Copy, Eq)
@@ -129,13 +134,14 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         }
         if offline && is_for_requests(name) { fail UsageError { message: "$name is only for fetch" } }
         if serves && !is_for_server(name) && (is_for_output(name) || is_for_requests(name)) { fail UsageError { message: "$name is not for mcp" } }
-        if name == "--dump" || name == "--json" || name == "--markdown" {
-            if explicit_format { fail UsageError { message: "choose one output format with --dump, --json or --markdown" } }
+        if name == "--dump" || name == "--json" || name == "--markdown" || name == "--accessibility" {
+            if explicit_format { fail UsageError { message: "choose one output format with --dump, --json, --markdown or --accessibility" } }
             explicit_format = true
         }
         match name {
             "--json" => { o.dump = .Json; continue }
             "--markdown" => { o.dump = .Markdown; continue }
+            "--accessibility" => { o.dump = .Accessibility; continue }
             "--browser" | "--show-browser" | "--no-browser" => {
                 if browser_option != "" { fail UsageError { message: "choose one of --browser, --show-browser and --no-browser" } }
                 browser_option = name.clone()
@@ -165,7 +171,8 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
                 "links" => .Links
                 "json" => .Json
                 "markdown" => .Markdown
-                _ => fail UsageError { message: "--dump takes html, text, content, links, json or markdown, not $value" }
+                "accessibility" => .Accessibility
+                _ => fail UsageError { message: "--dump takes html, text, content, links, json, markdown or accessibility, not $value" }
             }
             "--select" => o.select = .Some(value)
             "--require" => o.require = .Some(value)
@@ -207,13 +214,13 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         o.url = base.text.clone()
         return .Parse { options: o, base }
     }
-    let structured = o.dump is .Json | .Markdown
+    let structured = reads_page(o.dump)
     if o.profile is .Some(_) {
         if browser_option == "--no-browser" { fail UsageError { message: "--profile opens Chrome and cannot be used with --no-browser" } }
         if browser_option == "" { browser_option = "--profile" }
         if !(o.chrome is .Window) { o.chrome = .Headless }
     }
-    if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON or Markdown output" } }
+    if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON, Markdown or accessibility output" } }
     // An external browser cannot apply Vein's request policy.
     let brings_cookies = !o.cookies.is_empty() || o.cookie_file is .Some(_)
     if brings_cookies && o.no_cookies { fail UsageError { message: "--no-cookies cannot be used with --cookie or --cookies" } }
@@ -238,7 +245,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
 priv fn before_sign(text: str) -> str { text[..text.find_byte_in(0, text.len(), '=')].clone() }
 
 priv fn is_for_output(name: str) -> bool {
-    match name { "--select" | "--require" | "--dump" | "--json" | "--markdown" | "--output" | "-o" => true, _ => false }
+    match name { "--select" | "--require" | "--dump" | "--json" | "--markdown" | "--accessibility" | "--output" | "-o" => true, _ => false }
 }
 
 /// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here. That

@@ -67,6 +67,13 @@ pub fn Session.run(mut s: Session, name: str, arguments: str) -> str
             let max_chars = args.count("max_chars", DEFAULT_CHARS)?
             clipped(markdown(d.tree, body_of(d.tree), document_base(d.tree, d.url), MAX_MARKDOWN), std.num.min(max_chars, MAX_ANSWER))
         }
+        "browser_accessibility_tree" => {
+            let d = s.page()?
+            let max_chars = std.num.min(args.count("max_chars", DEFAULT_CHARS)?, MAX_ANSWER)
+            let roots: Vec<dom.NodeId> = match args.optional_text("selector")? { .Some(css) => select(d.tree, css)?, .None => [d.tree.document()] }
+            if roots.is_empty() { return "Nothing matches." }
+            clipped(accessibility(d, roots, true, MAX_MARKDOWN), max_chars)
+        }
         "browser_links" => links(s.page()?, args.count("limit", 100)?, args.flag("internal_only")?)?
         "browser_interactive_elements" => controls(s.page()?, args.count("limit", 100)?)
         "browser_detect_forms" => s.forms()?

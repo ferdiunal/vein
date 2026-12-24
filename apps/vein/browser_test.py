@@ -423,6 +423,8 @@ def check(binary, root, pool):
           **EXPECTED, url="https://www.site.example" + TEA)
     expect("a page as Markdown", fetch(TEA, "--markdown"),
            lambda r: r.out.startswith("# Çay & Kahve\n") and "Üç dakika" in r.out and "Diğer yazılar" in r.out)
+    expect("the accessibility tree of a page", fetch(TEA, "--accessibility"),
+           lambda r: '  - main\n    - heading "Çay & Kahve" level=1\n    - text "Üç dakika"\n' in r.out)
     for flag in ["--json", "--markdown"]:
         expect(f"{flag} has what loads on scrolling", fetch("/lazy", flag),
                lambda r: r.code == 0 and "Benzer yazılar" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)

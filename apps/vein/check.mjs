@@ -191,6 +191,16 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     { ...inside, text: subtree.text })
   checkJSON('selection skips other data', await parse('<title>Belge</title>' + saved + ld(recipe), '--json', '--select', 'h1'),
     { title: 'Belge', text: 'Güneş Sistemi', jsonld: [], links: [] })
+  same('the accessibility tree', (await parse('<title>Çay</title><nav aria-label=Menü><a href=x aria-current=page>Bir</a></nav><p>İki<div tabindex=0>Üç</div>', '--accessibility')).out,
+    `- document "Çay" url="${base}/science/article"
+  - navigation "Menü"
+    - link "Bir" url="${base}/science/x" current=page
+  - text "İki"
+  - generic tabindex=0
+    - text "Üç"
+`)
+  same('a part of the tree', (await parse('<div hidden><button>Gizli</button></div><button>Açık</button>', '--accessibility', '--select', 'button')).out, '- button "Açık"\n')
+  same('no tree of an error page', (await open('/missing', '--accessibility')).out, '')
   const nested = '<table><tr><td>Dış<table><tr><td>İç</table><td>Son</table>'
   checkJSON('independent nested tables', await parse(nested, '--json'), { tables: [[['Dış', 'Son']], [['İç']]] })
   r = await parse('<h1>Fincan</h1><form id="challenge-form"></form>', '--json', '--select', 'h1')
