@@ -20,16 +20,21 @@ priv fn single_line(text: str) -> str {
 }
 
 /// The text of the first match on the screen. A match off the screen counts only when there is no other, and
-/// its text only when nothing of it shows. `hidden` on the first match means that there is no text.
+/// its text only when nothing of it shows. When `hidden` is on the first match, there is no text.
 priv fn first_text(t: dom.DomTree, css: str) -> str {
     let .Ok(found) = try selectors.query_selector_all(t, css) else { return "" }
     let chosen: Option<dom.NodeId> = .None
     for id in found {
         let is_off = t.node(id) is .Some(n) && is_off_screen(n)
+        let is_out = false
         for at in t.ancestors(id) {
             let .Some(n) = t.node(at) else { continue }
-            if has_no_data(n) { return "" }
+            is_out = is_out || has_no_data(n)
             is_off = is_off || is_off_screen(n)
+        }
+        if is_out {
+            if chosen is .None { return "" }
+            continue
         }
         if !is_off { chosen = .Some(id); break }
         if chosen is .None { chosen = .Some(id) }

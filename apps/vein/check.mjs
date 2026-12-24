@@ -143,6 +143,7 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     `${summary}\n---\n\n[Ana sayfa](${base}/)\n\n# Bir Çay 40 g\n\nÜç dakika demleyin.\n\n## Yorumlar\n\nGüzel\n`)
   same('an offer without a visible page', (await parse(ld(offer), '--markdown')).out, summary.replace(' 40 g', ''))
   same('plain Markdown', (await parse(saved, '--dump', 'markdown')).out, `# Güneş Sistemi\n\nIşık\n\n[Notlar](${base}/science/notes)\n`)
+  same('a selected copy for the eyes', (await parse('<b>749 TL</b> <b aria-hidden=true>749 TL</b>', '--markdown', '--select', '[aria-hidden]')).out, '**749 TL**\n')
   same('selected Markdown', (await open('/based', '--markdown', '--select', '.l')).out, `[x](https://cdn.example/dir/x)\n`)
   checkJSON('page JSON', await parse('<title>Kitap</title><p>İki</p>', '--json'), {
     title: 'Kitap', text: 'İki', url: base + '/science/article',
@@ -187,6 +188,8 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     ['the price to pay wins over a unit price', off('1.250,00 TL', 'id="apex-pricetopay-accessibility-label"') + prices(price('12,50 TL')), { price: '1.250,00 TL' }],
     ['structured data wins over a price off the screen', prices(price(' '), off(price('10,00 TL'))) + priced, { price: '749,00 TL' }],
     ['a hidden price does not lead to the crossed-out one', prices(`<p hidden>${price('749,00 TL')}</p>`, price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
+    ['a price off the screen before a hidden one', prices(off(price('749,00 TL')), `<div hidden>${price('999,00 TL')}</div>`), { price: '749,00 TL' }],
+    ['a price that shows after both', prices(off(price('10,00 TL')), `<div hidden>${price('999,00 TL')}</div>`, price('749,00 TL')), { price: '749,00 TL' }],
     ['a stock that is only off the screen', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}</div>`, { availability: 'Stokta yok' }],
     ['a stock that shows', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}Stokta var</div>`, { availability: 'Stokta var' }],
   ]) {

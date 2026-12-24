@@ -27,6 +27,7 @@ const site = {
   '/big': () => page(big),
   '/price': () => page('<p><b>749,00 TL</b><b aria-hidden=true>749,00TL</b></p>'),
   '/nested': () => page('<section>'.repeat(110) + ('<div aria-hidden=true>'.repeat(200) + '</div>'.repeat(200)).repeat(2300)),
+  '/attributes': () => page('<section>'.repeat(470) + `<u ${Array.from({ length: 2000 }, (_, i) => 'a' + i).join(' ')}></u>${'<i aria-hidden=true>'.repeat(14)}x${'</i>'.repeat(14)}`.repeat(240)),
   '/slow': () => page('late'),
 }
 const server = http.createServer((request, response) => {
@@ -82,11 +83,13 @@ async function checkCopies(base) {
   const { call, child, closed } = start('--allow-private-network')
   await call('browser_navigate', { url: base + '/price' })
   same('a price once', await call('browser_extract', { schema: { price: 'p' } }), '{"price":"749,00 TL"}')
-  await call('browser_navigate', { url: base + '/nested' })
-  const began = Date.now()
-  for (const [name, args] of [['browser_extract', { schema: { 'x[]': 'section' } }], ['browser_markdown'], ['browser_snapshot']]) await call(name, args)
-  const seconds = (Date.now() - began) / 1000
-  if (seconds > 10) same('nested copies do not hold up the server', `${seconds} s`, 'under 10 s')
+  for (const path of ['/nested', '/attributes']) {
+    await call('browser_navigate', { url: base + path })
+    const began = Date.now()
+    for (const [name, args] of [['browser_extract', { schema: { 'x[]': 'section' } }], ['browser_markdown'], ['browser_snapshot']]) await call(name, args)
+    const seconds = (Date.now() - began) / 1000
+    if (seconds > 10) same(`${path} does not hold up the server`, `${seconds} s`, 'under 10 s')
+  }
   child.stdin.end()
   await closed
 }
