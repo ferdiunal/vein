@@ -24,6 +24,7 @@ Kaynakça
 Linux x86-64 için hazır programı [sürümler](https://github.com/ferdiunal/vein/releases) sayfasından
 indirin. OpenSSL 3 ve en az glibc 2.34 ister; yani Ubuntu 22.04, Debian 12, Fedora 36 ve daha yeni
 sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de gerekir.
+Komut satırı veya MCP sunucusu için ayrıca V8 ya da Node.js kurmanız gerekmez.
 
 ```sh
 sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
@@ -32,7 +33,7 @@ tar xzf vein-0.5.0-linux-x86_64.tar.gz
 ```
 
 Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
-clang ve OpenSSL 3 başlık dosyaları (`openssl-devel` veya `libssl-dev`) gerekir:
+Clang 16 veya üzeri ve OpenSSL 3 başlık dosyaları (`openssl-devel` veya `libssl-dev`) gerekir:
 
 ```sh
 git clone https://github.com/ferdiunal/vein && cd vein
@@ -78,6 +79,8 @@ seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okuma
 | `--user-agent METİN` | Kullanıcı aracısını değiştirir; `--browser-headers` ile birlikte de geçerlidir |
 | `--proxy ADRES` | `http`, `https`, `socks4`, `socks4a`, `socks5` veya `socks5h` |
 | `--obey-robots` | Sitenin `robots.txt` dosyasının yasakladığı sayfayı indirmez |
+| `--same-origin-redirects` | Şema, sunucu adı veya etkin port değişiyorsa yönlendirmeyi izlemez. `robots.txt` için de geçerlidir |
+| `--no-cookies` | `Set-Cookie` başlıklarını yok sayar ve çerez göndermez. `Cookie` başlığıyla birlikte kullanılamaz |
 | `--allow-private-network` | `127.0.0.1` ve `192.168.0.1` gibi adreslere izin verir |
 | `--verbose`, `-v` | Her isteği ve durum kodunu standart hataya yazar |
 
@@ -157,7 +160,7 @@ Claude Desktop ve diğer çoğu istemcide yapılandırma dosyasına şunu ekleyi
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. 22 araç vardır:
+Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. Varsayılan olarak 22 araç vardır:
 
 | Ne için | Araçlar (hepsi `browser_` ile başlar) |
 |---|---|
@@ -169,10 +172,16 @@ Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. 22 araç v
 
 Tıklama, yazma ve ekran görüntüsü henüz yok; bunlar JavaScript ve sayfa düzeni gerektirir.
 
+Oturum gerektirmeyen sayfalar için `vein mcp --no-cookies --same-origin-redirects` kullanabilirsiniz.
+İlk seçenek üç çerez aracını da kaldırır. İkincisi her gezintinin yönlendirmelerini ayrı ayrı sınırlar;
+asistan yine başka bir siteyi doğrudan açabilir. HTTP'den HTTPS'ye geçiş de origin'i değiştirdiğinden
+doğrudan son HTTPS adresiyle başlayın. Bu seçenekler Chrome ile kullanılamaz.
+
 Asistanın neye izinli olduğuna sunucuyu eklerken siz karar verirsiniz: `--allow-private-network`, `--proxy`,
 `--browser-headers`, `--user-agent`, `--obey-robots`, `--timeout` ve `--verbose`, `fetch` komutundaki gibi
-çalışır. Hiçbir araç bunları değiştiremez ve dosya yazamaz. Bütün sekmeler aynı çerezleri kullanır; program
-kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, etkin sekmeyi de paylaşır.
+çalışır. Hiçbir araç bunları değiştiremez ve dosya yazamaz. Varsayılan olarak bütün sekmeler aynı çerezleri
+kullanır; program kapanınca çerezler silinir. Sekmeleri ve çerezleri ayrı tutmak için her asistanı
+ayrı bir sunucu sürecine bağlayın.
 
 ## Bilmekte fayda var
 
@@ -185,9 +194,11 @@ kapanınca çerezler silinir. Çalışan tek bir sunucuyu paylaşan asistanlar, 
 - **Vein'in kendi HTTP istemcisi, siz izin vermedikçe özel ağ adreslerini reddeder.** Bu, yönlendirmeden sonra ve herkese açık bir ad
   özel bir adresi gösterdiğinde de geçerlidir. Yani bir sayfa Vein'i modeminize veya bulut sunucunuzun
   kimlik servisine yönlendiremez. Proxy kullanırken adları proxy çözer ve bu denetim onun işidir.
-- **Kimlik bilgileri, adını verdiğiniz sitede kalır.** Yönlendirme başka bir origin'e (şema, ad ve port
+  Özel ağ erişimi istemiyorsanız `VEIN_ALLOW_PRIVATE_NETWORK` ortam değişkenini tanımlamayın.
+- **Yönlendirmede hangi başlıkların iletildiğine dikkat edin.** Yönlendirme başka bir origin'e (şema, ad ve port
   üçlüsü) giderse Vein, `--header` ile verilen `Authorization`, `Cookie` ve `Proxy-Authorization`
-  başlıklarını göndermez. Diğer başlıklar gitmeye devam eder.
+  başlıklarını göndermez. Diğer başlıklar varsayılan olarak iletilir. Özel başlıkların ilk siteyle
+  sınırlı kalması için `--same-origin-redirects` kullanın.
 - **Sertifikalar her zaman denetlenir.** Bunu kapatan bir seçenek yoktur.
 
 ## Neler çalışıyor
@@ -208,10 +219,18 @@ Bölümlerin Firefox ve diğer araçlarla nasıl karşılaştırıldığını [t
 
 ## Geliştirme
 
+Linux x86-64 üzerinde Docker ile tüm Blood testlerini çalıştırmak için proje dizininde
+`./tools/test.sh` komutunu verin. İlk çalıştırmada Blood ve test bağımlılıkları bir Fedora imajına
+kurulur. Testler dış ağa bağlanmadan çalışır. Yalnızca JavaScript motorunu sınamak için
+`./tools/test.sh pkg/v8` kullanın.
+
+Docker olmadan `pkg/v8` testleri için aynı sürüme ait [V8 13.6 başlık dosyaları ve kütüphaneleri](docs/DESIGN.md#v8)
+gerekir (Fedora 43'te `v8-13.6-devel` ve `nodejs24-libs`). Ağ testleri Node.js ve Python 3 kullanır.
+
 ```sh
 blood check                                   # türler ve izinler
 blood test pkg/html apps/vein                 # bazı paketlerin testleri
-blood test                                    # hepsi; pkg/v8 için V8 başlık dosyaları gerekir
+blood test                                    # V8 dahil tüm paketler
 node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
 node apps/vein/check_mcp.mjs ./vein           # aynısı, vein mcp için
 python3 apps/vein/browser_test.py ./vein      # aynısını vein-browser.py için Chrome ile yapar

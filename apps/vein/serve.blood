@@ -14,7 +14,7 @@ priv fn serve(asked: Options) -> u8
     if ssrf.env_allows_private_network() { o.allow_private = true }
     try {
         let session = Session.new(o)?
-        let server = mcp.Server.new("vein", VERSION, GUIDE, tools())
+        let server = mcp.Server.new("vein", VERSION, GUIDE, tools(o))
         let chunk = std.bytes.Bytes.new()
         let line = std.bytes.Bytes.new()
         loop {
@@ -77,8 +77,8 @@ priv fn acts(name: str, description: str, schema: str) -> mcp.Tool {
     mcp.Tool { name: name.clone(), description: description.clone(), schema: schema.clone(), read_only: false }
 }
 
-priv fn tools() -> Vec<mcp.Tool> {
-    [
+priv fn tools(o: Options) -> Vec<mcp.Tool> {
+    let all: Vec<mcp.Tool> = [
         acts("browser_navigate", "Open a web page in the active tab. Returns its address and title.", r#"{"type":"object","properties":{"url":{"type":"string","description":"The address, http or https"}},"required":["url"]}"#)
         reads("browser_snapshot", "Read the page: address, title, links and controls with their refs, then the visible text.", MAX_CHARS)
         reads("browser_markdown", "Read the page as Markdown, with headings, lists, tables, code, links and images. Better than browser_snapshot for articles and documentation.", MAX_CHARS)
@@ -96,10 +96,12 @@ priv fn tools() -> Vec<mcp.Tool> {
         reads("browser_get_cookies", "List the cookies of this session, one JSON object a line.", r#"{"type":"object","properties":{"domain":{"type":"string","description":"Only cookies of this domain"}}}"#)
         acts("browser_set_cookie", "Add or replace a cookie, for example to use a session you already have.", r#"{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"domain":{"type":"string","description":"For example example.com. Subdomains get the cookie too"},"path":{"type":"string","description":"Default: /"},"secure":{"type":"boolean","description":"Only over https"},"http_only":{"type":"boolean"}},"required":["name","value","domain"]}"#)
         acts("browser_clear_cookies", "Delete all cookies of this session.", NO_ARGUMENTS)
-        acts("browser_tab_new", "Open a tab and make it the active one. All tabs share their cookies.", r#"{"type":"object","properties":{"url":{"type":"string","description":"A page to open in it"}}}"#)
+        acts("browser_tab_new", if o.no_cookies { "Open a tab and make it the active one." } else { "Open a tab and make it the active one. All tabs share their cookies." }, r#"{"type":"object","properties":{"url":{"type":"string","description":"A page to open in it"}}}"#)
         reads("browser_tab_list", "List the open tabs. A * marks the active one.", NO_ARGUMENTS)
         acts("browser_tab_switch", "Make another tab the active one.", r#"{"type":"object","properties":{"tab_id":{"type":"string","description":"For example tab-2"}},"required":["tab_id"]}"#)
         acts("browser_tab_close", "Close a tab, or the active one without tab_id.", r#"{"type":"object","properties":{"tab_id":{"type":"string"}}}"#)
-        acts("browser_close", "Close all tabs. The cookies stay.", NO_ARGUMENTS)
+        acts("browser_close", if o.no_cookies { "Close all tabs." } else { "Close all tabs. The cookies stay." }, NO_ARGUMENTS)
     ]
+    all.retain { tool => allows_tool(o, tool.name) }
+    all
 }

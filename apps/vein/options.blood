@@ -41,11 +41,13 @@ fetch and mcp:
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
   --obey-robots             Do not fetch what the site's robots.txt forbids
+  --same-origin-redirects   Stop if a redirect changes scheme, host or port
+  --no-cookies              Neither store nor send cookies. Omit the cookie tools in mcp
   --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
   --verbose                 Say on standard error what happens
 
 Chrome runs the scripts of a page, which Vein's HTTP client does not. It needs Python 3.11+, Playwright and
-Chrome, and does not go with header, proxy, robots and private network options.
+Chrome, and cannot use custom headers, proxy, robots, private network, cookie or redirect options.
 
 Exit status: 0 on success, 1 on failure, 2 for a command line error.
 JSON and Markdown treat HTTP errors as failures. Other formats can still print the error page.
@@ -72,6 +74,8 @@ pub struct Options {
     pub chrome: Chrome = .Off
     pub proxy: Option<str> = .None
     pub obey_robots: bool = false
+    pub same_origin_redirects: bool = false
+    pub no_cookies: bool = false
     pub allow_private: bool = false
     pub verbose: bool = false
     /// How many bytes of a page count. No option of the command line changes it.
@@ -134,6 +138,8 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
                 continue
             }
             "--obey-robots" => { o.obey_robots = true; continue }
+            "--same-origin-redirects" => { o.same_origin_redirects = true; continue }
+            "--no-cookies" => { o.no_cookies = true; continue }
             "--allow-private-network" => { o.allow_private = true; continue }
             "--verbose" | "-v" => { o.verbose = true; continue }
             _ => if !is_for_output(name) && !is_for_requests(name) { fail UsageError { message: "unknown option: $name" } }
@@ -181,13 +187,15 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     let structured = o.dump is .Json | .Markdown
     if !(o.chrome is .Off) && !structured { fail UsageError { message: "$browser_option needs JSON or Markdown output" } }
     // An external browser cannot apply Vein's request policy.
-    if explicit_agent || o.browser_headers || !o.headers.is_empty() || o.proxy is .Some(_) || o.obey_robots || o.allow_private {
-        if !(o.chrome is .Off) { fail UsageError { message: "$browser_option cannot use custom headers, a proxy, --obey-robots or --allow-private-network" } }
+    let custom_headers = explicit_agent || o.browser_headers || !o.headers.is_empty()
+    if !(o.chrome is .Off) && (custom_headers || o.proxy is .Some(_) || o.obey_robots || o.allow_private || o.no_cookies || o.same_origin_redirects) {
+        fail UsageError { message: "$browser_option cannot use custom headers, a proxy, --obey-robots, --allow-private-network, --no-cookies or --same-origin-redirects" }
     }
     if structured { o.browser_headers = true }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
     // --header wins, including for the agent whose robots.txt rules apply.
     for (name, value) in o.headers {
+        if o.no_cookies && name.eq_ignore_ascii_case("Cookie") { fail UsageError { message: "--no-cookies cannot be used with a Cookie header" } }
         if name.eq_ignore_ascii_case("User-Agent") { o.user_agent = value.clone() }
     }
     if serves { return .Mcp(o) }
@@ -207,7 +215,7 @@ priv fn is_for_server(name: str) -> bool {
 priv fn is_for_requests(name: str) -> bool {
     match name {
         "--browser" | "--show-browser" | "--no-browser" | "--browser-headers" | "--obey-robots" | "--allow-private-network" | "--verbose" | "-v"
-            | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
+            | "--user-agent" | "--proxy" | "--timeout" | "--header" | "--same-origin-redirects" | "--no-cookies" => true
         _ => false
     }
 }

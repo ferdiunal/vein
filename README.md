@@ -21,7 +21,8 @@ Blood vessels that carry blood towards the heart
 
 Download the program for Linux on x86-64 from the [releases](https://github.com/ferdiunal/vein/releases).
 It needs OpenSSL 3 and glibc 2.34 or newer, so it runs on Ubuntu 22.04, Debian 12, Fedora 36
-and anything newer. A bare container also needs the `ca-certificates` package.
+and anything newer. A bare container also needs the `ca-certificates` package. Neither the command
+line nor the MCP server needs a separate installation of V8 or Node.js.
 
 ```sh
 sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
@@ -30,7 +31,7 @@ tar xzf vein-0.5.0-linux-x86_64.tar.gz
 ```
 
 To build it yourself, you need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
-clang, and the OpenSSL 3 headers (`openssl-devel` or `libssl-dev`):
+Clang 16 or newer, and the OpenSSL 3 headers (`openssl-devel` or `libssl-dev`):
 
 ```sh
 git clone https://github.com/ferdiunal/vein && cd vein
@@ -76,6 +77,8 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--user-agent TEXT` | Override the user agent, including with `--browser-headers` |
 | `--proxy URL` | `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h` |
 | `--obey-robots` | Do not fetch what the site's `robots.txt` forbids |
+| `--same-origin-redirects` | Stop before following a redirect to another scheme, host or effective port, including for `robots.txt` |
+| `--no-cookies` | Ignore `Set-Cookie` and send no cookies. Cannot be combined with a `Cookie` header |
 | `--allow-private-network` | Allow addresses such as `127.0.0.1` and `192.168.0.1` |
 | `--verbose`, `-v` | Print every request and its status on standard error |
 
@@ -160,7 +163,7 @@ For Claude Desktop and most other clients, add this to their configuration file:
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-A page is loaded once and can then be asked many questions. There are 22 tools:
+A page is loaded once and can then be asked many questions. By default there are 22 tools:
 
 | To | Tools, each starting with `browser_` |
 |---|---|
@@ -172,10 +175,15 @@ A page is loaded once and can then be asked many questions. There are 22 tools:
 
 There is no clicking, typing or screenshot yet, because those need JavaScript and layout.
 
+For public pages that need no session, try `vein mcp --no-cookies --same-origin-redirects`.
+The first option also removes the three cookie tools. The second applies to each navigation, not
+to the whole session: the assistant can still open a different site directly. Even a redirect from
+HTTP to HTTPS changes the origin, so start with the final HTTPS URL. Neither option works with Chrome.
+
 You decide what the assistant may do when you add the server: `--allow-private-network`, `--proxy`,
 `--browser-headers`, `--user-agent`, `--obey-robots`, `--timeout` and `--verbose` work as in `fetch`. No tool
-can change them, and none writes a file. All tabs share one set of cookies, which is gone when the program
-ends. Assistants that share one running server also share its active tab.
+can change them, and none writes a file. By default all tabs share one set of cookies, which is gone
+when the program ends. Run a separate server per assistant to keep their tabs and cookies apart.
 
 ## Good to know
 
@@ -186,9 +194,11 @@ ends. Assistants that share one running server also share its active tab.
   With `--browser-headers`, the page must be allowed for both Vein and the user agent sent.
 - **The native HTTP client refuses private addresses** unless you allow them, also after a redirect and also when a public
   name points to one. So a page cannot send Vein to your router or to a cloud's metadata service. With a
-  proxy, the proxy looks names up, and that check is its job.
-- **Credentials stay with the site you name.** When a redirect leads to another origin, Vein drops
-  `Authorization`, `Cookie` and `Proxy-Authorization` headers given with `--header`. Other headers go along.
+  proxy, the proxy looks names up, and that check is its job. Leave `VEIN_ALLOW_PRIVATE_NETWORK`
+  unset unless you intend to allow private addresses.
+- **Check which headers follow redirects.** When a redirect leads to another origin, Vein drops
+  `Authorization`, `Cookie` and `Proxy-Authorization` headers given with `--header`. Other headers go along
+  by default. Use `--same-origin-redirects` to keep custom headers on the original site.
 - **Certificates are always checked.** There is no option to turn that off.
 
 ## What works
@@ -208,10 +218,17 @@ How the parts were compared with Firefox and other tools is in [the design notes
 
 ## Work on it
 
+To run all Blood tests on Linux x86-64 with Docker, run `./tools/test.sh` from the checkout.
+The first run downloads Blood and the test dependencies into a Fedora image. Tests run without
+external network access. Use `./tools/test.sh pkg/v8` for just the JavaScript engine.
+
+For local tests, `pkg/v8` needs matching [V8 13.6 headers and libraries](docs/DESIGN.md#v8)
+(`v8-13.6-devel` and `nodejs24-libs` on Fedora 43). The network tests use Node.js and Python 3.
+
 ```sh
 blood check                                   # types and permissions
 blood test pkg/html apps/vein                 # the tests of some packages
-blood test                                    # all of them; pkg/v8 needs the V8 headers
+blood test                                    # all packages, including V8
 node apps/vein/check.mjs ./vein               # the program against a small local site
 node apps/vein/check_mcp.mjs ./vein           # the same for vein mcp
 python3 apps/vein/browser_test.py ./vein      # the same with Chrome, for vein-browser.py

@@ -84,6 +84,16 @@ check and the cache live there.
   a response forbids, and it keeps the sites that load a resource apart, as browsers do.
 - **Headers of one request stay with that request.** An interceptor that adds a header changes no other.
 
+**Optional limits on a visit.** [RFC 9110 §15.4](https://www.rfc-editor.org/rfc/rfc9110#section-15.4)
+asks callers to consider sensitive fields beyond `Authorization` and `Cookie`. Instead of guessing what
+a custom header carries, `--same-origin-redirects` stops the visit before contacting another origin.
+This includes the separate `robots.txt` request: a refused redirect there counts as unavailable rules,
+so the page is not loaded. The flag does not restrict the first URL or replace private address checks.
+
+`--no-cookies` ignores `Set-Cookie` ([RFC 6265 §5.2](https://www.rfc-editor.org/rfc/rfc6265#section-5.2))
+and skips the jar when building a request. An explicit `Cookie` header conflicts with the option.
+This is not an anonymous mode: a site still sees the network address and other request headers.
+
 **`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
 `robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow
 links on their own.
@@ -112,6 +122,9 @@ answered one after another.
   element of another page. The tree is not changed for it.
 - **Rights.** What a page says can steer the model, so a tool cannot widen what the command line allows:
   private addresses, proxy, user agent, `robots.txt`. `--header` is refused, since it would go to every site.
+  With `--no-cookies`, the server neither lists nor accepts the three cookie tools. Since the tool list
+  now depends on startup options, its [cache hints](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)
+  are private with zero lifetime. Discovery is unchanged.
 - **Limits.** The server lives long, so no page may fill its memory or keep it busy. A page counts up to
   20 MiB and a weight of a million, which is about 300 MB, and says so when it had more. The weight is its
   nodes, attributes and the parser's long searches. All tabs together may weigh three million. An answer has about 200,000 characters, addresses over 8,000 characters count as none, and
