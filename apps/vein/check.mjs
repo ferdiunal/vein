@@ -39,6 +39,11 @@ const site = {
   '/two': () => to('three?x=1', 307, { 'set-cookie': 'd=4' }),
   '/three?x=1': (r) => html(`<p>cookie: ${r.headers.cookie}</p><p>agent: ${r.headers['user-agent']}</p><p>x: ${r.headers['x-test']}</p>`),
   '/latest': () => to('/article'),
+  '/near': () => to('/secrets'),
+  '/away': () => to(`${origin(elsewhere)}/secrets`),
+  '/there-and-back': () => to(`${origin(elsewhere)}/return`),
+  '/return': () => to(`${origin(server)}/secrets`),
+  '/secrets': ({ headers: h }) => html(`<p>${h.authorization} ${h['proxy-authorization']} ${h.cookie} ${h['x-test']}</p>`),
   '/article': article,
   '/interstitial': () => html(interstitial),
   '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
@@ -52,7 +57,9 @@ const site = {
   '/private': () => html('<p>private</p>'),
 }
 
-const server = http.createServer((request, response) => {
+const origin = (s) => `http://127.0.0.1:${s.address().port}`
+
+function answer(request, response) {
   hits.push(request.url)
   if (request.url === '/robots.txt') robotsWithBrowserHeaders = hasBrowserHeaders(request.headers)
   const [status, headers, body, end] = (site[request.url] ?? site['/missing'])(request)
@@ -60,7 +67,11 @@ const server = http.createServer((request, response) => {
   if (end !== 'cut') return response.end(body)
   response.write(body)
   setTimeout(() => response.destroy(), 100)
-})
+}
+
+const server = http.createServer(answer)
+// The same site on another port, which makes it another origin.
+const elsewhere = http.createServer(answer)
 
 const run = (args, env = {}, input = '') =>
   new Promise((done, reject) => {
@@ -82,8 +93,9 @@ function has(what, got, part) {
   console.log(`FAIL ${what}\n  got ${JSON.stringify(got)}\n  without ${JSON.stringify(part)}`)
 }
 
-server.listen(0, '127.0.0.1', async () => {
-  const base = `http://127.0.0.1:${server.address().port}`
+for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '127.0.0.1', ready))
+{
+  const base = origin(server)
   const open = (path, ...more) => run(['fetch', base + path, '--allow-private-network', ...more])
   const parse = (input, ...more) => run(['parse', base + '/science/article', ...more], {}, input)
 
@@ -117,6 +129,14 @@ server.listen(0, '127.0.0.1', async () => {
   r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
   same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.2.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
   same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
+  const secrets = ['--header', 'Authorization: Bearer key', '--header', 'proxy-authorization: Basic key', '--header', 'COOKIE: id=key', '--header', 'X-Test: yes']
+  for (const [path, reached] of [
+    ['/near', 'Bearer key Basic key id=key yes'],
+    ['/away', 'undefined undefined undefined yes'],
+    ['/there-and-back', 'undefined undefined undefined yes'],
+  ]) {
+    same(`credentials after ${path}`, (await open(path, '--dump', 'text', ...secrets)).out, `${reached}\n`)
+  }
   hits = []
   r = await open('/loop')
   same('endless redirects', `${r.code} ${r.err} ${hits.length}`, '1 vein: more than 20 redirects\n 21')
@@ -182,7 +202,6 @@ server.listen(0, '127.0.0.1', async () => {
   same('wrong usage', (await run(['fetch'])).code, 2)
 
   console.log(failed ? `${failed} checks failed` : 'every check passed')
-  server.closeAllConnections()
-  server.close()
+  for (const s of [server, elsewhere]) { s.closeAllConnections(); s.close() }
   process.exitCode = failed ? 1 : 0
-})
+}

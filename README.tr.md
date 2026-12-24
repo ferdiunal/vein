@@ -91,6 +91,9 @@ içeriğin geldiğinden emin olmak için `--require` kullanın.
 - **Özel ağ adresleri, siz izin vermedikçe reddedilir.** Bu, yönlendirmeden sonra ve herkese açık bir ad
   özel bir adresi gösterdiğinde de geçerlidir. Yani bir sayfa Vein'i modeminize veya bulut sunucunuzun
   kimlik servisine yönlendiremez. Proxy kullanırken adları proxy çözer ve bu denetim onun işidir.
+- **Kimlik bilgileri, adını verdiğiniz sitede kalır.** Yönlendirme başka bir origin'e (şema, ad ve port
+  üçlüsü) giderse Vein, `--header` ile verilen `Authorization`, `Cookie` ve `Proxy-Authorization`
+  başlıklarını göndermez. Diğer başlıklar gitmeye devam eder.
 - **Sertifikalar her zaman denetlenir.** Bunu kapatan bir seçenek yoktur.
 
 ## Neler çalışıyor

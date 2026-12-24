@@ -88,6 +88,8 @@ Use `--require` to check that the expected content is present.
 - **Private addresses are refused** unless you allow them, also after a redirect and also when a public
   name points to one. So a page cannot send Vein to your router or to a cloud's metadata service. With a
   proxy, the proxy looks names up, and that check is its job.
+- **Credentials stay with the site you name.** When a redirect leads to another origin, Vein drops
+  `Authorization`, `Cookie` and `Proxy-Authorization` headers given with `--header`. Other headers go along.
 - **Certificates are always checked.** There is no option to turn that off.
 
 ## What works

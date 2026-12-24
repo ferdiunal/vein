@@ -64,34 +64,50 @@ pub fn visit(o: Options) -> Page
         .Err(e) => fail VisitError { message: e.message }
         .Ok(client) => {
             defer wire.Client.close(move client)
-            follow(client, mut v, url, MAX_REDIRECTS, true)?
+            follow(client, mut v, url, MAX_REDIRECTS, true, true)?
         }
     }
 }
 
 /// Fetches `start` and follows up to `limit` redirects. `robots.txt` itself is not a `page`.
-priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64, is_page: bool) -> Page
+///
+/// `is_trusted` says whether `start` may see the user's credentials. As in browsers, a redirect to another
+/// origin ends that, also when a later one leads back.
+priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64, is_page: bool, is_trusted: bool) -> Page
     needs { wire.Services, wire.Resolver, std.sys.Stdio }
     fails { VisitError } {
     let url = start.clone()
+    let sends_credentials = is_trusted
     let count: u64 = 0
     loop {
         if url.scheme != "http" && url.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${url.scheme}" } }
         refuse_private_host(v.options, url)?
-        if is_page && v.options.obey_robots { obey_robots(client, mut v, url)? }
-        let (page, target) = load(client, mut v, url, if is_page { 104_857_600 } else { MAX_ROBOTS })?
+        if is_page && v.options.obey_robots { obey_robots(client, mut v, url, sends_credentials)? }
+        let (page, target) = load(client, mut v, url, if is_page { 104_857_600 } else { MAX_ROBOTS }, sends_credentials)?
         if v.options.verbose { std.sys.Stdio.eprintln("vein: ${page.status} ${url.text}") }
         let .Some(location) = target else { return page }
         if count == limit { fail VisitError { message: "more than $limit redirects" } }
         count += 1
         let next = try url.resolve(location)
         let .Ok(to) = next else { fail VisitError { message: "a redirect to something that is not a URL: $location" } }
+        if origin(to) != origin(url) { sends_credentials = false }
         url = to.clone()
     }
 }
 
+priv fn origin(url: std.url.Url) -> str {
+    let port = url.port ?? if url.scheme == "https" { 443 } else { 80 }
+    "${url.scheme}://${url.host}:$port"
+}
+
+/// Headers from `--header` that only the origin the user named may see.
+priv fn is_credential(name: str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
 /// One request. The second part is where a redirect points to.
-priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64) -> (Page, Option<str>)
+priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64, sends_credentials: bool) -> (Page, Option<str>)
     needs { wire.Services, wire.Resolver }
     fails { VisitError } {
     let request = wire.Request.new("GET", url)
@@ -109,7 +125,9 @@ priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64)
         }
         request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
         if cookies != "" { request.headers.insert("Cookie", cookies)? }
-        for (name, value) in v.options.headers { request.headers.insert(name, value)? }
+        for (name, value) in v.options.headers {
+            if sends_credentials || !is_credential(name) { request.headers.insert(name, value)? }
+        }
     }
     if added is .Err(_) { fail VisitError { message: "a header has a character that cannot be sent" } }
     let sent = try client.send(request)
@@ -158,14 +176,14 @@ priv fn is_localhost(host: str) -> bool {
 }
 
 /// RFC 9309 2.3.1: no `robots.txt` allows everything, and a server that cannot answer allows nothing.
-priv fn obey_robots(client: wire.Client, mut v: Visit, url: std.url.Url)
+priv fn obey_robots(client: wire.Client, mut v: Visit, url: std.url.Url, sends_credentials: bool)
     needs { wire.Services, wire.Resolver, std.sys.Stdio }
     fails { VisitError } {
-    let origin = "${url.scheme}://${url.host}:${url.port ?? 0}"
+    let origin = origin(url)
     if !v.robots.contains(origin) {
         let file = try url.resolve("/robots.txt")
         let .Ok(address) = file else { fail VisitError { message: "this is not a URL: ${url.text}" } }
-        let rules: str = match try follow(client, mut v, address, MAX_ROBOTS_REDIRECTS, false) {
+        let rules: str = match try follow(client, mut v, address, MAX_ROBOTS_REDIRECTS, false, sends_credentials) {
             .Ok(p) => if p.status >= 200 && p.status < 300 { std.text.from_utf8_lossy(p.body) } else if p.status >= 500 { ALLOW_NOTHING } else { "" }
             .Err(_) => ALLOW_NOTHING
         }
