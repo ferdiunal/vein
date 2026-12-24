@@ -1,0 +1,250 @@
+/// Output for structured pages. Inspect only the main offer, never related items or reviews.
+namespace vein
+
+@derive(std.Json)
+priv struct Offer {
+    title: str
+    price: str
+    availability: Option<str> = .None
+    seller: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DocumentText {
+    title: str
+    text: str
+}
+
+priv fn single_line(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+priv fn first_text(t: dom.DomTree, css: str) -> str {
+    let .Ok(.Some(id)) = try selectors.query_selector(t, css) else { return "" }
+    if is_below_hidden(t, id) { "" } else { single_line(visible_text(t, id)) }
+}
+
+priv fn is_below_hidden(t: dom.DomTree, id: dom.NodeId) -> bool {
+    for parent in t.ancestors(id) {
+        if t.node(parent) is .Some(n) && skip_page_node(n) { return true }
+    }
+    false
+}
+
+priv fn present(text: str) -> Option<str> {
+    if text.is_empty() { .None } else { .Some(text.clone()) }
+}
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    if v.is_number() { return v.encode() }
+    v.as_str() ?? ""
+}
+
+priv fn amount(raw: str, currency: str) -> str {
+    if raw.is_empty() || raw.len() > 32 { return "" }
+    let point = raw.find_byte_in(0, raw.len(), '.')
+    if point == 0 || point + 1 == raw.len() { return "" }
+    for i in 0..raw.len() {
+        if i != point && !std.text.is_ascii_digit(raw.byte(i)) { return "" }
+    }
+    if currency != "TRY" && currency != "TL" {
+        return if currency.is_empty() { raw.clone() } else { "$raw $currency" }
+    }
+    let result = ""
+    for i in 0..point {
+        if i > 0 && (point - i) % 3 == 0 { result.push(".") }
+        result.push(raw[i..i+1])
+    }
+    if point < raw.len() {
+        result.push(",")
+        result.push(raw[point+1..])
+        if point + 2 == raw.len() { result.push("0") }
+    }
+    result.push(" TL")
+    result
+}
+
+priv fn stock(value: str) -> Option<str> {
+    if value.ends_with("InStock") { return .Some("Stokta var") }
+    if value.ends_with("OutOfStock") { return .Some("Stokta yok") }
+    if value.ends_with("PreOrder") { return .Some("Ön sipariş") }
+    present(value)
+}
+
+priv fn read_offer(item: std.json.Value, sale: std.json.Value) -> Option<Offer> {
+    let title = single_line(field(item, "name"))
+    let price = amount(field(sale, "price"), field(sale, "priceCurrency"))
+    if title.is_empty() || price.is_empty() { return .None }
+    let seller: Option<str> = if sale.get_view("seller") is .Some(s) { present(single_line(field(s, "name"))) } else { .None }
+    .Some(Offer { title, price, availability: stock(field(sale, "availability")), seller })
+}
+
+/// What the JSON-LD of a page says about its products.
+priv struct Products {
+    /// The product with the code from the address turned up. It may be sold out and have no offer.
+    is_named: bool = false
+    named: Option<Offer> = .None
+    /// A product with another code turned up.
+    has_other: bool = false
+    /// The first product without a code to compare, and whether there are more. Pages often describe one twice.
+    title: Option<str> = .None
+    has_more: bool = false
+    offer: Option<Offer> = .None
+}
+
+/// The offer the page is about. Next to other products, one without a code can be anything.
+priv fn Products.main_offer(p: Products) -> Option<Offer> {
+    if p.is_named { p.named.clone() } else if p.has_other || p.has_more { .None } else { p.offer.clone() }
+}
+
+priv fn Products.read(mut p: Products, value: std.json.Value, expected: str, depth: u64) {
+    if depth > 5 { return }
+    if value.is_array() {
+        for i in 0..value.len() { if value.at_view(i) is .Some(one) { p.read(one, expected, depth + 1) } }
+        return
+    }
+    if !value.is_object() { return }
+    if is_product(value) { p.add(value, expected) }
+    for key in ["mainEntity", "@graph"] {
+        if value.get_view(key) is .Some(child) { p.read(child, expected, depth + 1) }
+    }
+}
+
+priv fn Products.add(mut p: Products, product: std.json.Value, expected: str) {
+    let sku = field(product, "sku")
+    if !expected.is_empty() && !sku.is_empty() {
+        if !sku.eq_ignore_ascii_case(expected) { p.has_other = true; return }
+        p.is_named = true
+        if p.named is .None { p.named = first_offer(product) }
+        return
+    }
+    let title = single_line(field(product, "name"))
+    match p.title { .Some(first) => if first != title { p.has_more = true }, .None => p.title = .Some(title) }
+    if p.offer is .None { p.offer = first_offer(product) }
+}
+
+priv fn is_product(value: std.json.Value) -> bool {
+    let .Some(kind) = value.get_view("@type") else { return false }
+    if !kind.is_array() { return (kind.as_str() ?? "") == "Product" }
+    for i in 0..kind.len() {
+        if kind.at_view(i) is .Some(one) && (one.as_str() ?? "") == "Product" { return true }
+    }
+    false
+}
+
+priv fn first_offer(product: std.json.Value) -> Option<Offer> {
+    let .Some(offers) = product.get_view("offers") else { return .None }
+    if !offers.is_array() { return read_offer(product, offers) }
+    for i in 0..offers.len() {
+        if offers.at_view(i) is .Some(sale) && read_offer(product, sale) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn item_code(path: str) -> str {
+    for marker in ["/dp/", "/gp/product/"] {
+        let .Ok(start) = try path.find(marker) else { continue }
+        let at = start + marker.len()
+        let end = path.find_byte_in(at, path.len(), '/')
+        if end - at != 10 { continue }
+        for i in at..end { if !std.text.is_ascii_alnum(path.byte(i)) { return "" } }
+        let code: str = path[at..end].clone()
+        return std.text.ascii_upper_str(code)
+    }
+    ""
+}
+
+/// A final -p- segment can identify an offer with a numeric or mixed SKU.
+priv fn path_sku(path: str) -> str {
+    let .Ok(mark) = try path.rfind("-p-") else { return "" }
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    if end <= mark + 3 || end - mark > 67 { return "" }
+    let digit = false
+    for i in mark + 3..end {
+        if !std.text.is_ascii_alnum(path.byte(i)) { return "" }
+        if std.text.is_ascii_digit(path.byte(i)) { digit = true }
+    }
+    if digit { path[mark + 3..end].clone() } else { "" }
+}
+
+priv fn local_price(text: str) -> str {
+    let clean = std.text.replace(text, " ", " ")
+    for currency in ["TL", "₺"] {
+        let .Ok(end) = try clean.find(currency) else { continue }
+        let before = clean[..end].trim()
+        let start = before.len()
+        while start > 0 {
+            let c = before.byte(start - 1)
+            if !std.text.is_ascii_digit(c) && c != '.' && c != ',' { break }
+            start -= 1
+        }
+        if start < before.len() && std.text.is_ascii_digit(before.byte(start)) {
+            return "${before[start..]} $currency"
+        }
+    }
+    ""
+}
+
+/// These checks apply to the whole document even when only a subtree will be printed.
+priv fn checked_sku(t: dom.DomTree, path: str) -> str fails { selectors.SelectorError, VisitError } {
+    let code = item_code(path)
+    if !code.is_empty() && selectors.query_selector(t, "#ASIN:not([value=\"$code\"])")? is .Some(_) {
+        fail VisitError { message: "the page identifies a different item" }
+    }
+    if selectors.query_selector(t, "form[action*='validateCaptcha'], #challenge-form")? is .Some(_) {
+        fail VisitError { message: "no item or price in the response. Verification may be required" }
+    }
+    if code.is_empty() { path_sku(path) } else { code }
+}
+
+/// Whether the page shows the item with the `code` from its address. A verification page does not.
+priv fn shows_item(t: dom.DomTree, code: str, base: std.url.Url) -> bool {
+    if !first_text(t, "#productTitle").is_empty() { return true }
+    if (try selectors.query_selector(t, "#ASIN[value=\"$code\"]")) is .Ok(.Some(_)) { return true }
+    let products = Products {}
+    for value in page_data(t, [t.document()], "", base, false).jsonld { products.read(value, code, 0) }
+    products.is_named || products.main_offer() is .Some(_)
+}
+
+priv fn page_offer(t: dom.DomTree, expected: str, jsonld: Vec<std.json.Value>) -> Option<Offer>
+    fails { VisitError } {
+    let name = first_text(t, "#productTitle")
+    if !name.is_empty() {
+        for selector in ["#apex-pricetopay-accessibility-label", "#corePrice_feature_div .a-price .a-offscreen", "#priceblock_ourprice"] {
+            let price = local_price(first_text(t, selector))
+            if !price.is_empty() {
+                let seller = first_text(t, "#sellerProfileTriggerId")
+                if seller.is_empty() { seller = first_text(t, "#merchantInfoFeature_feature_div .offer-display-feature-text") }
+                return .Some(Offer { title: name.clone(), price, availability: present(first_text(t, "#availability")),
+                    seller: present(seller) })
+            }
+        }
+    }
+    let products = Products {}
+    for value in jsonld { products.read(value, expected, 0) }
+    if products.main_offer() is .Some(found) {
+        let result = found.clone()
+        // The heading can include a package size omitted from the structured name.
+        let heading = first_text(t, "h1")
+        if heading.starts_with(result.title) { result.title = heading }
+        let seller = first_text(t, "[data-test-id=buyBox-seller] a[title]")
+        if !seller.is_empty() { result.seller = .Some(seller) }
+        return .Some(result)
+    }
+    if products.has_other && !products.is_named && products.title is .None { fail VisitError { message: "the page identifies a different item" } }
+    .None
+}
+
+priv fn escape_field(value: str) -> str {
+    let text = ""
+    markdown_escape(mut text, single_line(value), false)
+    text
+}
+
+priv fn offer_markdown(offer: Offer) -> str {
+    let text = "# ${escape_field(offer.title)}\n\n- **Fiyat:** ${escape_field(offer.price)}\n"
+    if offer.availability is .Some(s) { text.push("- **Stok:** ${escape_field(s)}\n") }
+    if offer.seller is .Some(s) { text.push("- **Satıcı:** ${escape_field(s)}\n") }
+    text
+}
