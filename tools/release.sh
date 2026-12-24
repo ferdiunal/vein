@@ -13,6 +13,8 @@ blood check > /dev/null
 blood build vein.main --release -o "$stage/vein" > /dev/null
 [ "$("$stage/vein" --version)" = "vein $version" ]
 node apps/vein/check.mjs "$stage/vein"
+cp apps/vein/vein-browser.py "$stage/"
+python3 apps/vein/browser_test.py "$stage/vein"
 
 cp README.md LICENSE NOTICE "$stage/"
 # The picture of the README is not in the archive.

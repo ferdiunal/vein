@@ -13,6 +13,11 @@ priv struct Text {
 /// The text below `root`: one line a block, white space as a browser collapses it, and nothing from
 /// scripts, styles and hidden elements. Style sheets are not read, so what only they hide is still here.
 pub fn visible_text(t: dom.DomTree, root: dom.NodeId) -> str {
+    visible_text_below(t, root, false)
+}
+
+/// A nested table gets its own rows in JSON. Do not repeat them in every enclosing cell.
+priv fn visible_text_below(t: dom.DomTree, root: dom.NodeId, skip_tables: bool) -> str {
     let text = Text {}
     // Each node comes up twice: before its children, and after them. A page can nest deeper than a call
     // stack goes, so the stack is a list.
@@ -26,6 +31,7 @@ pub fn visible_text(t: dom.DomTree, root: dom.NodeId) -> str {
         }
         let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
         if !is_done && (is_unseen(name) || node.get_attribute("hidden") is .Some(_)) { continue }
+        if skip_tables && name == "table" { text.break_lines(1); continue }
         text.break_lines(breaks_around(name))
         if name == "pre" { text.pre = if is_done { text.pre - 1 } else { text.pre + 1 } }
         if is_done {

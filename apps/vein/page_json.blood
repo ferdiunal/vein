@@ -1,0 +1,152 @@
+/// The visible page and its structured data travel together in a single JSON document.
+namespace vein
+
+@derive(std.Json)
+priv struct Heading { level: u64, text: str }
+
+@derive(std.Json)
+priv struct Link { href: str, text: str }
+
+@derive(std.Json)
+priv struct Image { src: str, alt: str }
+
+@derive(std.Json)
+priv struct Metadata { name: str, content: str }
+
+@derive(std.Json)
+priv struct PageData {
+    url: str
+    text: str = ""
+    headings: Vec<Heading> = []
+    links: Vec<Link> = []
+    images: Vec<Image> = []
+    meta: Vec<Metadata> = []
+    jsonld: Vec<std.json.Value> = []
+    tables: Vec<Vec<Vec<str>>> = []
+}
+
+@derive(std.Json)
+priv struct OrdinaryPage {
+    title: str
+    @std.Json(flatten: true)
+    data: PageData
+}
+
+@derive(std.Json)
+priv struct OfferPage {
+    @std.Json(flatten: true)
+    offer: Offer
+    @std.Json(flatten: true)
+    data: PageData
+}
+
+priv fn json_line<T: std.Json>(value: T) -> str {
+    let line = std.json.encode(value)
+    line.push("\n")
+    line
+}
+
+/// The head and JSON-LD scripts carry data even though their text is invisible.
+priv fn skip_page_node(n: dom.Node) -> bool {
+    let .Some(q) = n.as_element() else { return false }
+    n.get_attribute("hidden") is .Some(_) || (is_unseen(q.local) && q.local != "head" && q.local != "script")
+}
+
+/// Walk from the document so hidden ancestors still count when the selector matches a descendant.
+/// Each outermost selection contributes its text once. Markdown only needs the linked data.
+priv fn page_data(t: dom.DomTree, roots: Vec<dom.NodeId>, url: str, base: std.url.Url, full: bool) -> PageData {
+    let data = PageData { url: url.clone() }
+    let included = Vec.filled(t.node_slot_count(), false)
+    for root in roots { included[root.index()] = true }
+    let at: Option<dom.NodeId> = .Some(t.document())
+    while at is .Some(id) {
+        let .Some(n) = t.node(id) else { break }
+        if skip_page_node(n) {
+            at = t.next_after_subtree(t.document(), id)
+            continue
+        }
+        at = t.next_in_subtree(t.document(), id)
+        if n.parent is .Some(p) && included[p.index()] {
+            included[id.index()] = true
+        } else if included[id.index()] && full {
+            let text = visible_text(t, id)
+            if data.text.is_empty() { data.text = text }
+            else if !text.is_empty() {
+                data.text.push("\n")
+                data.text.push(text)
+            }
+        }
+        if !included[id.index()] { continue }
+        let .Some(q) = n.as_element() else { continue }
+        if q.local == "script" {
+            if n.get_attribute("type") is .Some(kind) && kind.trim().eq_ignore_ascii_case("application/ld+json") {
+                let text = t.text_content(id)
+                if text.len() > 2_097_152 { continue }
+                match move try std.json.Value.parse(text) {
+                    .Ok(value) => if value.is_object() || value.is_array() { data.jsonld.push(move value) }
+                    .Err(_) => ()
+                }
+            }
+        } else if full { data.collect(t, n, q.local, base) }
+    }
+    data
+}
+
+priv fn page_target(base: std.url.Url, raw: str, image: bool) -> Option<str> {
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    let .Ok(url) = try base.resolve(value) else { return .None }
+    if !url.userinfo.is_empty() { return .None }
+    if url.scheme == "http" || url.scheme == "https" || (!image && (url.scheme == "mailto" || url.scheme == "tel")) {
+        return .Some(url.text.clone())
+    }
+    .None
+}
+
+priv fn PageData.collect(mut data: PageData, t: dom.DomTree, n: dom.Node, name: str, base: std.url.Url) {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let text = single_line(visible_text(t, n.id))
+            if !text.is_empty() { data.headings.push(Heading { level: (name.byte(1) - '0').to_u64(), text }) }
+        }
+        "a" | "area" => if n.get_attribute("href") is .Some(raw) && page_target(base, raw, false) is .Some(href) {
+            data.links.push(Link { href: href.clone(), text: single_line(visible_text(t, n.id)) })
+        }
+        "img" => for key in ["src", "data-src"] {
+            if n.get_attribute(key) is .Some(raw) && page_target(base, raw, true) is .Some(src) {
+                let alt: str = match n.get_attribute("alt") { .Some(s) => s.to_owned(), .None => "" }
+                data.images.push(Image { src: src.clone(), alt })
+                break
+            }
+        }
+        "meta" => if n.get_attribute("content") is .Some(content) {
+            for key in ["name", "property", "itemprop"] {
+                if n.get_attribute(key) is .Some(label) && !label.trim().is_empty() {
+                    data.meta.push(Metadata { name: label.trim(), content: content.to_owned() })
+                    break
+                }
+            }
+        }
+        "table" => data.tables.push(table_data(t, n.id))
+        _ => ()
+    }
+}
+
+priv fn table_data(t: dom.DomTree, table: dom.NodeId) -> Vec<Vec<str>> {
+    let result: Vec<Vec<str>> = []
+    let .Some(rows) = t.table_rows(table) else { return result }
+    for id in rows {
+        let .Some(row) = t.node(id) else { continue }
+        if skip_page_node(row) { continue }
+        if row.parent is .Some(p) && t.node(p) is .Some(group) && skip_page_node(group) { continue }
+        let cells: Vec<str> = []
+        let .Some(columns) = t.table_row_cells(id) else { continue }
+        for child in columns {
+            if t.node(child) is .Some(cell) && !skip_page_node(cell) {
+                cells.push(single_line(visible_text_below(t, child, true)))
+            }
+        }
+        if !cells.is_empty() { result.push(move cells) }
+    }
+    result
+}
