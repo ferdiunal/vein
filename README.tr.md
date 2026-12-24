@@ -8,8 +8,8 @@ Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresi
 HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
 2,5 MB'lık tek bir programa derlenir.
 
-Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Güncel kaynak kod HTML, metin, bağlantı
-listesi, JSON veya Markdown'ı standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
+Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Sonucu HTML, metin, bağlantı listesi, JSON
+veya Markdown olarak standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
 yazmadan önce eşleşme arayabilirsiniz. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
 
 ```console
@@ -26,9 +26,9 @@ indirin. OpenSSL 3 ve en az glibc 2.34 ister; yani Ubuntu 22.04, Debian 12, Fedo
 sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de gerekir.
 
 ```sh
-sha256sum -c vein-0.2.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.2.0-linux-x86_64.tar.gz
-./vein-0.2.0/vein --version
+sha256sum -c vein-0.3.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.3.0-linux-x86_64.tar.gz
+./vein-0.3.0/vein --version
 ```
 
 Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -134,7 +134,7 @@ verildiğinde istek Vein'in kendi istemcisinde kalır. Çevrimdışı `parse` hi
 
 ## Bilmekte fayda var
 
-- **Varsayılan kullanıcı aracısı `Vein/0.2.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+- **Varsayılan kullanıcı aracısı `Vein/0.3.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
 - **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.

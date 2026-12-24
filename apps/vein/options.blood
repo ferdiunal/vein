@@ -1,9 +1,9 @@
 /// The command line.
 namespace vein
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 /// What a site sees by default. It says who is calling and where to read about it.
-priv const AGENT: str = "Vein/0.2.0 (+https://github.com/ferdiunal/vein)"
+priv const AGENT: str = "Vein/0.3.0 (+https://github.com/ferdiunal/vein)"
 
 priv const USAGE: str = """
 vein - written in Blood, flows like a vein
@@ -30,7 +30,7 @@ fetch only:
   --timeout SECONDS         For everything together. Default: 30
   --header "Name: value"    Send one more header. Can be repeated
   --browser-headers         Send browser headers (automatic for JSON and Markdown)
-  --user-agent TEXT         Say something else than Vein/0.2.0
+  --user-agent TEXT         Say something else than Vein/0.3.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
   --obey-robots             Do not fetch what the site's robots.txt forbids

@@ -265,7 +265,7 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   }
 
   r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
-  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.2.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
+  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.3.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
   same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
   const secrets = ['--header', 'Authorization: Bearer key', '--header', 'proxy-authorization: Basic key', '--header', 'COOKIE: id=key', '--header', 'X-Test: yes']
   for (const [path, reached] of [
@@ -338,7 +338,7 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   same('parse never requests the base URL', hits.length, 0)
   r = await run([])
   has('help', r.out, 'Usage: vein fetch URL')
-  same('version', (await run(['--version'])).out, 'vein 0.2.0\n')
+  same('version', (await run(['--version'])).out, 'vein 0.3.0\n')
   same('wrong usage', (await run(['fetch'])).code, 2)
 
   console.log(failed ? `${failed} checks failed` : 'every check passed')
