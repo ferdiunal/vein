@@ -190,6 +190,8 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     ['a hidden price does not lead to the crossed-out one', prices(`<p hidden>${price('749,00 TL')}</p>`, price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
     ['a price off the screen before a hidden one', prices(off(price('749,00 TL')), `<div hidden>${price('999,00 TL')}</div>`), { price: '749,00 TL' }],
     ['a price that shows after both', prices(off(price('10,00 TL')), `<div hidden>${price('999,00 TL')}</div>`, price('749,00 TL')), { price: '749,00 TL' }],
+    ['a hidden price that is off the screen too', prices('<b class="a-price"><i class="a-offscreen" hidden data-vein-off-screen>749,00 TL</i></b>', price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
+    ['a stock off the screen before an empty one', prices(price('5,00 TL')) + off('<b id="availability">Stokta yok</b>') + '<b id="availability"></b>', { availability: 'Stokta yok' }],
     ['a stock that is only off the screen', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}</div>`, { availability: 'Stokta yok' }],
     ['a stock that shows', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}Stokta var</div>`, { availability: 'Stokta var' }],
   ]) {

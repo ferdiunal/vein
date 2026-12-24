@@ -19,31 +19,36 @@ priv fn single_line(text: str) -> str {
     std.text.join(std.text.split_whitespace(text), " ")
 }
 
-/// The text of the first match on the screen. A match off the screen counts only when there is no other, and
-/// its text only when nothing of it shows. When `hidden` is on the first match, there is no text.
+/// The text of the first match. When a style sheet keeps that off the screen, a later match that shows comes
+/// before it. There is no text when the first match is empty or is hidden with `hidden`.
 priv fn first_text(t: dom.DomTree, css: str) -> str {
     let .Ok(found) = try selectors.query_selector_all(t, css) else { return "" }
-    let chosen: Option<dom.NodeId> = .None
+    let first: Option<str> = .None
     for id in found {
-        let is_off = t.node(id) is .Some(n) && is_off_screen(n)
-        let is_out = false
+        let .Some(node) = t.node(id) else { continue }
+        let is_off = is_off_screen(node)
+        let is_out = has_no_data(node)
         for at in t.ancestors(id) {
             let .Some(n) = t.node(at) else { continue }
             is_out = is_out || has_no_data(n)
             is_off = is_off || is_off_screen(n)
         }
         if is_out {
-            if chosen is .None { return "" }
+            if first is .None { return "" }
             continue
         }
-        if !is_off { chosen = .Some(id); break }
-        if chosen is .None { chosen = .Some(id) }
+        if !is_off {
+            let shown = single_line(visible_text(t, id))
+            if !shown.is_empty() { return shown }
+        }
+        if first is .None {
+            let steps = std.u64.MAX
+            let all = single_line(read_text(t, id, mut steps, .OffScreen))
+            if all.is_empty() && !is_off { return "" }
+            first = .Some(all)
+        }
     }
-    let .Some(id) = chosen else { return "" }
-    let text = single_line(visible_text(t, id))
-    if !text.is_empty() { return text }
-    let steps = std.u64.MAX
-    single_line(read_text(t, id, mut steps, .OffScreen))
+    first ?? ""
 }
 
 priv fn is_below_hidden(t: dom.DomTree, id: dom.NodeId) -> bool {
