@@ -25,6 +25,8 @@ const site = {
   '/image': () => [200, { 'content-type': 'image/png' }, 'x'],
   '/app': () => page('<title>App</title><div id=root></div><script>render()</script>'),
   '/big': () => page(big),
+  '/price': () => page('<p><b>749,00 TL</b><b aria-hidden=true>749,00TL</b></p>'),
+  '/nested': () => page('<section>'.repeat(110) + ('<div aria-hidden=true>'.repeat(200) + '</div>'.repeat(200)).repeat(2300)),
   '/slow': () => page('late'),
 }
 const server = http.createServer((request, response) => {
@@ -73,6 +75,20 @@ function start(...args) {
     return result.content[0].text
   }
   return { child, ask, call, closed, lines, errors: () => errors }
+}
+
+/** Text that is there twice, and a page that makes looking for such text as slow as it can be. */
+async function checkCopies(base) {
+  const { call, child, closed } = start('--allow-private-network')
+  await call('browser_navigate', { url: base + '/price' })
+  same('a price once', await call('browser_extract', { schema: { price: 'p' } }), '{"price":"749,00 TL"}')
+  await call('browser_navigate', { url: base + '/nested' })
+  const began = Date.now()
+  for (const [name, args] of [['browser_extract', { schema: { 'x[]': 'section' } }], ['browser_markdown'], ['browser_snapshot']]) await call(name, args)
+  const seconds = (Date.now() - began) / 1000
+  if (seconds > 10) same('nested copies do not hold up the server', `${seconds} s`, 'under 10 s')
+  child.stdin.end()
+  await closed
 }
 
 async function checkTools(base) {
@@ -209,6 +225,7 @@ async function checkProtocol(base) {
 server.listen(0, '127.0.0.1', async () => {
   const base = `http://127.0.0.1:${server.address().port}`
   await checkTools(base)
+  await checkCopies(base)
   await checkProtocol(base)
   console.log(failed ? `${failed} checks failed` : 'every check passed')
   server.closeAllConnections()

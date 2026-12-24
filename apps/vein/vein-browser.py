@@ -121,7 +121,7 @@ async most => {
 CAPTURE = r"""
 () => {
   const MARK = 'data-vein-off-screen'
-  const DATA = 'script, style, noscript, template, meta, link, input'
+  const DATA = 'script, style, noscript, template, meta, link, input, area'
   const ASIDE = 'dialog, [role=dialog], [role=alertdialog], [role=alert], nav, [role=navigation], [role=menu]'
   const isOff = el => getComputedStyle(el).display === 'none'
   const found = []

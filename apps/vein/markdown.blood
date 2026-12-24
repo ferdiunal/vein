@@ -31,6 +31,8 @@ priv enum MarkdownStep {
 /// It ends soon after `max` bytes. Quotes and links can make the output much longer than the page.
 priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 = std.u64.MAX) -> str {
     let m = Markdown { max }
+    // For copies of a text. Once it is used up, they stay.
+    let steps = MAX_STEPS
     let todo: Vec<MarkdownStep> = [.Enter(root)]
     while todo.try_pop() is .Some(step) {
         if m.out.len() > max { break }
@@ -49,7 +51,7 @@ priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url, max: u64 =
                 if node.data is .Text(s) { m.words(s); continue }
                 if node.as_element() is .Some(q) {
                     let name = q.local
-                    if is_unseen(name) || is_hidden(node) || is_second_copy(t, node) { continue }
+                    if is_unseen(name) || is_hidden(node) || is_second_copy(t, node, root, mut steps) { continue }
                     match name {
                         "br" => { m.line(1); continue }
                         "hr" => { m.line(2); m.begin(); m.out.push("---"); m.line(2); continue }

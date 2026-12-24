@@ -177,6 +177,21 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     checkJSON(`the seller ${what}`, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, soldBy(name)),
       { title: 'Fincan', price: '12,50 TL', seller: 'Dükkan' })
   }
+  // vein-browser.py marks what a style sheet keeps off the screen.
+  const off = (inside, more = '') => `<div data-vein-off-screen ${more}>${inside}</div>`
+  const prices = (...all) => `<div id="corePrice_feature_div">${all.join('')}</div>`
+  const price = text => `<span class="a-price"><span class="a-offscreen">${text}</span></span>`
+  const priced = ld({ ...offer, sku: 'ABCDEF1234', offers: { ...offer.offers, price: '749.00' } })
+  for (const [what, inside, expected] of [
+    ['a price that shows wins over the same one off the screen', prices(off(price('10,00 TL')), price('12,50 TL')), { price: '12,50 TL' }],
+    ['the price to pay wins over a unit price', off('1.250,00 TL', 'id="apex-pricetopay-accessibility-label"') + prices(price('12,50 TL')), { price: '1.250,00 TL' }],
+    ['structured data wins over a price off the screen', prices(price(' '), off(price('10,00 TL'))) + priced, { price: '749,00 TL' }],
+    ['a hidden price does not lead to the crossed-out one', prices(`<p hidden>${price('749,00 TL')}</p>`, price('999,00 TL')) + '<b id="priceblock_ourprice">749,00 TL</b>', { price: '749,00 TL' }],
+    ['a stock that is only off the screen', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}</div>`, { availability: 'Stokta yok' }],
+    ['a stock that shows', prices(price('5,00 TL')) + `<div id="availability">${off('Stokta yok')}Stokta var</div>`, { availability: 'Stokta var' }],
+  ]) {
+    checkJSON(what, await run(['parse', base + '/dp/ABCDEF1234', '--json'], {}, `<h1 id="productTitle">Fincan</h1>${inside}`), expected)
+  }
   const related = '<title>Ana</title><h1>Ana</h1>' + ld([{ ...offer, sku: 'MODEL9' }, tea('İlgili', '5')])
   checkJSON('a related product is not the item', await run(['parse', base + '/main-p-5078', '--json'], {}, related),
     { ...noOffer, title: 'Ana' })

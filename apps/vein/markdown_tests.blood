@@ -68,6 +68,8 @@ test "markdown leaves out empty table rows" {
 
 test "markdown has one copy of a text that comes twice" {
     assert markdown_of("<a href='x'>$PRICE</a><p>Son</p>")? == "[**749,00\u{a0}TL**](https://docs.example/guide/x)\n\nSon"
+    assert markdown_of("<a href='x'>Fincan</a> <a href='y'><i aria-hidden=true>Fincan</i></a>")?
+        == "[Fincan](https://docs.example/guide/x) [*Fincan*](https://docs.example/guide/y)"
 }
 
 test "markdown walks deeply nested elements without recursion" {

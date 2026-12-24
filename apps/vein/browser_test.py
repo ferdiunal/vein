@@ -79,6 +79,7 @@ HIDDEN = PAGE.replace("</main>", """</main><style>.off { display: none }</style>
 <button aria-expanded="false" aria-controls="inner">Aç</button><div id="inner"><div class="off">İçteki yanıt</div></div>
 <button aria-expanded="false" aria-controls="outer">Aç</button><div class="off"><div id="outer">Dıştaki yanıt</div></div>
 <div class="off" role="tabpanel">Yorum sekmesi</div>
+<map><area href="from-a-map"></map>
 <details><summary>Daha</summary>Katlanmış</details>
 <p class="off" id="later">Sonradan</p><div style="height: 3000px"></div>
 <script>addEventListener('scroll', () => document.getElementById('later').classList.remove('off'))</script>""")
@@ -292,6 +293,7 @@ def check(binary, root, pool):
     r = fetch("/hidden/dp/ABCDEF1234", "--json")
     shows("data in a hidden box", r, **EXPECTED, jsonld=[{"name": "Kutudaki"}])
     expect("metadata and pictures in a hidden box", r, lambda r: '"name":"kept"' in r.out and "second.jpg" in r.out)
+    expect("links of an image map", r, lambda r: "dp/from-a-map" in r.out)
     shows("an offer that is partly off the screen", fetch("/hidden-offer/dp/ABCDEF1234", "--json"), **EXPECTED)
     shows("a page without an end", fetch("/endless", "--json", "--show-browser", "--timeout", "6"), title="Yazı")
     for path in ["/frozen", "/unscrollable"]:
