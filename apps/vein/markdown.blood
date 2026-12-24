@@ -1,0 +1,237 @@
+/// Markdown for an HTML document or a selected subtree.
+namespace vein
+
+priv struct Markdown {
+    out: str = ""
+    breaks: u64 = 0
+    space: bool = false
+    /// Wait for the first word before writing a heading, bullet or inline delimiter.
+    prefix: str = ""
+    pending: Vec<str> = []
+    /// Zero for a bullet list, the next item number otherwise.
+    lists: Vec<u64> = []
+    indent: u64 = 0
+    quotes: u64 = 0
+}
+
+priv enum MarkdownStep {
+    Enter(dom.NodeId)
+    Leave(dom.NodeId)
+    Close(str)
+}
+
+/// An explicit stack keeps the depth of the page off the call stack.
+priv fn markdown(t: dom.DomTree, root: dom.NodeId, base: std.url.Url) -> str {
+    let m = Markdown {}
+    let todo: Vec<MarkdownStep> = [.Enter(root)]
+    while todo.try_pop() is .Some(step) {
+        match step {
+            .Close(mark) => if m.pending.try_pop() is .None { m.out.push(mark) }
+            .Leave(id) => if t.node(id) is .Some(n) && n.as_element() is .Some(name) { m.leave(name.local) }
+            .Enter(id) => {
+                let .Some(node) = t.node(id) else { continue }
+                if node.data is .Text(s) { m.words(s); continue }
+                if node.as_element() is .Some(q) {
+                    let name = q.local
+                    if is_unseen(name) || node.get_attribute("hidden") is .Some(_) { continue }
+                    match name {
+                        "br" => { m.line(1); continue }
+                        "hr" => { m.line(2); m.begin(); m.out.push("---"); m.line(2); continue }
+                        "code" | "pre" => { m.code(visible_text(t, id), name == "pre"); continue }
+                        "table" => { m.table(t, id); continue }
+                        "img" => {
+                            if node.get_attribute("alt") is .Some(alt) { m.words(alt) }
+                            continue
+                        }
+                        "b" | "strong" => { m.pending.push("**"); todo.push(.Close("**")) }
+                        "i" | "em" => { m.pending.push("*"); todo.push(.Close("*")) }
+                        "s" | "del" | "strike" => { m.pending.push("~~"); todo.push(.Close("~~")) }
+                        "a" => if node.get_attribute("href") is .Some(href) && markdown_link(base, href) is .Some(link) {
+                            m.pending.push("[")
+                            todo.push(.Close("]($link)"))
+                        }
+                        _ => if breaks_around(name) > 0 {
+                            m.enter(node, name)
+                            todo.push(.Leave(id))
+                        }
+                    }
+                }
+                let child = node.last_child
+                while child is .Some(c) {
+                    todo.push(.Enter(c))
+                    child = match t.node(c) { .Some(n) => n.prev_sibling, .None => .None }
+                }
+            }
+        }
+    }
+    m.out
+}
+
+priv fn markdown_link(base: std.url.Url, href: str) -> Option<str> {
+    let .Ok(url) = try base.resolve(href.trim()) else { return .None }
+    if url.scheme != "http" && url.scheme != "https" && url.scheme != "mailto" && url.scheme != "tel" { return .None }
+    if !url.userinfo.is_empty() { return .None }
+    .Some(url.text.replace("(", "%28").replace(")", "%29"))
+}
+
+priv fn Markdown.enter(mut m: Markdown, node: dom.Node, name: str) {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            m.line(2)
+            m.prefix.push(std.text.repeat("#", (name.byte(1) - '0').to_u64()))
+            m.prefix.push(" ")
+        }
+        "ol" | "ul" => {
+            m.line(if m.lists.is_empty() { 2 } else { 1 })
+            let start: Option<u64> = if node.get_attribute("start") is .Some(n) { try std.num.parse_u64(n) } else { .None }
+            let first = match start { .Some(n) if n > 0 && n <= 999_999_999 => n, _ => 1u64 }
+            m.lists.push(if name == "ol" { first } else { 0 })
+        }
+        "li" => {
+            m.line(1)
+            m.prefix = "- "
+            if !m.lists.is_empty() {
+                let i = m.lists.len() - 1
+                if m.lists[i] > 0 {
+                    m.prefix = "${m.lists[i]}. "
+                    m.lists[i] += 1
+                }
+            }
+            m.indent += 1
+        }
+        "blockquote" => { m.line(2); m.quotes += 1 }
+        _ => m.line(breaks_around(name))
+    }
+}
+
+priv fn Markdown.leave(mut m: Markdown, name: str) {
+    match name {
+        "ul" | "ol" => {
+            let _ = m.lists.try_pop()
+            m.line(if m.lists.is_empty() { 2 } else { 1 })
+        }
+        "li" => { m.indent -= 1; m.prefix.clear(); m.line(1) }
+        "blockquote" => { m.quotes -= 1; m.line(2) }
+        _ => {
+            if name.starts_with("h") && name.len() == 2 { m.prefix.clear() }
+            m.line(breaks_around(name))
+        }
+    }
+}
+
+priv fn Markdown.line(mut m: Markdown, count: u64) {
+    if m.prefix.is_empty() { m.breaks = std.num.max(m.breaks, count) }
+}
+
+priv fn Markdown.begin(mut m: Markdown) {
+    if m.breaks > 0 || m.out.is_empty() {
+        if !m.out.is_empty() { m.out.push(if m.breaks == 2 { "\n\n" } else { "\n" }) }
+        // Bound indentation so very deep nesting cannot turn a short page into gigabytes.
+        for _ in 0..std.num.min(m.quotes, 32) { m.out.push("> ") }
+        let depth = if m.indent > 0 && !m.prefix.is_empty() { m.indent - 1 } else { m.indent }
+        for _ in 0..std.num.min(depth, 16) { m.out.push("    ") }
+    } else if m.space { m.out.push(" ") }
+    m.breaks = 0
+    m.space = false
+    m.out.push(m.prefix)
+    m.prefix.clear()
+    for mark in m.pending { m.out.push(mark) }
+    m.pending.clear()
+}
+
+priv fn Markdown.words(mut m: Markdown, s: str) {
+    let at: u64 = 0
+    while at < s.len() {
+        if std.text.is_ascii_space(s.byte(at)) { m.space = true; at += 1; continue }
+        let start = at
+        while at < s.len() && !std.text.is_ascii_space(s.byte(at)) { at += 1 }
+        let leading = m.out.is_empty() || m.breaks > 0
+        m.begin()
+        markdown_escape(mut m.out, s[start..at], leading)
+    }
+}
+
+priv fn markdown_escape(mut out: str, text: str, leading: bool) {
+    let start: u64 = 0
+    let number = leading
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let special = match b {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' => true
+            '-' | '+' | '#' | '=' => leading && i == 0 && (text.len() == 1 || text.byte(1) == b)
+            '.' | ')' => number && i > 0 && i + 1 == text.len()
+            _ => false
+        }
+        if special {
+            out.push(text[start..i])
+            out.push("\\")
+            start = i
+        }
+        number = number && std.text.is_ascii_digit(b)
+    }
+    out.push(text[start..])
+}
+
+/// Use a fence longer than any backtick run in the original code.
+priv fn Markdown.code(mut m: Markdown, text: str, block: bool) {
+    if text.is_empty() { return }
+    let width: u64 = if block { 3 } else { 1 }
+    let run: u64 = 0
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        width = std.num.max(width, run + 1)
+    }
+    let fence = std.text.repeat("`", width)
+    if block { m.line(2) }
+    m.begin()
+    m.out.push(fence)
+    if block {
+        for line in text.lines() { m.line(1); m.begin(); m.out.push(line) }
+        m.line(1)
+        m.begin()
+    } else {
+        let pad = text.starts_with("`") || text.ends_with("`")
+        if pad { m.out.push(" ") }
+        m.out.push(text.replace("\n", " "))
+        if pad { m.out.push(" ") }
+    }
+    m.out.push(fence)
+    if block { m.line(2) }
+}
+
+/// The first row supplies the headings. Flatten each cell to one line.
+priv fn Markdown.table(mut m: Markdown, t: dom.DomTree, table: dom.NodeId) {
+    m.line(2)
+    let first = true
+    let rows = t.children(table)
+    rows.reverse()
+    while rows.try_pop() is .Some(id) {
+        let .Some(n) = t.node(id) else { continue }
+        if n.get_attribute("hidden") is .Some(_) { continue }
+        if n.is_html("thead") || n.is_html("tbody") || n.is_html("tfoot") {
+            let group = t.children(id)
+            group.reverse()
+            rows.append_copy(group)
+            continue
+        }
+        if !n.is_html("tr") { continue }
+        let columns: u64 = 0
+        for child in t.children(id) {
+            let .Some(cell) = t.node(child) else { continue }
+            if !(cell.is_html("th") || cell.is_html("td")) || cell.get_attribute("hidden") is .Some(_) { continue }
+            if columns == 0 { m.line(1); m.begin(); m.out.push("|") }
+            m.out.push(" ")
+            markdown_escape(mut m.out, visible_text(t, child).replace("\n", " "), false)
+            m.out.push(" |")
+            columns += 1
+        }
+        if first && columns > 0 {
+            m.line(1)
+            m.begin()
+            m.out.push("|")
+            for _ in 0..columns { m.out.push(" --- |") }
+            first = false
+        }
+    }
+    m.line(2)
+}

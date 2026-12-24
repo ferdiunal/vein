@@ -1,0 +1,49 @@
+/// Tests of the Markdown renderer.
+namespace vein
+
+priv fn markdown_of(page: str) -> str fails { std.Malformed } {
+    let t = html.parse_html(page)
+    markdown(t, t.document(), std.url.parse("https://docs.example/guide/start")?)
+}
+
+test "markdown headings, paragraphs and inline marks" {
+    let page = "<h1> Başlık </h1><h3>Alt</h3><p>Bir <strong>iki</strong> <em>üç</em>.<br>Satır</p><p>Son.</p>"
+    assert markdown_of(page)? == "# Başlık\n\n### Alt\n\nBir **iki** *üç*.\nSatır\n\nSon."
+    assert markdown_of("<h6>Six</h6><p><b> x </b> y <i></i></p>")? == "###### Six\n\n**x** y"
+}
+
+test "markdown ignores hidden content, scripts and unsafe destinations" {
+    let page = "<head><title>Title</title></head><div hidden>1</div><script>2</script><style>3</style><template>4</template>"
+    assert markdown_of(page)? == ""
+    assert markdown_of("<a href='javascript:alert(1)'>foo</a> <a href='data:text/html,abc'>bar</a>")? == "foo bar"
+}
+
+test "markdown resolves a selected link against the document base" {
+    let t = html.parse_html("<base href='/help/'><p>Before <a href='page(a)#part'>read [this]</a></p>")
+    let .Some(link) = selectors.query_selector(t, "a")? else { assert false; return }
+    let base = document_base(t, std.url.parse("https://docs.example/guide/")?)
+    assert markdown(t, link, base) == "[read \\[this\\]](https://docs.example/help/page%28a%29#part)"
+    assert markdown_of("<p><a href='next'>next</a></p>")? == "[next](https://docs.example/guide/next)"
+}
+
+test "markdown keeps numbering across nested lists" {
+    let page = "<ol start=4><li>First<ul><li>A<li>B</ul><li>Second</ol><p>After</p>"
+    assert markdown_of(page)? == "4. First\n    - A\n    - B\n5. Second\n\nAfter"
+    assert markdown_of("<blockquote><p>Quoted</p></blockquote>After")? == "> Quoted\n\nAfter"
+}
+
+test "markdown escapes punctuation outside code and sizes code fences" {
+    assert markdown_of("<p>1.25</p><p>-10%</p><p>+ item</p>")? == "1.25\n\n-10%\n\n\\+ item"
+    assert markdown_of("<p># *a* [b] &lt;tag&gt; 1.25.</p><p>1. Two</p>")? == "\\# \\*a\\* \\[b\\] \\<tag\\> 1.25.\n\n1\\. Two"
+    assert markdown_of("<code>a`b</code> <code>`hi`</code>")? == "``a`b`` `` `hi` ``"
+    assert markdown_of("<pre><code>a\n  ```\n</code></pre>")? == "````\na\n  ```\n````"
+}
+
+test "markdown table cells stay on one line" {
+    let page = "<table><thead><tr><th>Name<th>Value<tbody><tr><td>A | B<td>1<br>2<tr hidden><td>ignored</table>"
+    assert markdown_of(page)? == "| Name | Value |\n| --- | --- |\n| A \\| B | 1 2 |"
+}
+
+test "markdown walks deeply nested elements without recursion" {
+    assert markdown_of("${std.text.repeat("<div>", 20_000)}deep")? == "deep"
+}

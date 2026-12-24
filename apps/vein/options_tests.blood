@@ -19,6 +19,58 @@ test "browser headers and DOM text content are opt-in" {
     assert o.browser_headers && o.user_agent == net.StealthPlatform.host().user_agent() && o.dump is .Content
 }
 
+test "JSON and Markdown work as flags and dump formats in either command" {
+    for (name, expected) in [("json", Dump.Json), ("markdown", .Markdown)] {
+        for args in [["fetch", "--$name", "example.com", "--no-browser"], ["fetch", "example.com", "--dump", name.clone()]] {
+            let .Fetch(o) = parse_command(args.to_vec())? else { assert false; return }
+            assert o.dump == expected && o.browser_headers && !o.show_browser
+            assert o.user_agent == net.StealthPlatform.host().user_agent()
+            assert o.no_browser == (args[3] == "--no-browser")
+        }
+        let .Fetch(window) = parse_command(["fetch", "--show-browser", "--$name", "example.com"])? else { assert false; return }
+        assert window.dump == expected && window.show_browser && !window.no_browser
+        let .Parse { options, .. } = parse_command(["parse", "example.com", "--$name"])? else { assert false; return }
+        assert options.dump == expected && !options.browser_headers
+        let .Parse { options, .. } = parse_command(["parse", "--dump", name.clone(), "example.com"])? else { assert false; return }
+        assert options.dump == expected && !options.browser_headers
+    }
+    let .Fetch(plain) = parse_command(["fetch", "example.com", "--no-browser"])? else { assert false; return }
+    assert plain.no_browser && !plain.show_browser && !plain.browser_headers && plain.dump is .Html
+}
+
+test "each command takes one format and fetch takes one browser mode" {
+    for action in ["fetch", "parse"] {
+        for flag in ["--json", "--markdown"] {
+            assert refusal([action.clone(), "a", flag.clone(), "--json"]) != ""
+            assert refusal([action.clone(), "a", "--dump", "html", flag.clone()]) != ""
+            assert refusal([action.clone(), flag.clone(), "a", "--dump", "text"]) != ""
+        }
+        assert refusal([action.clone(), "a", "--dump", "links", "--dump", "markdown"]) != ""
+    }
+    for flag in ["--no-browser", "--show-browser"] {
+        for other in ["--no-browser", "--show-browser"] {
+            assert refusal(["fetch", flag.clone(), "a", "--json", other.clone()]) != ""
+        }
+    }
+    assert refusal(["fetch", "a", "--show-browser"]) == "--show-browser needs JSON or Markdown output"
+    assert refusal(["fetch", "a", "--browser-headers", "--browser-headers"]) != ""
+}
+
+test "browser rendering never overrides the requested network policy" {
+    for flag in ["--obey-robots", "--allow-private-network", "--browser-headers", "--user-agent", "--proxy", "--header"] {
+        let args: Vec<str> = ["fetch", "example.com", "--markdown", flag.clone()]
+        if flag == "--user-agent" { args.push(AGENT.clone()) }
+        if flag == "--proxy" { args.push("https://proxy.example") }
+        if flag == "--header" { args.push("User-Agent: Reader") }
+        let .Fetch(o) = parse_command(args)? else { assert false; return }
+        assert o.no_browser && !o.show_browser && o.browser_headers
+        if flag == "--user-agent" { assert o.user_agent == AGENT }
+        if flag == "--header" { assert o.user_agent == "Reader" }
+        args.push("--show-browser")
+        assert refusal(args).starts_with("--show-browser cannot")
+    }
+}
+
 test "parse needs a document URL and only accepts output options" {
     let args: Vec<str> = ["parse", "--select", "a", "example.com:8080/path/", "--require", "h1", "--dump", "links", "-o", "links.txt"]
     let .Parse { options, base } = parse_command(args)? else { assert false; return }
@@ -29,7 +81,7 @@ test "parse needs a document URL and only accepts output options" {
     for bad in ["file:///tmp/page", "ftp://example.com", "mailto:a@example.com", "https://[bad", "http://", "/page.html"] {
         assert refusal(["parse", bad.clone()]) == "parse needs an http or https URL"
     }
-    for flag in ["--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
+    for flag in ["--no-browser", "--show-browser", "--browser-headers", "--header", "--user-agent", "--timeout", "--proxy", "--obey-robots", "--allow-private-network", "--verbose", "-v"] {
         assert refusal(["parse", "example.com", flag.clone()]) == "$flag is only for fetch"
     }
 }
@@ -59,7 +111,7 @@ test "require checks the page independently of the selected output" {
         content_type: .None
         body: std.bytes.of_str("<h1>Şehir</h1><script>{\"item\":\"a  b\"}</script>")
     }
-    assert render(page, o)? == "{\"item\":\"a  b\"}\n"
+    assert render(page, o)?.text == "{\"item\":\"a  b\"}\n"
     assert requirement_error(page, "section") == "--require matched no elements: section"
     assert requirement_error(page, "..") == "--require has no valid selector"
     page.content_type = .Some("application/json")
@@ -86,7 +138,7 @@ test "mistakes are named" {
     assert refusal(["fetch", "a", "b"]) == "only one URL at a time: b"
     assert refusal(["fetch", "a", "--fast"]) == "unknown option: --fast"
     assert refusal(["fetch", "a", "--dump"]) == "--dump needs a value"
-    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text, content or links, not pdf"
+    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text, content, links, json or markdown, not pdf"
     assert refusal(["fetch", "a", "--timeout", "0"]) == "--timeout takes 1 to 86400 seconds"
     assert refusal(["fetch", "a", "--timeout", "x"]) == "--timeout takes a number of seconds, not x"
     assert refusal(["fetch", "a", "--header", "x"]) == "--header takes \"Name: value\", not x"
