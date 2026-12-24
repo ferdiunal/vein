@@ -1,0 +1,143 @@
+/// Waiting on sockets with one deadline for a whole request, and stopping it from another task.
+namespace wire
+
+/// Stops the requests it was given to, from any task. Close every handle.
+///
+/// Cancelling the task that runs a request stops that request too, without one of these.
+//
+// Its parts make it linear. The keyword would also keep it from crossing into another task.
+pub struct Cancel {
+    priv raised: Shared<Atomic<bool>>
+    /// Wakes the waiting ones.
+    priv event: Shared<std.os.Fd>
+}
+
+pub fn Cancel.new() -> Cancel needs { Native } fails { Error } {
+    let event = Native.event_new()
+    if event < 0 { fail error(.Invalid, "no file descriptor is left") }
+    Cancel { raised: Shared.new_atomic(false), event: Shared.new(std.os.from_raw(event)) }
+}
+
+/// Another handle, for another task.
+pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { raised: c.raised.share(), event: c.event.share() } }
+
+/// Requests that wait fail at once, and so does every later one.
+pub fn Cancel.cancel(c: Cancel) needs { Native } {
+    c.raised.with { flag => flag.store(true, .Release) }
+    c.event.with { fd => Native.event_raise(fd.borrow().raw_fd()) }
+}
+
+pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.raised.with { flag => flag.load(.Acquire) } }
+
+pub fn Cancel.close(move c: Cancel) needs { std.sys.Net } {
+    let Cancel { raised, event } = c
+    Shared.release_atomic(move raised)
+    Shared.release_with(move event) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// The time a request has left, and whether it may go on. A [[Resolver]] hands it to [[lookup]].
+pub linear struct Waiter {
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// On the clock of `std.sys.Clock.now`.
+    priv deadline: Option<u64>
+    priv cancel: Option<Cancel>
+    priv watched: Vec<Watch>
+}
+
+@derive(Copy)
+priv struct Watch {
+    fd: i32
+    writing: bool
+}
+
+priv fn new_waiter(timeout: Option<std.time.Duration>, move cancel: Option<Cancel>) -> Waiter needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline: Option<u64> = match timeout {
+        .Some(d) => .Some(std.sys.Clock.now() + std.num.max(d.ns, 0).to_u64())
+        .None => .None
+    }
+    match try std.sys.Poll.open() {
+        .Ok(poller) => {
+            let w = Waiter { poller, events: [], deadline, cancel, watched: [] }
+            let event = match w.cancel { .Some(c) => c.event.with({ fd => fd.borrow().raw_fd() }), .None => -1 }
+            errdefer close_waiter(move w)
+            if event >= 0 { watch(mut w, event, false)? }
+            w
+        }
+        .Err(e) => {
+            if move cancel is .Some(c) { Cancel.close(move c) }
+            fail wait_error(e)
+        }
+    }
+}
+
+priv fn close_waiter(move w: Waiter) needs { std.sys.Net, std.sys.Poll } {
+    let Waiter { poller, cancel, .. } = w
+    if (try std.sys.Poll.close(mut poller)) is .Err(_) { return close_cancel(move cancel) }
+    close_cancel(move cancel)
+}
+
+priv fn close_cancel(move cancel: Option<Cancel>) needs { std.sys.Net } {
+    if move cancel is .Some(c) { Cancel.close(move c) }
+}
+
+/// Fails when the request must stop. Call it before every read and write, because a server that always
+/// has a little to say would otherwise never meet the deadline.
+priv fn check_time(w: Waiter) needs { std.sys.Clock } fails { Error } {
+    if w.deadline is .Some(d) && std.sys.Clock.now() >= d { fail error(.Timeout, "the request took too long") }
+    let stopped = match w.cancel { .Some(c) => c.is_cancelled(), .None => false }
+    if stopped || std.tasks.scope_cancelled() { fail error(.Cancelled, "the request was cancelled") }
+}
+
+/// Makes [[pause]] return when `fd` can be read, or also when it can be written.
+priv fn watch(mut w: Waiter, fd: i32, writing: bool) needs { std.sys.Poll } fails { Error } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writing { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: fd.to_u64() }
+    let known = w.watched.find_index({ x => x.fd == fd })
+    let result = if known is .Some(i) {
+        if w.watched[i].writing == writing { return }
+        w.watched[i].writing = writing
+        try std.sys.Poll.modify(mut w.poller, fd, token, interest)
+    } else {
+        w.watched.push(Watch { fd, writing })
+        try std.sys.Poll.register(mut w.poller, fd, token, interest)
+    }
+    if result is .Err(e) { fail wait_error(e) }
+}
+
+/// Call it before `fd` is closed or goes to someone else.
+priv fn unwatch(mut w: Waiter, fd: i32) needs { std.sys.Poll } {
+    w.watched.retain { x => x.fd != fd }
+    // The next descriptor may get the same number, and is not ready just because this one was.
+    w.events.retain { e => e.token.raw != fd.to_u64() }
+    // A descriptor that cannot be removed is one the queue does not hold.
+    if (try std.sys.Poll.deregister(mut w.poller, fd)) is .Err(_) { return }
+}
+
+/// Forgets every socket, but not the cancel event. The connections of one try may be closed or in the pool
+/// when the next try starts, and a new socket can get the number of an old one.
+priv fn unwatch_sockets(mut w: Waiter) needs { std.sys.Poll } {
+    let first: u64 = if w.cancel is .Some(_) { 1 } else { 0 }
+    while w.watched.len() > first { unwatch(mut w, w.watched[first].fd) }
+}
+
+/// Sleeps until something watched is ready, or until `at` on the clock.
+priv fn pause(mut w: Waiter, at: Option<u64>) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_time(w)?
+    let until = at
+    if w.deadline is .Some(d) { until = .Some(std.num.min(d, at ?? d)) }
+    let now = std.sys.Clock.now()
+    let left: Option<u64> = match until { .Some(t) => .Some(if t > now { t - now } else { 0 }), .None => .None }
+    if (try std.sys.Poll.wait(mut w.poller, mut w.events, left)) is .Err(e) {
+        fail wait_error(e)
+    }
+    check_time(w)?
+}
+
+priv fn wait_error(e: std.sys.IoError) -> Error { error(.Connect, "cannot wait for the network: ${io_text(e)}") }
+
+/// Whether the last [[pause]] found `fd` ready.
+priv fn is_ready(w: Waiter, fd: i32) -> bool {
+    w.events.find_index({ e => e.token.raw == fd.to_u64() }) is .Some(_)
+}

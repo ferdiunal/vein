@@ -1,0 +1,65 @@
+/// The query of a URL on a page that is not UTF-8. The URL Standard calls this "percent-encode after
+/// encoding", with the encoding of the document.
+namespace encoding
+
+priv fn push_percent(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_hex(b.to_u64(), 2, .Upper)
+}
+
+/// Writes an ASCII byte, percent-encoded when it is in the query percent-encode set. For a special
+/// scheme that set has `'` too. Delimiters such as `=` and `&` stay, so the query keeps its structure.
+priv fn push_query_ascii(mut out: std.bytes.Bytes, b: u8, special: bool) {
+    let encoded = b <= 0x20 || b == 0x7f || b == '"' || b == '#' || b == '<' || b == '>' || (special && b == '\'')
+    if encoded { push_percent(mut out, b) } else { out.push_byte(b) }
+}
+
+/// Writes `query`, whose percent-encoding is already undone, in the encoding `label` names. `None` when
+/// the label is unknown.
+///
+/// Every byte of a character above ASCII is percent-encoded, even one that is ASCII: in Big5, `一` is
+/// `%A4%40`. A character that the encoding does not have becomes `%26%23`, its number and `%3B`, which
+/// is `&#19968;`.
+pub fn url_encode_query(query: str, label: str, special: bool) -> Option<str> {
+    let .Some(encoding) = Encoding.for_label(label) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(query.len())
+    // "Get an output encoding": the last three only decode, and write UTF-8.
+    if query.is_ascii() || encoding is .Utf8 | .Replacement | .Utf16Be | .Utf16Le {
+        let bytes: [u8] = query
+        for b in bytes {
+            if b < 0x80 { push_query_ascii(mut out, b, special) } else { push_percent(mut out, b) }
+        }
+        return .Some(out.into_str_lossy())
+    }
+    let encoder = new_encoder(encoding)
+    let encoded = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < query.len() {
+        let b = query.byte(i)
+        if b < 0x80 {
+            finish_encoding(mut encoder, mut encoded)
+            push_all(mut out, mut encoded)
+            push_query_ascii(mut out, b, special)
+            i += 1
+            continue
+        }
+        let decoded = query.decode_char(i)
+        i += decoded.len
+        let known = encode(mut encoder, decoded.c, mut encoded)
+        push_all(mut out, mut encoded)
+        if !known {
+            out.push_str("%26%23")
+            out.push_u64(decoded.c.to_u64())
+            out.push_str("%3B")
+        }
+    }
+    finish_encoding(mut encoder, mut encoded)
+    push_all(mut out, mut encoded)
+    .Some(out.into_str_lossy())
+}
+
+/// Moves the bytes of `encoded` to `out`, each one percent-encoded.
+priv fn push_all(mut out: std.bytes.Bytes, mut encoded: std.bytes.Bytes) {
+    for i in 0..encoded.len() { push_percent(mut out, encoded.byte(i)) }
+    encoded.clear()
+}

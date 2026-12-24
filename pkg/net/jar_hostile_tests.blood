@@ -1,0 +1,181 @@
+/// What a hostile server or page can send a jar, how a jar behaves as time passes, and how a caller
+/// shares one.
+namespace net
+
+bundle MovingWorld = { std.sys.Clock.Test, std.sys.Random.Fixed }
+
+priv fn example() -> std.url.Url fails { std.Malformed } { std.url.parse("https://www.example.com/a/b")? }
+
+test "a huge header costs time in proportion to its length" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let jar = CookieJar.new()?
+        let url = example()?
+        let started = std.sys.Clock.now()
+        jar.set_cookie("a=${std.text.repeat("x", 4_000_000)}", url)
+        jar.set_cookie("${std.text.repeat("x", 4_000_000)}=a", url)
+        jar.set_cookie(std.text.repeat(" ", 4_000_000), url)
+        jar.set_cookie("a=1${std.text.repeat(" ", 4_000_000)}x", url)
+        assert jar.get_all_cookies().is_empty()
+
+        jar.set_cookie("a=1${std.text.repeat(";", 1_000_000)}", url)
+        jar.set_cookie("b=1${std.text.repeat("; Domain=.example.com", 50_000)}", url)
+        jar.set_cookie("c=1${std.text.repeat("; Expires=Thu, 01 Jan 9999 00:00:00 GMT", 25_000)}", url)
+        jar.set_cookie("d=1; Domain=${std.text.repeat(".", 1_000_000)}; Path=${std.text.repeat("/", 1_000_000)}", url)
+        jar.set_cookie("e=1; Expires=${std.text.repeat("9", 1_000_000)}; Max-Age=${std.text.repeat("9", 1_000_000)}", url)
+        assert jar.get_cookie_header(url) == "a=1; c=1; d=1; e=1; b=1"
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a flood of cookies stays within the limits" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let jar = CookieJar.new()?
+        let url = example()?
+        let started = std.sys.Clock.now()
+        for i in 0..20_000u64 { jar.set_cookie("k$i=v", url) }
+        assert jar.count == MAX_COOKIES_PER_DOMAIN
+        assert jar.get_cookie_header(url).starts_with("k19820=v; k19821=v; ")
+        for i in 0..20_000u64 { jar.set_cookies_from_cdp([cdp("k", "v", "h$i.test", "/")]) }
+        assert jar.count == MAX_COOKIES_TOTAL
+        assert jar.domains.len() == MAX_COOKIES_TOTAL
+        assert jar.writes.len() <= 2 * MAX_COOKIES_TOTAL
+        assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+test "eviction follows the last write across domains" {
+    provide { JarWorld } {
+        let jar = full_jar()?
+        // Writing the oldest cookie again makes the next one the oldest.
+        jar.set_cookie("key0=again", std.url.parse("https://host0.example.test/")?)
+        jar.set_cookie("one=more", std.url.parse("https://other.test/")?)
+        let cookies = jar.get_all_cookies()
+        assert cookies.len() == MAX_COOKIES_TOTAL
+        assert has_cookie(cookies, "host0.example.test", "key0")
+        assert !has_cookie(cookies, "host0.example.test", "key1")
+        assert has_cookie(cookies, "host0.example.test", "key2")
+
+        // Removals leave stale entries in the list of writes, which eviction skips.
+        jar.delete_cookie("key2", "")
+        assert jar.count == MAX_COOKIES_TOTAL - 33
+        for i in 0..34u64 { jar.set_cookie("late$i=v", std.url.parse("https://other.test/")?) }
+        assert jar.count == MAX_COOKIES_TOTAL
+        assert jar.count == jar.get_all_cookies().len()
+        assert !has_cookie(jar.get_all_cookies(), "host0.example.test", "key3")
+        assert has_cookie(jar.get_all_cookies(), "host0.example.test", "key4")
+    }
+}
+
+test "a bad date makes a session cookie" {
+    provide { JarWorld } {
+        for date in ["", "never", "Thu, 32 Jan 2030 00:00:00 GMT", "Thu, 01 Jan 2030 25:00:00 GMT", "\u{80}\u{81} \u{9f}", "é é é é é é", "0"] {
+            let jar = CookieJar.new()?
+            jar.set_cookie("sid=abc; Expires=$date", example()?)
+            let cookies = jar.get_all_cookies()
+            std.test.assert_eq("cookies for $date", cookies.len(), 1)
+            assert cookies[0].expires is .None
+        }
+    }
+}
+
+test "the largest Max-Age does not overflow" {
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        jar.set_cookie("a=1; Max-Age=9223372036854775807", example()?)
+        jar.set_cookie("b=1; Max-Age=9223372036854775808", example()?)
+        jar.set_cookie("c=1; Max-Age=-9223372036854775808", example()?)
+        assert jar.get_cookie_header(example()?) == "a=1; b=1"
+        // Both end after 400 days.
+        for cookie in jar.get_all_cookies() { assert cookie.expires == Option<i64>.Some(TEST_NOW.to_i64() + 34_560_000) }
+    }
+}
+
+test "control characters refuse a cookie, and only spaces and tabs are trimmed" {
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        jar.set_cookie_from_js("a=x\r\nSet-Cookie: b=y; Path=/", example()?)
+        jar.set_cookie("\0n\u{7f}=\u{1b}[0m\0; Path=/\0", example()?)
+        assert jar.count == 0
+        jar.set_cookie(" \ta\t = \u{a0}b\tc\u{3000}\t; Path = / ", example()?)
+        assert jar.get_cookie_header(example()?) == "a=\u{a0}b\tc\u{3000}"
+    }
+}
+
+test "letters outside ASCII cannot widen a domain" {
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        let url = std.url.parse("https://www.wiki.com/")?
+        jar.set_cookie("a=1; Domain=wİki.com", url)
+        jar.set_cookie("b=1; Domain=wiki。com", url)
+        jar.set_cookie("c=1; Domain=公司.cn", std.url.parse("https://a.公司.cn/")?)
+        // The kelvin sign, whose lowercase is a plain k.
+        jar.set_cookie("d=1; Domain=wi\u{212a}i.com", url)
+        assert jar.count == 0
+    }
+}
+
+test "a cookie goes out until it expires" {
+    provide { MovingWorld } {
+        let jar = CookieJar.new()?
+        jar.set_cookie("short=1; Max-Age=60", example()?)
+        jar.set_cookie("dated=1; Expires=Thu, 01 Jan 1970 00:02:00 GMT", example()?)
+        jar.set_cookie("session=1", example()?)
+        std.sys.Clock.Test.advance(std.time.seconds(59))
+        assert jar.get_cookie_header(example()?) == "short=1; dated=1; session=1"
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert jar.get_cookie_header(example()?) == "dated=1; session=1"
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert jar.get_cookie_header(example()?) == "session=1"
+        assert jar.get_js_visible_cookies(example()?) == "session=1"
+        assert jar.get_all_cookies().len() == 1
+    }
+}
+
+test "a copy is independent and keeps which cookies are host-only" {
+    provide { JarWorld } {
+        let source = CookieJar.new()?
+        source.set_cookie("sid=1; Path=/", example()?)
+        let copy = CookieJar.new()?
+        copy.set_cookie("gone=1", example()?)
+        copy.copy_from(source)
+        source.clear()
+        assert copy.get_cookie_header(example()?) == "sid=1"
+        assert copy.get_cookie_header(std.url.parse("https://sub.www.example.com/a/b")?).is_empty()
+    }
+}
+
+/// Sets `count` cookies in a shared jar, as one task among others.
+priv fn fill(jar: Shared<Mutex<CookieJar>>, name: str, count: u64, url: std.url.Url) needs { std.sys.Clock } {
+    for i in 0..count { Shared.with_mutex(jar) { mut j => j.set_cookie("$name$i=v", url) } }
+}
+
+test "tasks share a jar through a mutex" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let jar = Shared.new_mutex(CookieJar.new()?)
+        defer Shared.release_mutex(move jar)
+        let url = example()?
+        all { fill(jar, "a", 50, url), fill(jar, "b", 50, url), fill(jar, "c", 50, url) }
+        assert Shared.with_mutex(jar) { j => j.get_all_cookies().len() } == 150
+    }
+}
+
+@derive(Copy)
+priv struct Interrupted {}
+
+priv fn set_then_fail(jar: Shared<Mutex<CookieJar>>, url: std.url.Url) needs { std.sys.Clock } fails { Interrupted } {
+    Shared.with_mutex(jar) { mut j =>
+        j.set_cookie("before=1", url)
+        if j.count == 1 { fail Interrupted {} }
+    }
+}
+
+test "a failure in the middle of a change leaves a shared jar usable" {
+    provide { JarWorld } {
+        let jar = Shared.new_mutex(CookieJar.new()?)
+        defer Shared.release_mutex(move jar)
+        let url = example()?
+        assert (try set_then_fail(jar, url)) is .Err(_)
+        Shared.with_mutex(jar) { mut j => j.set_cookie("after=2", url) }
+        assert Shared.with_mutex(jar) { j => j.get_cookie_header(url) } == "before=1; after=2"
+    }
+}

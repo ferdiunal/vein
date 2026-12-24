@@ -1,0 +1,421 @@
+/// The tree builder: turns tokens into nodes, as the insertion mode says.
+///
+/// This file has its state, what happens to each kind of token, and where nodes go. The rules for tags
+/// are in `head.blood`, `body.blood`, `tables.blood` and `foreign.blood`.
+namespace html
+
+/// The standard's insertion modes.
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
+}
+
+priv struct Builder {
+    tree: dom.DomTree
+    scripting: bool
+    /// Parsing an iframe's `srcdoc`, which may leave the doctype out without going into quirks mode.
+    srcdoc: bool
+    mode: Mode = .Initial
+    /// Where to go back to after `Text` and `InTableText`.
+    return_mode: Mode = .Initial
+    template_modes: Vec<Mode> = []
+    open: Vec<Open> = []
+    /// For each slot, the last entry of the stack that has it, plus one. Every name has its slots here.
+    last_open: Vec<u32>
+    formatting: Vec<Formatting> = []
+    /// What the parser knows about each node, by its index.
+    flags: Vec<u8> = []
+    /// Numbers for the element names that have no rule.
+    names: std.SecureMap<str, u32>
+    /// The attribute names of `<html>` and of `<body>`, once there are many. Later tags can add to them.
+    root_attributes: std.SecureMap<str, ()>
+    body_attributes: std.SecureMap<str, ()>
+    key: std.crypto.SipKey
+    head: Option<dom.NodeId> = .None
+    form: Option<dom.NodeId> = .None
+    /// The element a fragment is parsed for.
+    context: Option<Open> = .None
+    /// Text collected inside a table, until it is known whether it may stay there.
+    table_text: str = ""
+    in_quirks_mode: bool = false
+    /// Whether a `<frameset>` may still replace the body.
+    frameset_ok: bool = true
+    /// Drop a line break if the next token starts with one, as after `<pre>`.
+    skip_newline: bool = false
+    /// Put new nodes in front of the table when the current node is part of one.
+    foster_parenting: bool = false
+}
+
+/// What the tokenizer does after a tag.
+@derive(Copy, Eq)
+priv enum Next {
+    Continue
+    /// Read text up to the element's end tag.
+    Text(Raw)
+    Plaintext
+    /// Go on as if the input started here. See [[Tokenizer]].
+    Restart
+}
+
+/// What became of a tag in one insertion mode.
+@derive(Copy, Eq)
+priv enum Outcome {
+    Done(Next)
+    /// The mode changed. Look at the same tag again.
+    Again
+}
+
+priv const DONE: Outcome = .Done(.Continue)
+
+/// The number of an element name. Names without a rule get theirs in the order they turn up.
+priv fn key_of(mut b: Builder, name: str) -> u32 {
+    if known_name(name) is .Some(key) { return key }
+    if b.names.get_cloned_str(name) is .Some(key) { return key }
+    let key = (NAMES.len() + b.names.len()).to_u32()
+    b.names.insert(name.clone(), key)
+    b.last_open.push(0)
+    b.last_open.push(0)
+    key
+}
+
+/// A parse error. Nothing reports it, but html5ever sends errors and tokens the same way, so an error
+/// just after `<pre>` uses up the chance to drop a line break.
+priv fn on_parse_error(mut b: Builder) { b.skip_newline = false }
+
+priv fn on_doctype(mut b: Builder, move d: Doctype) {
+    b.skip_newline = false
+    if !(b.mode is .Initial) { return }
+    b.in_quirks_mode = is_quirky(d, b.srcdoc)
+    b.tree.set_quirks(b.in_quirks_mode)
+    let node = b.tree.new_node(.Doctype { name: move d.name, public_id: move d.public_id, system_id: move d.system_id })
+    b.tree.append_child(b.tree.document(), node)
+    b.mode = .BeforeHtml
+}
+
+priv fn on_tag(mut b: Builder, mut tag: Tag) -> Next {
+    b.skip_newline = false
+    tag.key = key_of(mut b, tag.name)
+    loop {
+        let outcome = if is_foreign_tag(b, tag) { foreign_tag(mut b, mut tag) } else { tag_in_mode(mut b, mut tag) }
+        if outcome is .Done(next) { return next }
+    }
+}
+
+/// Handles a tag with the rules of the current mode.
+priv fn tag_in_mode(mut b: Builder, mut tag: Tag) -> Outcome {
+    match b.mode {
+        .Initial => leave_initial(mut b)
+        .BeforeHtml => tag_before_html(mut b, mut tag)
+        .BeforeHead => tag_before_head(mut b, mut tag)
+        .InHead => tag_in_head(mut b, mut tag)
+        .InHeadNoscript => tag_in_head_noscript(mut b, mut tag)
+        .AfterHead => tag_after_head(mut b, mut tag)
+        .InBody => if tag.start { start_tag_in_body(mut b, mut tag) } else { end_tag_in_body(mut b, mut tag) }
+        .Text => tag_in_text(mut b, tag)
+        .InTable => tag_in_table(mut b, mut tag)
+        .InTableText => leave_table_text(mut b)
+        .InCaption => tag_in_caption(mut b, mut tag)
+        .InColumnGroup => tag_in_column_group(mut b, mut tag)
+        .InTableBody => tag_in_table_body(mut b, mut tag)
+        .InRow => tag_in_row(mut b, mut tag)
+        .InCell => tag_in_cell(mut b, mut tag)
+        .InTemplate => tag_in_template(mut b, mut tag)
+        .AfterBody => tag_after_body(mut b, mut tag)
+        .InFrameset => tag_in_frameset(mut b, mut tag)
+        .AfterFrameset => tag_after_frameset(mut b, mut tag)
+        .AfterAfterBody => {
+            if tag.start && tag.key == T_HTML { return start_tag_in_body(mut b, mut tag) }
+            again_in(mut b, .InBody)
+        }
+        .AfterAfterFrameset => {
+            if tag.start && tag.key == T_HTML { return start_tag_in_body(mut b, mut tag) }
+            if tag.start && tag.key == T_NOFRAMES { tag_in_head(mut b, mut tag) } else { DONE }
+        }
+    }
+}
+
+priv fn again_in(mut b: Builder, mode: Mode) -> Outcome {
+    b.mode = mode
+    .Again
+}
+
+/// The end of the input: opens the elements every document has, and closes what end tags left open.
+priv fn on_eof(mut b: Builder) {
+    b.skip_newline = false
+    loop {
+        match b.mode {
+            .Initial | .BeforeHtml | .BeforeHead | .InHead | .InHeadNoscript | .AfterHead => { let _ = imply(mut b) }
+            .Text => {
+                if current_is(b, T_SCRIPT) {
+                    let script = current(b).node
+                    mark_script_started(mut b.tree, script)
+                }
+                pop_open(mut b)
+                b.mode = b.return_mode
+            }
+            .InTableText => { let _ = leave_table_text(mut b) }
+            .AfterBody | .InFrameset | .AfterFrameset | .AfterAfterBody | .AfterAfterFrameset => return
+            _ => {
+                if b.template_modes.is_empty() || !is_open_anywhere(b, T_TEMPLATE) { return }
+                close_named(mut b, T_TEMPLATE)
+                leave_template(mut b)
+            }
+        }
+    }
+}
+
+priv fn on_comment(mut b: Builder, move text: str) {
+    b.skip_newline = false
+    if b.mode is .InTableText { let _ = leave_table_text(mut b) }
+    let node = b.tree.new_node(.Comment(move text))
+    if is_in_foreign_content(b) {
+        insert_node(mut b, node)
+        return
+    }
+    match b.mode {
+        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => append_node(mut b.tree, b.tree.document(), node)
+        .AfterBody => append_node(mut b.tree, b.open[0].node, node)
+        _ => insert_node(mut b, node)
+    }
+}
+
+/// A NUL in the input. Outside foreign content it is dropped, but it still counts as content that
+/// belongs in the body.
+priv fn on_null(mut b: Builder) {
+    b.skip_newline = false
+    loop {
+        if is_foreign_text(b) {
+            insert_text(mut b, REPLACEMENT)
+            return
+        }
+        match b.mode {
+            .Initial | .BeforeHtml | .BeforeHead | .InHead | .InHeadNoscript | .AfterHead => { let _ = imply(mut b) }
+            .InColumnGroup => if leave_column_group(mut b) == DONE { return }
+            .AfterBody | .AfterAfterBody => b.mode = .InBody
+            _ => return
+        }
+    }
+}
+
+/// A run of characters. Where white space and other text have different rules, it is split into runs
+/// of one kind.
+priv fn on_text(mut b: Builder, characters: str) {
+    let skip_newline = b.skip_newline
+    b.skip_newline = false
+    let rest: view str = if skip_newline && characters.starts_with("\n") { characters[1..] } else { characters[..] }
+    while rest.len() > 0 {
+        if is_foreign_text(b) {
+            if b.frameset_ok && !is_all_space(rest) { b.frameset_ok = false }
+            insert_text(mut b, rest)
+            return
+        }
+        match b.mode {
+            .InBody | .InCaption | .InCell | .InTemplate => {
+                text_in_body(mut b, rest)
+                return
+            }
+            .Text => {
+                insert_text(mut b, rest)
+                return
+            }
+            .InTable | .InTableBody | .InRow => {
+                if current_in(b, FOSTERS) {
+                    collect_table_text(mut b, rest)
+                } else {
+                    b.foster_parenting = true
+                    text_in_body(mut b, rest)
+                    b.foster_parenting = false
+                }
+                return
+            }
+            .InTableText => {
+                b.table_text.push(rest)
+                return
+            }
+            _ => {}
+        }
+        let n = space_len(rest)
+        if n > 0 {
+            space_outside_body(mut b, rest[..n])
+            rest = rest[n..]
+            continue
+        }
+        // The rest starts with something that is not space, and it needs a place to go.
+        match b.mode {
+            .InColumnGroup => if leave_column_group(mut b) == DONE { rest = skip_to_space(rest) }
+            .AfterBody | .AfterAfterBody => b.mode = .InBody
+            .InFrameset | .AfterFrameset | .AfterAfterFrameset => rest = skip_to_space(rest)
+            _ => { let _ = imply(mut b) }
+        }
+    }
+}
+
+/// White space in a mode where other text means something else.
+priv fn space_outside_body(mut b: Builder, space: str) {
+    match b.mode {
+        .Initial | .BeforeHtml | .BeforeHead => {}
+        .AfterBody | .AfterAfterBody | .AfterAfterFrameset => text_in_body(mut b, space)
+        _ => insert_text(mut b, space)
+    }
+}
+
+/// How many bytes of white space `s` starts with.
+priv fn space_len(s: str) -> u64 { std.text.skip_bytes(s, 0) { c => is_space(c) } }
+
+priv fn is_all_space(s: str) -> bool { space_len(s) == s.len() }
+
+priv fn skip_to_space(s: str) -> view str {
+    let n = std.text.skip_bytes(s, 0) { c => !is_space(c) }
+    s[n..]
+}
+
+priv fn text_in_body(mut b: Builder, text: str) {
+    reconstruct_formatting(mut b)
+    if b.frameset_ok && !is_all_space(text) { b.frameset_ok = false }
+    insert_text(mut b, text)
+}
+
+/// Where a new node goes.
+@derive(Copy)
+priv enum Place {
+    LastChildOf(dom.NodeId)
+    /// In front of the table, or at the end of `above` when a script has taken the table out.
+    BeforeTable { table: dom.NodeId, above: dom.NodeId }
+}
+
+/// "The appropriate place for inserting a node", below `target`.
+priv fn place_below(mut b: Builder, target: Open) -> Place {
+    if !b.foster_parenting || target.sets & FOSTERS == 0 {
+        return .LastChildOf(contents_of(mut b, target))
+    }
+    let table = last_open_named(b, T_TABLE).to_u64()
+    let template = last_open_named(b, T_TEMPLATE).to_u64()
+    if template > table { return .LastChildOf(contents_of(mut b, b.open[template - 1])) }
+    if table < 2 { return .LastChildOf(b.open[0].node) }
+    .BeforeTable { table: b.open[table - 1].node, above: b.open[table - 2].node }
+}
+
+/// Where an element keeps its children: a template keeps them in a document of their own.
+priv fn contents_of(mut b: Builder, e: Open) -> dom.NodeId {
+    if e.slot == html_slot(T_TEMPLATE) { b.tree.template_contents(e.node) ?? e.node } else { e.node }
+}
+
+priv fn insert_node_at(mut t: dom.DomTree, place: Place, node: dom.NodeId) {
+    match place {
+        .LastChildOf(parent) => append_node(mut t, parent, node)
+        .BeforeTable { table, above } => {
+            if parent_of(t, table) is .Some(_) { t.insert_before(table, node) } else { append_node(mut t, above, node) }
+        }
+    }
+}
+
+/// Inserts a node at the current node.
+priv fn insert_node(mut b: Builder, node: dom.NodeId) {
+    let place = place_below(mut b, current(b))
+    insert_node_at(mut b.tree, place, node)
+}
+
+/// Inserts text at the current node, joining it to text that is already there.
+priv fn insert_text(mut b: Builder, text: str) {
+    match place_below(mut b, current(b)) {
+        .LastChildOf(parent) => append_text(mut b.tree, parent, text)
+        .BeforeTable { table, above } => {
+            if parent_of(b.tree, table) is .Some(_) {
+                insert_text_before(mut b.tree, table, text)
+            } else {
+                append_text(mut b.tree, above, text)
+            }
+        }
+    }
+}
+
+/// Inserts an HTML element for a tag, and opens it when `opens`. Takes the tag's attributes.
+priv fn insert_html(mut b: Builder, mut tag: Tag, opens: bool) -> dom.NodeId {
+    let sets = html_sets(tag.key)
+    let points_elsewhere = sets & LISTED != 0 && tag.attrs.any({ a => a.name.local == "form" && a.name.ns is .None })
+    let node = create_element(mut b.tree, dom.QualName.html(tag.name), std.mem.take(mut tag.attrs))
+    let place = place_below(mut b, current(b))
+    if sets & FORM_ASSOCIATED != 0 && !points_elsewhere && !is_open_anywhere(b, T_TEMPLATE) && b.form is .Some(form) {
+        let parent = match place { .LastChildOf(p) => p, .BeforeTable { table, .. } => table }
+        b.tree.set_parser_form_owner(node, form, parent)
+    }
+    insert_node_at(mut b.tree, place, node)
+    if opens { push_open(mut b, html_entry(node, tag.key)) }
+    node
+}
+
+/// Inserts and opens an element that has no tag of its own, such as a `<tbody>` left out.
+priv fn insert_implied(mut b: Builder, key: u32) -> dom.NodeId {
+    let tag = Tag { name: NAMES[key].clone(), key }
+    insert_html(mut b, mut tag, true)
+}
+
+/// Creates the `<html>` element, the bottom of the stack.
+priv fn create_root(mut b: Builder, move attrs: Vec<dom.Attribute>) {
+    let node = create_element(mut b.tree, dom.QualName.html("html"), move attrs)
+    push_open(mut b, html_entry(node, T_HTML))
+    append_node(mut b.tree, b.tree.document(), node)
+}
+
+/// Inserts an element whose content is text, and reads that text next.
+priv fn insert_with_text(mut b: Builder, mut tag: Tag, kind: Raw) -> Outcome {
+    let _ = insert_html(mut b, mut tag, true)
+    b.return_mode = b.mode
+    b.mode = .Text
+    .Done(.Text(kind))
+}
+
+/// The mode the innermost template is in.
+priv fn template_mode(b: Builder) -> Mode {
+    let n = b.template_modes.len()
+    if n == 0 { .InTemplate } else { b.template_modes[n - 1] }
+}
+
+/// "Reset the insertion mode appropriately": the mode the nearest deciding element asks for.
+priv fn reset_mode(b: Builder) -> Mode {
+    let at = nearest(b, SETS_MODE)
+    while at != 0 {
+        let i = at.to_u64() - 1
+        let is_last = i == 0
+        let entry = b.open[i]
+        if is_last && b.context is .Some(context) { entry = context }
+        if entry.sets & HTML != 0 {
+            match entry.slot / 2 {
+                T_TD | T_TH => if !is_last { return .InCell }
+                T_TR => return .InRow
+                T_TBODY | T_THEAD | T_TFOOT => return .InTableBody
+                T_CAPTION => return .InCaption
+                T_COLGROUP => return .InColumnGroup
+                T_TABLE => return .InTable
+                T_TEMPLATE => return template_mode(b)
+                T_HEAD => if !is_last { return .InHead }
+                T_BODY => return .InBody
+                T_FRAMESET => return .InFrameset
+                T_HTML => return if b.head is .None { .BeforeHead } else { .AfterHead }
+                _ => {}
+            }
+        }
+        at = if is_last { 0 } else { b.open[i - 1].nearest[SETS_MODE_INDEX] }
+    }
+    .InBody
+}

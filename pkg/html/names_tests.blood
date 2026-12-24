@@ -1,0 +1,42 @@
+/// The numbers in `names.blood` are written by hand, so these tests hold them to the list.
+namespace html
+
+test "every name constant is the number of its name" {
+    let pairs: [(str, u32); 110] = [
+        ("a", T_A), ("address", T_ADDRESS), ("applet", T_APPLET), ("area", T_AREA),
+        ("article", T_ARTICLE), ("aside", T_ASIDE), ("b", T_B), ("base", T_BASE),
+        ("basefont", T_BASEFONT), ("bgsound", T_BGSOUND), ("big", T_BIG), ("blockquote", T_BLOCKQUOTE),
+        ("body", T_BODY), ("br", T_BR), ("button", T_BUTTON), ("caption", T_CAPTION),
+        ("center", T_CENTER), ("code", T_CODE), ("col", T_COL), ("colgroup", T_COLGROUP), ("dd", T_DD),
+        ("details", T_DETAILS), ("dialog", T_DIALOG), ("dir", T_DIR), ("div", T_DIV), ("dl", T_DL),
+        ("dt", T_DT), ("em", T_EM), ("embed", T_EMBED), ("fieldset", T_FIELDSET),
+        ("figcaption", T_FIGCAPTION), ("figure", T_FIGURE), ("font", T_FONT), ("footer", T_FOOTER),
+        ("form", T_FORM), ("frame", T_FRAME), ("frameset", T_FRAMESET), ("h1", T_H1), ("h2", T_H2),
+        ("h3", T_H3), ("h4", T_H4), ("h5", T_H5), ("h6", T_H6), ("head", T_HEAD), ("header", T_HEADER),
+        ("hgroup", T_HGROUP), ("hr", T_HR), ("html", T_HTML), ("i", T_I), ("iframe", T_IFRAME),
+        ("image", T_IMAGE), ("img", T_IMG), ("input", T_INPUT), ("keygen", T_KEYGEN), ("li", T_LI),
+        ("link", T_LINK), ("listing", T_LISTING), ("main", T_MAIN), ("malignmark", T_MALIGNMARK),
+        ("marquee", T_MARQUEE), ("math", T_MATH), ("menu", T_MENU), ("meta", T_META),
+        ("mglyph", T_MGLYPH), ("nav", T_NAV), ("nobr", T_NOBR), ("noembed", T_NOEMBED),
+        ("noframes", T_NOFRAMES), ("noscript", T_NOSCRIPT), ("object", T_OBJECT), ("ol", T_OL),
+        ("optgroup", T_OPTGROUP), ("option", T_OPTION), ("p", T_P), ("param", T_PARAM),
+        ("plaintext", T_PLAINTEXT), ("pre", T_PRE), ("rb", T_RB), ("rp", T_RP), ("rt", T_RT),
+        ("rtc", T_RTC), ("ruby", T_RUBY), ("s", T_S), ("script", T_SCRIPT), ("search", T_SEARCH),
+        ("section", T_SECTION), ("select", T_SELECT), ("small", T_SMALL), ("source", T_SOURCE),
+        ("strike", T_STRIKE), ("strong", T_STRONG), ("style", T_STYLE), ("summary", T_SUMMARY),
+        ("svg", T_SVG), ("table", T_TABLE), ("tbody", T_TBODY), ("td", T_TD), ("template", T_TEMPLATE),
+        ("textarea", T_TEXTAREA), ("tfoot", T_TFOOT), ("th", T_TH), ("thead", T_THEAD),
+        ("title", T_TITLE), ("tr", T_TR), ("track", T_TRACK), ("tt", T_TT), ("u", T_U), ("ul", T_UL),
+        ("wbr", T_WBR), ("xmp", T_XMP),
+    ]
+    for p in pairs { assert known_name(p.0) == .Some(p.1) }
+    assert known_name("x-card") is .None
+}
+
+test "the name lists are sorted, as their binary searches need" {
+    for i in 1..NAMES.len() { assert NAMES[i - 1] < NAMES[i] }
+    for i in 1..SVG_TAGS.len() { assert std.text.ascii_lower_str(SVG_TAGS[i - 1]) < std.text.ascii_lower_str(SVG_TAGS[i]) }
+    for i in 1..SVG_ATTRIBUTES.len() {
+        assert std.text.ascii_lower_str(SVG_ATTRIBUTES[i - 1]) < std.text.ascii_lower_str(SVG_ATTRIBUTES[i])
+    }
+}

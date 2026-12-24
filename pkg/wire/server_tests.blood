@@ -1,0 +1,209 @@
+/// Small servers for the other tests, on 127.0.0.1.
+namespace wire
+
+pub bundle Rig = { Services, Resolver.System, std.sys.TlsRoots.Empty, std.tasks.PoolTasks }
+
+/// One connection, from the server's side.
+priv linear struct Peer {
+    fd: std.os.Fd
+    input: std.bytes.Bytes
+}
+
+/// A listening socket, and a client to try on it.
+priv linear struct Stage {
+    listener: std.os.Fd
+    port: u16
+    client: Client
+}
+
+priv fn set_stage(config: Config) -> Stage needs { Native, std.sys.Net, std.sys.TlsRoots } fails { Error, std.sys.IoError } {
+    let client = Client.open(config)?
+    errdefer Client.close(move client)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    Stage { port: std.sys.Net.local_port(listener) ?? 0, listener, client }
+}
+
+priv fn strike(move s: Stage) needs { std.sys.Net, Native } {
+    let Stage { listener, client, .. } = s
+    std.sys.Net.close_quiet(move listener)
+    Client.close(move client)
+}
+
+/// Waits for a client, but not for long, so that a test that went wrong ends.
+priv fn accept(listener: std.os.Fd) -> Peer needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let give_up = std.sys.Clock.now() + 4_000_000_000
+    loop {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => return Peer { fd, input: std.bytes.Bytes.new() }
+            .Err(e) => if !(e.kind is .WouldBlock) || std.tasks.scope_cancelled() || std.sys.Clock.now() > give_up { fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Waits for `n` bytes in `input`. False when the client hung up first.
+priv fn hear(mut p: Peer, n: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    while p.input.len() < n {
+        match try std.sys.Net.recv_upto(p.fd, mut p.input, 65_536) {
+            .Ok(0) => return false
+            .Ok(_) => {}
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || std.tasks.scope_cancelled() { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    true
+}
+
+/// The next request with its body, as text. Empty when the client hung up.
+priv fn hear_request(mut p: Peer) -> str needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let end = p.input.view_of().find(0, p.input.len(), b"\r\n\r\n")
+        if end < p.input.len() {
+            let head = std.text.from_utf8_lossy(p.input.view_of()[..end + 4])
+            let body: u64 = 0
+            for line in head.split("\r\n") {
+                if line.starts_with("Content-Length: ") { body = digits(line[16..]) ?? 0 }
+            }
+            if !hear(mut p, end + 4 + body) { return "" }
+            let whole = std.text.from_utf8_lossy(p.input.view_of()[..end + 4 + body])
+            p.input.consume(end + 4 + body)
+            return whole
+        }
+        if !hear(mut p, p.input.len() + 1) { return "" }
+    }
+}
+
+/// A client that has gone away does not hear it, and that is fine.
+priv fn say(p: Peer, text: str) needs { std.sys.Net, std.sys.Clock } { say_bytes(p, std.bytes.of_str(text)) }
+
+priv fn say_bytes(p: Peer, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let all = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let at: u64 = 0
+    while at < all.len() && !std.tasks.scope_cancelled() {
+        match try std.sys.Net.send_from(p.fd, all, at) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}
+
+priv fn hang_up(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What the server does next on a connection.
+priv enum Act {
+    /// Reads one request.
+    Hear
+    Say { text: str }
+    Bytes { bytes: Vec<u8> }
+    /// Says it one byte at a time.
+    Drip { text: str, ms: i64 }
+    Wait { ms: i64 }
+    /// Reads so many bytes, and notes them as numbers.
+    Want { bytes: u64 }
+    /// Passes everything on to another server until one side hangs up, as a proxy does.
+    Relay { port: u16 }
+    /// Reads until the client hangs up.
+    Listen
+}
+
+/// Accepts a connection for each entry of `script`, does what the entry says, and hangs up. Returns the
+/// requests, and at the end of each connection a line of dashes. It gives up when nobody connects.
+priv fn perform(listener: std.os.Fd, script: Vec<Vec<Act>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let heard: Vec<str> = []
+    for acts in script {
+        let p = match move try accept(listener) { .Ok(p) => p, .Err(_) => return heard }
+        for act in acts {
+            match act {
+                .Hear => heard.push(hear_request(mut p))
+                .Say { text } => say(p, text)
+                .Bytes { bytes } => say_bytes(p, bytes)
+                .Drip { text, ms } => for b in std.bytes.of_str(text) {
+                    say_bytes(p, [b])
+                    std.sys.Clock.sleep(std.time.millis(ms))
+                }
+                .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms))
+                .Want { bytes } => {
+                    if !hear(mut p, bytes) { break }
+                    heard.push(numbers(p.input.view_of()[..bytes]))
+                    p.input.consume(bytes)
+                }
+                .Relay { port } => relay(mut p, port)
+                .Listen => while hear(mut p, p.input.len() + 1) {}
+            }
+        }
+        hang_up(move p)
+        heard.push("---")
+    }
+    heard
+}
+
+priv fn numbers(bytes: [u8]) -> str {
+    let text = ""
+    for b in bytes { text.push(if text.is_empty() { "$b" } else { " $b" }) }
+    text
+}
+
+priv fn relay(mut p: Peer, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let to = std.sys.SocketAddr.localhost(port)
+    let other = match move try std.sys.Net.connect(to, .None) { .Ok(fd) => Peer { fd, input: std.bytes.Bytes.new() }, .Err(_) => return }
+    if (try std.sys.Net.set_nonblocking(other.fd, true)) is .Ok(_) {
+        while pass_on_bytes(mut p, other) && pass_on_bytes(mut other, p) { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    hang_up(move other)
+}
+
+/// False when `from` has hung up.
+priv fn pass_on_bytes(mut from: Peer, to: Peer) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let result = try std.sys.Net.recv_upto(from.fd, mut from.input, 65_536)
+    say_bytes(to, from.input.view_of())
+    from.input.clear()
+    match result { .Ok(n) => n > 0, .Err(e) => e.kind is .WouldBlock && !std.tasks.scope_cancelled() }
+}
+
+/// Answers one request on each of its connections with the next text.
+priv fn one_each(answers: Vec<str>) -> Vec<Vec<Act>> {
+    let script: Vec<Vec<Act>> = []
+    for text in answers { script.push([.Hear, .Say { text: text.clone() }]) }
+    script
+}
+
+/// Runs `play` while the server follows `script`. Returns the requests that the server got.
+@inline
+priv fn against(listener: std.os.Fd, script: Vec<Vec<Act>>, play: () -> () fails E) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails E {
+    scope {
+        let server = fork { perform(listener, script) }
+        errdefer std.tasks.Task.cancel(move server)
+        play()?
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+priv fn url(s: Stage, path: str) -> str { "http://127.0.0.1:${s.port}$path" }
+
+priv fn get(url: str) -> Request fails { std.Malformed } { Request.new("GET", std.url.parse(url)?) }
+
+/// Sends a request and reads its body to the end.
+priv fn fetch(c: Client, req: Request) -> (u16, str) needs { Services, Resolver } fails { Error } {
+    let r = c.send(req)?
+    let body: Vec<u8> = []
+    let result = try r.read_all(mut body)
+    let status = r.status
+    r.close()
+    if result is .Err(e) { fail e.clone() }
+    (status, text_of(body))
+}
+
+/// The kind and the text of an error, to compare both at once and to see them when a test fails.
+priv fn told(problem: Option<Error>) -> str {
+    match problem { .Some(e) => "${e.kind}: ${e.message}", .None => "fine" }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "dom"
+    caps: []
+    test_caps: [.Clock]
+}

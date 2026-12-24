@@ -1,0 +1,252 @@
+/// What the parser accepts, what it refuses and why, and the specificity it computes.
+namespace selectors
+
+priv fn check_accepted(list: Vec<str>) needs { std.test.Asserts } {
+    for selector in list {
+        let problem = match move (try parse_selector(selector)) { .Ok(_) => "", .Err(e) => e.message() }
+        std.test.assert_eq("accepts $selector", problem, "")
+    }
+}
+
+priv fn check_refused(kind: SelectorErrorKind, list: Vec<str>) needs { std.test.Asserts } {
+    for selector in list {
+        let found: Option<SelectorErrorKind> = match move (try parse_selector(selector)) { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+        std.test.assert_eq("refuses $selector", found, .Some(kind))
+    }
+}
+
+test "every kind of simple selector parses" {
+    check_accepted([
+        "a", "*", ".a", "#a", "[a]", "a.b#c[d]:hover", "*.a", "*:hover", "\u{e9}", "-a", ".-a", ".--", "#a\\:b", "\\31 a",
+        ":root", ":empty", ":scope", ":host", ":first-child", ":last-child", ":only-child", ":first-of-type",
+        ":last-of-type", ":only-of-type", ":hover", ":active", ":focus", ":focus-visible", ":focus-within", ":enabled",
+        ":disabled", ":checked", ":link", ":any-link", ":visited",
+    ])
+}
+
+test "white space and comments can stand around combinators, commas and arguments" {
+    check_accepted([
+        " a ", "\na\t>\r\nb ", "a>b", "a+b", "a~b", "a , b", "a/**/ /**/b", "a/**/.b", "a /* > */ b", ":is( a , b )",
+        ":not( a )", ":host( a )", "::slotted( a )", "[ a ]", "[ a = b ]", "[a = 'b' i ]", ":nth-child( 2n + 1 )",
+        ":has( > a )", "/* c */a",
+    ])
+}
+
+test "standard names ignore ASCII case, and the state names do not" {
+    check_accepted([":ROOT", ":First-Child", ":IS(a)", ":Not(a)", ":NTH-CHILD(ODD)", "::Slotted(a)", ":HOST(a)", ":Has(a)"])
+    check_refused(.UnsupportedPseudo, [":HOVER", ":Checked", ":Any-Link"])
+}
+
+test "the end of the source closes whatever is open" {
+    check_accepted(["[a", "[a=b", "[a='b", ":is(a", ":not(a, b", ":nth-child(2n", ":host(a", "::slotted(a", ":has(> a", ":is(:not([a"])
+}
+
+test "namespaces work only without a prefix to look up" {
+    check_accepted(["*|a", "*|*", "|a", "|*", "* |a", "*|a.b", "[*|a]", "[|a]", "[*|a=b]", "[*|a|=b]", "[a|=b]", "[|a|='b' i]"])
+    check_refused(.UnknownNamespace, ["svg|a", "svg|*", "[xlink|href]", "[xlink|href=a]", ":not(svg|a)"])
+    check_refused(.UnexpectedToken, ["*| a", "|", "*|", "a|", "[*a]", "[* |a]", "[|]", "[|*]", "|.a"])
+}
+
+test "an empty selector is refused wherever one is needed" {
+    check_refused(.Empty, ["", " ", "/**/", ",", "a,", ",a", "a,,b", ":not()", ":not(a,)", ":has()", ":has( )", ":host()", "::slotted()"])
+}
+
+test "a combinator needs a selector on both sides" {
+    check_refused(.DanglingCombinator, ["a >", "a +", "a ~ ", "a >, b", ":not(a >)", ":has(a >)"])
+    check_refused(.UnexpectedToken, ["> a", "a > > b", "a >> b", "a || b", "+ a", ":not(> a)"])
+}
+
+test "malformed simple selectors are refused" {
+    check_refused(.UnexpectedToken, [
+        "#1a", "#-", "#", ".", ". a", ".1a", "a.", "1", "50%", "!", "a!", "&", "a & b", "\"a\"", "a/**/b", "a*", ".a*", "**",
+        ".a b)", "a]", "a}", "{a}", "(a)", "@a", "a;", ":", "a:", ": hover", "::", ":::a", ":1", ":(a)", "url(a)",
+    ])
+}
+
+test "malformed attribute selectors are refused" {
+    check_refused(.UnexpectedToken, [
+        "[]", "[", "[ ]", "['a']", "[1]", "[a=]", "[a=1]", "[a=b c]", "[a='b' x]", "[a='b' i s]", "[a i]", "[a b]", "[a='b\n']",
+        "[a ~ = b]", "[a~/**/=b]", "[a!=b]", "[a==b]", "[a~]", "[a=b)", "[a.b]", "[a=#b]", "[a=b,c]",
+    ])
+}
+
+test "attribute operators and flags parse in every spelling" {
+    check_accepted([
+        "[a=b]", "[a~=b]", "[a|=b]", "[a^=b]", "[a$=b]", "[a*=b]", "[a='b']", "[a=\"b\"]", "[a='']", "[a='b'i]", "[a=b i]",
+        "[a='b' I]", "[a='b' s]", "[a='b'S]", "[a=\\31 ]", "[A=B]",
+    ])
+}
+
+test "pseudo-classes and pseudo-elements without support are refused" {
+    check_refused(.UnsupportedPseudo, [
+        ":foo", ":foo(a)", ":target", ":lang(en)", ":dir(ltr)", ":required", ":host-context(a)", ":matches(a)",
+        ":-webkit-any(a)", ":nth-col(1)", ":defined", ":is", ":not", ":has", ":where", ":nth-child", ":hover(a)", ":root()",
+        ":before", ":after", "::before", "::after", "::first-line", "::part(a)", "::placeholder", "::slotted", "::foo(a)",
+        ":host(::before)",
+    ])
+}
+
+test "pseudo-elements end a selector and stay out of pseudo-classes" {
+    check_accepted(["::slotted(a)", "slot::slotted(a)", "a > slot.b::slotted(*)", "::slotted(a), b", "::slotted(:not(a, b))"])
+    check_refused(.UnexpectedToken, [
+        "::slotted(a) b", "::slotted(a).b", "::slotted(a):hover", "::slotted(a) > b", "::slotted(a b)", "::slotted(a, b)",
+        "::slotted(> a)", "::slotted(a)::before", ":host(a b)", ":host(a, b)", ":host(> a)",
+    ])
+    check_refused(.MisplacedPseudo, [":not(::slotted(a))", ":has(::slotted(a))", "::slotted(::slotted(a))", ":host(::slotted(a))"])
+}
+
+test "is and where forgive what they cannot parse" {
+    check_accepted([":is()", ":where()", ":is(:foo)", ":is(:foo, a)", ":is(a,)", ":is(,)", ":is(> a)", ":is(::slotted(a))", ":where(1, [], a)"])
+    // The list around them, and every other pseudo-class, does not.
+    check_refused(.UnsupportedPseudo, ["a, :foo", ":not(a, :foo)", ":has(a, :foo)", ":host(:foo)", "::slotted(:foo)"])
+    assert keys_of(dom.DomTree.new(), ":is(:foo, .a)")? == [.Universal]
+}
+
+test "the arguments of host and slotted hold no combinator at any depth" {
+    check_refused(.UnexpectedToken, [
+        ":host(:not(.nope *))", "::slotted(:not(a b))", "::slotted(:not(a > b))", ":host(:not(a, b + c))", ":host(:not(:not(a ~ b)))",
+        ":host(:has(a b))", ":host(:has(> a > b))", "::slotted(:has(~ a b))",
+    ])
+    check_accepted([
+        ":host(:not(.nope, *))", ":host(:not(:not(a)))", ":host(:has(> a))", "::slotted(:has(+ a, ~ b))", ":host(:has(a))",
+        // A forgiving list drops the arm, and the limit ends with the argument.
+        ":host(:is(a b))", "::slotted(:where(a > b, c))", ":host(a) b > c", ":not(a b) > c::slotted(d)", ":not(a b):host(c)",
+    ])
+}
+
+/// Firefox gives these answers. What counts is where parsing gave up: broken text after that point
+/// fails the whole selector, and broken text already read goes with the arm.
+test "is and where forgive broken text only where parsing stopped on it" {
+    check_refused(.UnexpectedToken, [
+        ":is(i, ])", ":is(i, })", ":where(])", ":is(i, a ])", ":is(i, #])", ":is(i, a > ])", ":is(i, [a] ])",
+        ":is(i, url(a b))", ":is(i, a url(a b) b)", ":is(i, 'a\nb')", ":is(i, (]))", ":is(i, a{]})", ":is(i, 1 ])",
+        ":is(i, ::before ])", ":is(i, :foo(]) ])", ":is(i, ({[']\n']}))", ":not(:is(}))", "i, :has(:is(]))", ":is(! ], i)",
+    ])
+    check_accepted([
+        ":is(i, .])", ":is(i, a:])", ":is(i, a::])", ":is(i, |])", ":is(i, *|])", ":is(i, .url(a b))", ":is(i, |url(a b))",
+        ":is(i, [a)])", ":is(i, [) a])", ":where(1, [, a)", ":is(i, ['a\nb])", ":is(:is(]), i)", ":is(:foo(url(a b)), i)",
+        ":is(i, :not(a ]))", ":is(i, :nth-child(]))", ":is(i, ::slotted(]))", ":is(i, ::before(]))",
+    ])
+    check_accepted([
+        ":is(i, [])", ":is(i, ())", ":is(i, {})", ":is(i, ({[]}))", ":is(i, url(a))", ":is(i, 'a')", ":is(i, 'a\\\nb')", ":is(i, 1, !, @x, ;)",
+        // The end of the source closes these, so nothing in them is broken.
+        ":is(i, (a", ":is(i, 'a", ":is(i, url(a", ":is(i, [",
+    ])
+    // The first thing wrong is still the one reported.
+    check_refused(.UnsupportedPseudo, [":foo, :is(])", "a:foo ]"])
+}
+
+test "has does not nest" {
+    check_accepted([":has(a)", ":has(> a, + b, ~ c)", ":has(a > b)", ":not(:has(a))", ":is(:has(a))", ":has(a):has(b)", ":has(:is(:has(a)))"])
+    check_refused(.MisplacedPseudo, [":has(:has(a))", ":has(:not(:has(a)))", ":has(a, b:has(c))"])
+}
+
+test "malformed positions are refused" {
+    check_refused(.UnexpectedToken, [
+        ":nth-child()", ":nth-child(a)", ":nth-child(1.0)", ":nth-child(1e0)", ":nth-child(2.0n)", ":nth-child(+ n)",
+        ":nth-child(+ 1)", ":nth-child(+-n)", ":nth-child(++n)", ":nth-child(n 1)", ":nth-child(n + +1)", ":nth-child(n - -1)",
+        ":nth-child(n +)", ":nth-child(n-)", ":nth-child(n- +1)", ":nth-child(2 n)", ":nth-child(- 1)", ":nth-child(- n)",
+        ":nth-child(2-n)", ":nth-child(2n-1a)", ":nth-child(2m)", ":nth-child(1 2)", ":nth-child(+even)", ":nth-child(-odd)",
+        ":nth-child(3even)", ":nth-child(50%)", ":nth-child(n+1.5)", ":nth-child(1, 2)", ":nth-of-type(b)",
+        // `of` is off by default.
+        ":nth-child(1 of a)", ":nth-last-child(1 of a)", ":nth-of-type(1 of a)",
+    ])
+}
+
+test "nth-child takes a selector list when the caller turns it on" {
+    let on = ParseOptions { nth_of: true }
+    for selector in [":nth-child(1 of a)", ":nth-last-child(2n+1 OF a > b, .c)", ":nth-child(even of.a)", ":nth-child(n- 1 of a"] {
+        std.test.assert_eq("accepts $selector", (try parse_selector_with(selector, on)).is_ok(), true)
+    }
+    for selector in [
+        ":nth-of-type(1 of a)", ":nth-child(1 of)", ":nth-child(1 of :foo)", ":nth-child(1 a)", ":nth-child(1of a)",
+        ":nth-child(1 of ::slotted(a))", ":nth-child(of a)",
+    ] {
+        std.test.assert_eq("refuses $selector", (try parse_selector_with(selector, on)).is_ok(), false)
+    }
+}
+
+test "brackets nest to a fixed depth" {
+    let open = std.text.repeat(":is(", MAX_NESTING)
+    let close = std.text.repeat(")", MAX_NESTING)
+    check_accepted(["${open}a$close", "${open}a", "${std.text.repeat(":not(", MAX_NESTING)}a", "${std.text.repeat(":is(", MAX_NESTING - 1)}[a]"])
+    // Even a forgiving list does not swallow this: the selector would quietly lose its meaning.
+    check_refused(.NestedTooDeeply, [":is(${open}a$close)", ":not(${open}a$close)", "a, ${open}[b]$close", std.text.repeat("(", 100000)])
+    // Side by side is not nested.
+    check_accepted([std.text.repeat(":is(a)", 1000)])
+}
+
+test "an error names the token at fault and where it is" {
+    let cases = [
+        ("a:foo", "unsupported pseudo-class or pseudo-element at 'foo' (byte 2)"),
+        ("[", "unexpected token at the end (byte 1)"),
+        ("a >", "nothing follows the combinator at the end (byte 3)"),
+        ("a, :not(\u{e9} !)", "unexpected token at '!' (byte 11)"),
+        ("svg|a", "unknown namespace prefix at 'svg' (byte 0)"),
+        ("", "expected a selector at the end (byte 0)"),
+        (":is(:foo, i ])", "unexpected token at ']' (byte 12)"),
+    ]
+    for case in cases {
+        let got = match move (try parse_selector(case.0)) { .Ok(_) => "parsed", .Err(e) => e.message() }
+        std.test.assert_eq("error", got, "Failed to parse selector '${case.0}': ${case.1}")
+    }
+}
+
+/// Ids, classes and types in base 1024, the way they are packed.
+priv fn weight(ids: u32, classes: u32, types: u32) -> u32 { ids * 1048576 + classes * 1024 + types }
+
+test "specificity counts ids, then classes, then types" {
+    let t = dom.DomTree.new()
+    let cases = [
+        // The examples of Selectors Level 4, section 17, that are supported.
+        ("*", weight(0, 0, 0)), ("li", weight(0, 0, 1)), ("ul li", weight(0, 0, 2)), ("ul ol+li", weight(0, 0, 3)),
+        ("*[rel=up]", weight(0, 1, 0)), ("ul ol li.red", weight(0, 1, 3)), ("li.red.level", weight(0, 2, 1)),
+        ("#x34y", weight(1, 0, 0)), ("#s12:not(foo)", weight(1, 0, 1)), (".foo :is(.bar, #baz)", weight(1, 1, 0)),
+        // One simple selector of each kind.
+        ("|a", weight(0, 0, 1)), ("*|*", weight(0, 0, 0)), (":hover", weight(0, 1, 0)), (":root", weight(0, 1, 0)),
+        (":scope", weight(0, 1, 0)), (":empty", weight(0, 1, 0)), (":only-child", weight(0, 1, 0)), (":nth-child(2)", weight(0, 1, 0)),
+        // Arguments: the greatest one, nothing for `:where()`, and the argument on top for the rest.
+        (":is(a, .b, c d e)", weight(0, 1, 0)), (":where(#a, .b) c", weight(0, 0, 1)), (":not(a, #b .c)", weight(1, 1, 0)),
+        (":has(> a, + #b)", weight(1, 0, 0)), (":host", weight(0, 1, 0)), (":host(#a.b)", weight(1, 2, 0)),
+        ("::slotted(.a)", weight(0, 1, 1)), ("slot::slotted(#a)", weight(1, 0, 2)), (":is(:foo, a)", weight(0, 0, 1)),
+        (":is()", weight(0, 0, 0)), (":is(:where(#a), :is(.b))", weight(0, 1, 0)),
+        // Only the first selector of a list is compiled.
+        ("a, #b", weight(0, 0, 1)),
+    ]
+    for case in cases { std.test.assert_eq("specificity of ${case.0}", compiled(t, case.0)?.specificity(), case.1) }
+    let of = parse_selector_with(":nth-child(1 of a, .b #c)", ParseOptions { nth_of: true })?
+    assert packed(of.items[0].specificity) == weight(1, 2, 0)
+}
+
+test "a specificity count stops before it carries into the next" {
+    let t = dom.DomTree.new()
+    let many = compiled(t, std.text.repeat(".a", 2000))?.specificity()
+    assert many == weight(0, 1023, 0)
+    assert many < compiled(t, "#a")?.specificity()
+}
+
+test "a selector that does not parse does not compile" {
+    let t = dom.DomTree.new()
+    for selector in ["", ":foo", "a, :foo", "div::before", ":nth-child(1 of a)"] {
+        std.test.assert_eq("compiles $selector", compile_rule_selector(t, selector) is .None, true)
+    }
+}
+
+/// Traps after a fixed number of steps. The 60,000 bytes of the worst text below need about 70 million,
+/// ten times what 6,000 bytes need. Anything quadratic runs into the billions.
+@budget(max_steps: 100_000_000)
+priv fn parse_within_budget(selector: str) -> bool { (try parse_selector(selector)).is_ok() }
+
+test "parsing takes time in line with the length of the text" {
+    // A parser that backtracks or looks ahead without a limit is quadratic on one of these.
+    let shapes = [
+        ("", "a ", "b", true), ("", ".a", "", true), ("", ":is(", "a", false), ("", ":is(a) ", "b", true),
+        (":is(", "a:foo,", "b)", true), (":is(", "(a),", "b)", true), (":is(", "a b", ",", true), ("", "a|", "b", false),
+        ("[a='", "\\'", "']", true), ("", "/**/", "a", true), (":nth-child(", " ", "1)", true), ("", ") ", "a", false),
+        (":is(", ":is(b!),", "a)", true),
+    ]
+    for shape in shapes {
+        let text = "${shape.0}${std.text.repeat(shape.1, 60000 / shape.1.len())}${shape.2}"
+        std.test.assert_eq("${shape.0} ${shape.1} ${shape.2} parses", parse_within_budget(text), shape.3)
+    }
+}

@@ -1,0 +1,234 @@
+/// `robots.txt` rules (RFC 9309) for the origins a browser context has visited.
+namespace net
+
+/// Past this many origins the one stored first is dropped, and fetched again on the next visit.
+priv const MAX_ROBOTS_ENTRIES: u64 = 4096
+/// How much of a `robots.txt` counts. Google documents the same limit.
+priv const MAX_ROBOTS_BODY_BYTES: u64 = 500 * 1024
+
+/// The rules of many origins. Like [[CookieJar]] it has no lock of its own: share it the same way.
+pub struct RobotsCache {
+    priv rules: std.SecureMap<str, RobotsRules>
+    /// The origins in `rules`, the one stored first in front.
+    priv order: std.VecDeque<str> = std.VecDeque.new()
+}
+
+priv struct RobotsRules {
+    disallowed: Vec<str> = []
+    allowed: Vec<str> = []
+}
+
+/// An empty cache. The random bytes key its hash table, since pages choose the origins.
+pub fn RobotsCache.new() -> RobotsCache needs { std.sys.Random } fails { std.sys.IoError } {
+    RobotsCache { rules: std.SecureMap.new()? }
+}
+
+/// Stores the rules in `body` that apply to `our_agent`, a full `User-Agent` value.
+pub fn RobotsCache.parse_and_store(mut cache: RobotsCache, origin: str, body: str, our_agent: str) {
+    if !cache.rules.contains_str(origin) { cache.order.push_back(origin.clone()) }
+    cache.rules.insert(origin.clone(), parse_robots_txt(truncate_body(body), our_agent))
+    while cache.rules.len() > MAX_ROBOTS_ENTRIES {
+        let .Some(oldest) = cache.order.pop_front() else { return }
+        let _ = cache.rules.remove(oldest)
+    }
+}
+
+pub fn RobotsCache.contains(cache: RobotsCache, origin: str) -> bool { cache.rules.contains_str(origin) }
+
+/// Whether the rules of `origin` allow `path`, which includes the query. An unknown origin allows
+/// everything, and `robots.txt` itself is always allowed.
+pub fn RobotsCache.is_allowed(cache: RobotsCache, origin: str, path: str) -> bool {
+    let .Some(rules) = cache.rules.get_view_str(origin) else { return true }
+    if path == "/robots.txt" { return true }
+    let octets = unescape(path)
+    // The most specific rule wins, and `Allow` wins a tie (RFC 9309 2.2.2).
+    longest_match(rules.disallowed, octets) <= longest_match(rules.allowed, octets)
+}
+
+/// The length of the longest pattern that matches `path`, or zero. An escape such as `%2D` counts as the
+/// one octet it stands for.
+priv fn longest_match(patterns: Vec<str>, path: [u8]) -> u64 {
+    let longest: u64 = 0
+    for pattern in patterns {
+        let length = octet_count(pattern)
+        if length > longest && path_matches(path, pattern) { longest = length }
+    }
+    longest
+}
+
+/// The octets that a path or a part of a pattern stands for, without percent escapes.
+///
+/// RFC 9309 2.2.2 wants both sides in one form before it compares them: some octets escaped, the others
+/// not. Comparing the octets themselves gives the same answer, and no part of a pattern can match the
+/// inside of an escape.
+priv fn unescape(text: [u8]) -> Vec<u8> {
+    let octets = Vec.with_capacity<u8>(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let length = escape_length(text, at)
+        octets.push(if length == 3 { hex_value(text[at + 1]) * 16 + hex_value(text[at + 2]) } else { text[at] })
+        at += length
+    }
+    octets
+}
+
+priv fn octet_count(text: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at += escape_length(text, at)
+        count += 1
+    }
+    count
+}
+
+/// How many bytes stand for the octet at `at`: three for `%` and two hex digits, one for anything else.
+priv fn escape_length(text: [u8], at: u64) -> u64 {
+    let is_escape = text[at] == '%' && at + 2 < text.len()
+        && std.text.is_ascii_hexdigit(text[at + 1]) && std.text.is_ascii_hexdigit(text[at + 2])
+    if is_escape { 3 } else { 1 }
+}
+
+priv fn hex_value(digit: u8) -> u8 {
+    if digit <= '9' { digit - '0' } else { std.text.ascii_lower(digit) - 'a' + 10 }
+}
+
+/// The start of `body` up to the size limit, cut back to a complete line so that no rule comes from
+/// half a line.
+priv fn truncate_body(body: str) -> view str {
+    if body.len() <= MAX_ROBOTS_BODY_BYTES { return body }
+    let limit = body.floor_char_boundary(MAX_ROBOTS_BODY_BYTES)
+    let end = limit
+    while end > 0 && !is_line_end(body.byte(end - 1)) { end -= 1 }
+    if end == 0 { body[..limit] } else { body[..end - 1] }
+}
+
+priv fn is_line_end(b: u8) -> bool { b == '\n' || b == '\r' }
+
+/// Collects the rules of the groups that name one of our products, or of the `*` groups when none does
+/// (RFC 9309 2.2.1).
+///
+/// `User-agent` lines in a row share one group. The first rule ends that list, and the next
+/// `User-agent` line starts a new group.
+priv fn parse_robots_txt(body: str, our_agent: str) -> RobotsRules {
+    let products = product_names(our_agent)
+    let ours = RobotsRules {}
+    let star = RobotsRules {}
+    let has_ours = false
+    let in_agents = false
+    let for_us = false
+    let for_star = false
+
+    let at: u64 = 0
+    while at < body.len() {
+        let end = body.find_byte_from(at, is_line_end) ?? body.len()
+        let line: view str = body[at..end]
+        at = end + 1
+        let rule: view str = line[..line.find_byte_in(0, line.len(), '#')]
+        let .Some((before, after)) = split_at_first(rule, ':') else { continue }
+        let key = trim_space(before)
+        let value = trim_space(after)
+        if key.eq_ignore_ascii_case("user-agent") {
+            if !in_agents {
+                in_agents = true
+                for_us = false
+                for_star = false
+            }
+            if value == "*" { for_star = true }
+            let name = product_name(value)
+            for product in products { if name.eq_ignore_ascii_case(product) { for_us = true; has_ours = true } }
+            continue
+        }
+        let allows = key.eq_ignore_ascii_case("allow")
+        if !allows && !key.eq_ignore_ascii_case("disallow") { continue }
+        in_agents = false
+        if value.is_empty() { continue }
+        if for_us { if allows { ours.allowed.push(value.to_owned()) } else { ours.disallowed.push(value.to_owned()) } }
+        if for_star { if allows { star.allowed.push(value.to_owned()) } else { star.disallowed.push(value.to_owned()) } }
+    }
+    if has_ours { ours } else { star }
+}
+
+/// The names of the products in a `User-Agent` value.
+///
+/// `Mozilla/5.0 (X11; Linux x86_64) Chrome/145.0` has `Mozilla` and `Chrome`. A comment in brackets says
+/// more about a product, so a word there counts only with a version of its own, as `ExampleBot` does in
+/// `Mozilla/5.0 (compatible; ExampleBot/0.1)`, the example of RFC 9309.
+priv fn product_names(agent: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < agent.len() {
+        let end = agent.find_byte_from(at, ends_agent_word) ?? agent.len()
+        let word: view str = agent[at..end]
+        let name = product_name(word)
+        if !name.is_empty() && (depth == 0 || name.len() < word.len()) { names.push(name.to_owned()) }
+        if end < agent.len() {
+            if agent.byte(end) == '(' { depth += 1 }
+            if agent.byte(end) == ')' && depth > 0 { depth -= 1 }
+        }
+        at = end + 1
+    }
+    names
+}
+
+priv fn ends_agent_word(b: u8) -> bool { std.text.is_ascii_space(b) || b == '(' || b == ')' || b == ';' || b == ',' }
+
+/// The product that `word` names, alone or with a version as in `Vein/1.0`. `""` when it names none: a
+/// product token has only letters, `-` and `_` (RFC 9309 2.2.1).
+priv fn product_name(word: str) -> view str {
+    let end: u64 = 0
+    while end < word.len() && (std.text.is_ascii_alpha(word.byte(end)) || word.byte(end) == '-' || word.byte(end) == '_') { end += 1 }
+    if end == word.len() || word.byte(end) == '/' { word[..end] } else { word[..0] }
+}
+
+/// Whether `pattern` matches the start of `path`, which has no escapes left. A `*` stands for any text,
+/// and a `$` at the end ties the pattern to the end of the path (RFC 9309 2.2.3). `%2A` and `%24` are the
+/// characters themselves.
+priv fn path_matches(path: [u8], pattern: [u8]) -> bool {
+    let anchored = pattern.ends_with("$")
+    let end = if anchored { pattern.len() - 1 } else { pattern.len() }
+    let star = pattern.find_byte(0, end, '*')
+    let head = unescape(pattern[..star])
+    if !path.starts_with(head) { return false }
+    let used = head.len()
+    while star < end {
+        let start = star + 1
+        star = pattern.find_byte(start, end, '*')
+        let part = unescape(pattern[start..star])
+        // The last part of an anchored pattern has to sit at the very end.
+        if anchored && star == end { return path[used..].ends_with(part) }
+        // The earliest match leaves the most room for the parts that follow, so there is no need to
+        // try another.
+        let .Some(at) = find_part(path, used, part) else { return false }
+        used = at + part.len()
+    }
+    !anchored || used == path.len()
+}
+
+/// The first `part` in `text` at or after `from`, in time linear in both.
+///
+/// A site picks the pattern and the path. The search in `std` can compare the whole part at every
+/// offset, so a long part goes through Knuth, Morris and Pratt's search instead.
+priv fn find_part(text: [u8], from: u64, part: [u8]) -> Option<u64> {
+    if part.len() > text.len() - from { return .None }
+    if part.len() <= 32 {
+        let at = text.find(from, text.len(), part)
+        return if at == text.len() && !part.is_empty() { .None } else { .Some(at) }
+    }
+    // `borders[i]` is the length of the longest proper prefix of `part[..=i]` that also ends it.
+    let borders: Vec<u64> = [0]
+    let matched: u64 = 0
+    for i in 1..part.len() {
+        while matched > 0 && part[i] != part[matched] { matched = borders[matched - 1] }
+        if part[i] == part[matched] { matched += 1 }
+        borders.push(matched)
+    }
+    matched = 0
+    for i in from..text.len() {
+        while matched > 0 && text[i] != part[matched] { matched = borders[matched - 1] }
+        if text[i] == part[matched] { matched += 1 }
+        if matched == part.len() { return .Some(i + 1 - matched) }
+    }
+    .None
+}

@@ -1,0 +1,119 @@
+// Runs the built `vein` command against a small site on 127.0.0.1 and compares what it prints.
+//
+//     node apps/vein/check.mjs out/vein
+import http from 'node:http'
+import { execFile } from 'node:child_process'
+import { readFileSync, rmSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
+
+const program = process.argv[2]
+const html = (s, headers = {}) => [200, { 'content-type': 'text/html; charset=utf-8', ...headers }, s]
+const to = (location, status = 302, headers = {}) => [status, { location, ...headers }, 'moved']
+let hits = []
+
+const site = {
+  '/': () => html('<title>Ana</title><h1>Merhaba  dünya</h1><p>Bir <b>iki</b></p><script>no()</script><a href="b?q=1#x">b</a><a href="//other.example/">o</a><a href="http://[bad">bad</a>'),
+  '/based': () => html('<base href="https://cdn.example/dir/"><a class=l href="x">x</a><a href="/y">y</a>'),
+  '/turkish': () => [200, { 'content-type': 'text/html' }, Buffer.from('<meta charset=windows-1254><p>\xdeehir \xfd\xfe\xfd\xf0\xfd', 'latin1')],
+  '/zipped': () => html(gzipSync('<p>zip</p>'), { 'content-encoding': 'gzip' }),
+  '/one': () => to('/two', 301, { 'set-cookie': ['a=1; Path=/', 'b=2; Path=/elsewhere', 'c=3; Domain=example.com'] }),
+  '/two': () => to('three?x=1', 307, { 'set-cookie': 'd=4' }),
+  '/three?x=1': (r) => html(`<p>cookie: ${r.headers.cookie}</p><p>agent: ${r.headers['user-agent']}</p><p>x: ${r.headers['x-test']}</p>`),
+  '/loop': () => to('/loop'),
+  '/file': () => to('file:///etc/passwd'),
+  '/missing': () => [404, { 'content-type': 'text/html' }, '<p>nothing here</p>'],
+  '/data': () => [200, { 'content-type': 'application/json' }, '{"a":"<b>ş</b>"}'],
+  '/cut': () => [200, { 'content-type': 'text/html', 'content-length': '1000' }, '<p>half', 'cut'],
+  '/robots.txt': () => [200, { 'content-type': 'text/plain' }, 'User-agent: *\nDisallow: /\n\nUser-agent: Vein\nDisallow: /private\nDisallow: /three\n'],
+  '/private': () => html('<p>private</p>'),
+}
+
+const server = http.createServer((request, response) => {
+  hits.push(request.url)
+  const [status, headers, body, end] = (site[request.url] ?? site['/missing'])(request)
+  response.writeHead(status, headers)
+  if (end !== 'cut') return response.end(body)
+  response.write(body)
+  setTimeout(() => response.destroy(), 100)
+})
+
+const run = (args, env = {}) =>
+  new Promise((done) =>
+    execFile(program, args, { env: { ...process.env, ...env }, timeout: 30000 }, (error, out, err) => done({ code: error ? error.code : 0, out, err })))
+
+let failed = 0
+function same(what, got, expected) {
+  if (got === expected) return
+  failed++
+  console.log(`FAIL ${what}\n  got      ${JSON.stringify(got)}\n  expected ${JSON.stringify(expected)}`)
+}
+function has(what, got, part) {
+  if (got.includes(part)) return
+  failed++
+  console.log(`FAIL ${what}\n  got ${JSON.stringify(got)}\n  without ${JSON.stringify(part)}`)
+}
+
+server.listen(0, '127.0.0.1', async () => {
+  const base = `http://127.0.0.1:${server.address().port}`
+  const open = (path, ...more) => run(['fetch', base + path, '--allow-private-network', ...more])
+
+  let r = await open('/', '--dump', 'text')
+  same('text', r.out, 'Merhaba dünya\n\nBir iki\n\nbobad\n')
+  same('text code', r.code, 0)
+  same('links', (await open('/', '--dump', 'links')).out, `${base}/b?q=1#x\nhttp://other.example/\n`)
+  same('links with a base', (await open('/based', '--dump', 'links')).out, 'https://cdn.example/dir/x\nhttps://cdn.example/y\n')
+  same('links of one element', (await open('/based', '--dump', 'links', '--select', '.l')).out, 'https://cdn.example/dir/x\n')
+  same('html', (await open('/zipped')).out, '<html><head></head><body><p>zip</p></body></html>\n')
+  same('select', (await open('/', '--select', 'h1, b')).out, '<h1>Merhaba  dünya</h1>\n<b>iki</b>\n')
+  same('windows-1254', (await open('/turkish', '--dump', 'text')).out, 'Şehir ışığı\n')
+  same('json stays as it is', (await open('/data')).out, '{"a":"<b>ş</b>"}')
+
+  r = await open('/one', '--dump', 'text', '--header', 'X-Test: yes', '--verbose')
+  same('redirects with cookies', r.out, 'cookie: a=1; d=4\n\nagent: Vein/0.1.0 (+https://github.com/ferdiunal/vein)\n\nx: yes\n')
+  same('verbose', r.err, `vein: 301 ${base}/one\nvein: 307 ${base}/two\nvein: 200 ${base}/three?x=1\n`)
+  hits = []
+  r = await open('/loop')
+  same('endless redirects', `${r.code} ${r.err} ${hits.length}`, '1 vein: more than 20 redirects\n 21')
+  r = await open('/file')
+  same('no files', `${r.code} ${r.out}${r.err}`, '1 vein: only http and https can be opened, not file\n')
+  r = await open('/missing', '--dump', 'text')
+  same('404', `${r.code} ${r.out}${r.err}`, '0 nothing here\nvein: the server answered 404\n')
+  r = await open('/cut', '--dump', 'text')
+  same('half a page', `${r.code} ${r.out}`, '1 half\n')
+  has('half a page', r.err, 'vein: the page is not complete: ')
+
+  same('robots.txt is off by default', (await open('/private', '--dump', 'text')).out, 'private\n')
+  hits = []
+  r = await open('/private', '--obey-robots')
+  same('robots.txt', `${r.code} ${r.err}${hits}`, '1 vein: robots.txt of 127.0.0.1 does not allow this page\n/robots.txt')
+  r = await open('/one', '--obey-robots')
+  same('robots.txt after a redirect', `${r.code} ${r.err}`, '1 vein: robots.txt of 127.0.0.1 does not allow this page\n')
+  same('robots.txt allows the rest', (await open('/based', '--obey-robots', '--select', '.l')).code, 0)
+
+  hits = []
+  for (const host of [base, base.replace('127.0.0.1', 'localhost'), base.replace('127.0.0.1', '[::ffff:127.0.0.1]'), base.replace('127.0.0.1', '2130706433')]) {
+    r = await run(['fetch', host + '/'])
+    same(`${host} is private`, r.code, 1)
+    has(`${host} is private`, r.err, 'is on a private network')
+  }
+  r = await run(['fetch', 'http://127.0.0.1/', '--proxy', base])
+  has('private behind a proxy', r.err, 'is on a private network')
+  same('nobody was asked', hits.length, 0)
+  same('allowed by the environment', (await run(['fetch', base + '/zipped', '--select', 'p'], { VEIN_ALLOW_PRIVATE_NETWORK: '1' })).out, '<p>zip</p>\n')
+
+  r = await open('/', '--select', '..')
+  same('a broken selector', `${r.code} ${r.err}`, '1 vein: --select has no valid selector\n')
+  const file = `${process.env.TMPDIR ?? '/tmp'}/vein-check-${process.pid}.html`
+  r = await open('/zipped', '--select', 'p', '-o', file)
+  same('a file', `${r.code} ${r.out}${readFileSync(file, 'utf8')}`, '0 <p>zip</p>\n')
+  rmSync(file)
+  r = await run([])
+  has('help', r.out, 'Usage: vein fetch URL')
+  same('version', (await run(['--version'])).out, 'vein 0.1.0\n')
+  same('wrong usage', (await run(['fetch'])).code, 2)
+
+  console.log(failed ? `${failed} checks failed` : 'every check passed')
+  server.closeAllConnections()
+  server.close()
+  process.exitCode = failed ? 1 : 0
+})

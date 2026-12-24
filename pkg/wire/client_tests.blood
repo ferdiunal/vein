@@ -1,0 +1,174 @@
+/// Tests of whole requests over TCP.
+namespace wire
+
+priv const HELLO: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+priv const BUSY: str = "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"
+
+test "a plain GET is these bytes, and its answer comes back" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, one_each([HELLO])) {
+            let (status, body) = fetch(s.client, get(url(s, "/a/b?c=d#e"))?)?
+            assert status == 200 && body == "hello"
+        }
+        assert heard[0] == "GET /a/b?c=d HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nConnection: keep-alive\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n"
+    }
+}
+
+test "a request carries the caller's headers in order, and the body's real length" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let answers = one_each([HELLO, HELLO, HELLO, HELLO])
+        let heard = against(s.listener, answers) {
+            let post = Request.new("POST", std.url.parse(url(s, "/").replace("//", "//us%65r:p%40ss@"))?)
+            post.body = std.bytes.of_str("a=1")
+            post.headers.append("X-One", "1")?
+            post.headers.append("content-length", "9999")?
+            post.headers.append("Transfer-Encoding", "chunked")?
+            post.headers.append("accept", "text/html")?
+            post.headers.append("X-one", "2")?
+            assert fetch(s.client, post)?.1 == "hello"
+            let empty = Request.new("POST", std.url.parse(url(s, "/"))?)
+            empty.headers.append("host", "other.example")?
+            empty.headers.append("connection", "close")?
+            assert fetch(s.client, empty)?.1 == "hello"
+            let part = get(url(s, "/"))?
+            part.headers.append("Range", "bytes=0-4")?
+            assert fetch(s.client, part)?.1 == "hello"
+            let own = get(url(s, "/"))?
+            own.headers.append("Accept-Encoding", "br")?
+            assert fetch(s.client, own)?.1 == "hello"
+        }
+        let host = "127.0.0.1:${s.port}"
+        assert heard[0] == "POST / HTTP/1.1\r\nHost: $host\r\nConnection: keep-alive\r\nContent-Length: 3\r\nAuthorization: Basic dXNlcjpwQHNz\r\nX-One: 1\r\naccept: text/html\r\nX-one: 2\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\na=1"
+        assert heard[2] == "POST / HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\nContent-Length: 0\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n"
+        assert heard[4].contains("\r\nRange: bytes=0-4\r\nAccept: */*\r\nAccept-Encoding: identity\r\n\r\n")
+        assert heard[6].contains("\r\nAccept-Encoding: br\r\n") && !heard[6].contains("gzip")
+    }
+}
+
+test "a URL or method that would break the request line is refused before anything is sent" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let good = get(url(s, "/"))?
+        let bad: Vec<Request> = []
+        for method in ["", "GET /evil HTTP/1.1\r\n", "G T", "CONNECT"] { bad.push(Request { method: method.clone(), ..good.clone() }) }
+        for host in ["", "a b", "a\r\nb", "a/b", "a@b", "a\0b"] { bad.push(Request { url: std.url.Url { host: host.clone(), ..good.url.clone() }, ..good.clone() }) }
+        for path in ["", "x", "/a b", "/\r\nEvil: 1", "/caf\u{e9}", "/a?b"] { bad.push(Request { url: std.url.Url { path: path.clone(), ..good.url.clone() }, ..good.clone() }) }
+        bad.push(Request { url: std.url.Url { query: .Some("a\nb"), ..good.url.clone() }, ..good.clone() })
+        bad.push(Request { url: std.url.parse("ftp://127.0.0.1/")?, ..good.clone() })
+        for req in bad { assert (try fetch(s.client, req)) is .Err(e) && e.kind is .Invalid }
+    }
+}
+
+test "one connection serves request after request" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\nA: b\r\n\r\n"
+        let acts: Vec<Act> = [
+            .Hear, .Say { text: HELLO }, .Hear, .Say { text: chunked }, .Hear, .Say { text: "HTTP/1.1 204 No\r\n\r\n" },
+            .Hear, .Say { text: "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n" }, .Hear, .Say { text: HELLO }, .Hear, .Say { text: HELLO },
+        ]
+        let heard = against(s.listener, [acts]) {
+            assert fetch(s.client, get(url(s, "/1"))?)?.1 == "hello"
+            assert fetch(s.client, get(url(s, "/2"))?)?.1 == "world"
+            assert fetch(s.client, get(url(s, "/3"))?)? == (204, "")
+            assert fetch(s.client, Request.new("HEAD", std.url.parse(url(s, "/4"))?))? == (200, "")
+            // Nobody reads this body, but it is short and already here.
+            let unread = s.client.send(get(url(s, "/5"))?)?
+            unread.close()
+            assert fetch(s.client, get(url(s, "/6"))?)?.1 == "hello"
+        }
+        assert heard.len() == 7
+    }
+}
+
+test "a connection that may not serve another request is dropped" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let last: Vec<str> = [
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello", "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\n\r\nhello", "${HELLO}HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil", HELLO,
+        ]
+        let heard = against(s.listener, one_each(last)) {
+            for _ in 0..5 { assert fetch(s.client, get(url(s, "/"))?)?.1 == "hello" }
+        }
+        assert heard.len() == 10
+    }
+}
+
+/// Waits until the server closes an unused connection or says something on it.
+priv fn until_noise(c: Client) needs { Services } fails { Error } {
+    let fd = c.pool.with_mutex { mut idle => if idle.len_linear() > 0 { raw_fd(idle.view_linear()[0].conn.fd) } else { -1 } }
+    if fd < 0 { return }
+    let w = new_waiter(.Some(std.time.seconds(5)), .None)?
+    defer close_waiter(move w)
+    watch(mut w, fd, false)?
+    pause(mut w, .None)?
+}
+
+test "a connection that the server closed, or that spoke out of turn, is not used again" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let script: Vec<Vec<Act>> = [
+            [.Hear, .Say { text: HELLO }], [.Hear, .Say { text: HELLO }, .Wait { ms: 20 }, .Say { text: "HTTP/1.1 408 Too slow\r\n\r\n" }, .Listen],
+            [.Hear, .Say { text: HELLO }],
+        ]
+        let heard = against(s.listener, script) {
+            for _ in 0..3 {
+                // Not a safe method, so it would fail if it met a dead connection.
+                assert fetch(s.client, Request.new("DELETE", std.url.parse(url(s, "/"))?))?.1 == "hello"
+                until_noise(s.client)?
+            }
+        }
+        assert heard.len() == 6
+    }
+}
+
+test "unused connections expire, and a pool can be turned off" {
+    provide { Rig } {
+        for ns in [0i64, 1] {
+            let s = set_stage(Config { pool_idle: std.time.Duration { ns } })?
+            defer strike(move s)
+            let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Listen], [.Hear, .Say { text: HELLO }]]) {
+                assert fetch(s.client, get(url(s, "/"))?)?.1 == "hello"
+                assert fetch(s.client, get(url(s, "/"))?)?.1 == "hello"
+            }
+            assert heard.len() == 4
+        }
+    }
+}
+
+test "a response split at every byte reads the same" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let text = "HTTP/1.1 100 Go\r\n\r\nHTTP/1.1 200 OK\r\nA: b\r\n c\r\nTransfer-Encoding: chunked\r\n\r\n3;x\r\nhel\r\n2\r\nlo\r\n0\r\nT: t\r\n\r\n"
+        let acts: Vec<Act> = []
+        for at in 1..text.len() {
+            acts.push(.Hear)
+            acts.push(.Say { text: text[..at].clone() })
+            acts.push(.Wait { ms: 2 })
+            acts.push(.Say { text: text[at..].clone() })
+        }
+        acts.push(.Hear)
+        acts.push(.Drip { text: text.clone(), ms: 1 })
+        let heard = against(s.listener, [acts]) {
+            for _ in 0..text.len() {
+                let r = s.client.send(get(url(s, "/"))?)?
+                defer Response.close(move r)
+                assert r.headers.get("a") == .Some("b c")
+                let body: Vec<u8> = []
+                r.read_all(mut body)?
+                assert text_of(body) == "hello"
+            }
+        }
+        assert heard.len() == text.len() + 1
+    }
+}

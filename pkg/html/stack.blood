@@ -1,0 +1,185 @@
+/// The stack of open elements.
+///
+/// A plain stack has to be searched for every tag, and a page can nest a hundred thousand elements.
+/// So each entry also records where the answers are: the entry below with the same name, and the
+/// nearest member of each tracked set at or below it. Questions about scope then take the same time
+/// at any depth.
+namespace html
+
+/// One open element.
+@derive(Copy)
+priv struct Open {
+    node: dom.NodeId
+    /// The name's number, doubled, plus one for a foreign element. HTML elements and foreign ones with
+    /// the same name never match each other.
+    slot: u32
+    /// The sets it belongs to.
+    sets: u32
+    /// The next entry below with the same slot, plus one. Zero means none.
+    below: u32 = 0
+    /// For each tracked set, its nearest member at or below this entry, plus one.
+    nearest: [u32; 8] = [0; 8]
+}
+
+priv fn html_slot(key: u32) -> u32 { key * 2 }
+
+priv fn foreign_slot(key: u32) -> u32 { key * 2 + 1 }
+
+priv fn html_entry(node: dom.NodeId, key: u32) -> Open { Open { node, slot: html_slot(key), sets: html_sets(key) } }
+
+priv fn foreign_entry(t: dom.DomTree, node: dom.NodeId, key: u32) -> Open {
+    let sets: u32 = match t.node(node) {
+        .Some(n) => match n.data { .Element(e) => foreign_sets(e), _ => 0 }
+        .None => 0
+    }
+    Open { node, slot: foreign_slot(key), sets }
+}
+
+/// The entry for an element of any namespace, such as a fragment's context.
+priv fn context_entry(mut b: Builder, node: dom.NodeId, name: dom.QualName) -> Open {
+    let key = key_of(mut b, std.text.ascii_lower_str(name.local))
+    if name.ns is .Html { html_entry(node, key) } else { foreign_entry(b.tree, node, key) }
+}
+
+priv fn push_open(mut b: Builder, entry: Open) {
+    let e = entry
+    let i = b.open.len()
+    let at = i.to_u32() + 1
+    e.nearest = if i == 0 { [0; 8] } else { b.open[i - 1].nearest }
+    for s in 0..TRACKED { if e.sets >> s & 1 == 1 { e.nearest[s] = at } }
+    e.below = b.last_open[e.slot]
+    b.last_open[e.slot] = at
+    set_flag(mut b, e.node, IS_OPEN, true)
+    b.open.push(e)
+}
+
+/// Closes the current node. The root stays open, because every rule relies on it.
+priv fn pop_open(mut b: Builder) { if b.open.len() > 1 { truncate_open(mut b, b.open.len() - 1) } }
+
+/// Closes every element from position `len` on.
+priv fn truncate_open(mut b: Builder, len: u64) {
+    while b.open.len() > len {
+        let top = b.open.len() - 1
+        let e = b.open[top]
+        b.last_open[e.slot] = e.below
+        set_flag(mut b, e.node, IS_OPEN, false)
+        b.open.truncate(top)
+    }
+}
+
+/// Takes one element out of the stack and leaves those above it open.
+priv fn remove_open(mut b: Builder, node: dom.NodeId, slot: u32) {
+    let .Some(at) = position_open(b, node, slot) else { return }
+    let above = b.open[at + 1..].to_vec()
+    replace_open_from(mut b, at, above)
+}
+
+/// Closes everything from position `at` on and opens `entries` there instead.
+priv fn replace_open_from(mut b: Builder, at: u64, entries: Vec<Open>) {
+    truncate_open(mut b, at)
+    for e in entries { push_open(mut b, e) }
+}
+
+/// Where an element is in the stack. Only entries with its name are looked at.
+priv fn position_open(b: Builder, node: dom.NodeId, slot: u32) -> Option<u64> {
+    if !has_flag(b, node, IS_OPEN) { return .None }
+    let at = b.last_open[slot]
+    while at != 0 {
+        let i = at.to_u64() - 1
+        if b.open[i].node == node { return .Some(i) }
+        at = b.open[i].below
+    }
+    .None
+}
+
+/// The current node. The stack is empty only before the root is created.
+priv fn current(b: Builder) -> Open {
+    let n = b.open.len()
+    if n == 0 { html_entry(b.tree.document(), T_HTML) } else { b.open[n - 1] }
+}
+
+/// The current node, or the context element while only a fragment's root is open.
+priv fn adjusted_current(b: Builder) -> Open {
+    if b.open.len() == 1 && b.context is .Some(context) { context } else { current(b) }
+}
+
+priv fn is_in_foreign_content(b: Builder) -> bool { !b.open.is_empty() && adjusted_current(b).sets & HTML == 0 }
+
+/// The position, plus one, of the last HTML element opened with this name. Zero means none is open.
+priv fn last_open_named(b: Builder, key: u32) -> u32 { b.last_open[html_slot(key)] }
+
+priv fn is_open_anywhere(b: Builder, key: u32) -> bool { last_open_named(b, key) != 0 }
+
+priv fn current_is(b: Builder, key: u32) -> bool { current(b).slot == html_slot(key) && !b.open.is_empty() }
+
+priv fn current_in(b: Builder, sets: u32) -> bool { current(b).sets & sets != 0 }
+
+/// The nearest member of a tracked set, as a position plus one.
+priv fn nearest(b: Builder, set: u32) -> u32 {
+    for s in 0..TRACKED { if set >> s & 1 == 1 { return current(b).nearest[s] } }
+    0
+}
+
+/// "Has an element in scope". An element that also ends the scope is itself still in it.
+priv fn in_scope(b: Builder, scope: u32, key: u32) -> bool { is_within(b, scope, last_open_named(b, key)) }
+
+priv fn any_in_scope(b: Builder, scope: u32, keys: [u32]) -> bool {
+    for key in keys { if in_scope(b, scope, key) { return true } }
+    false
+}
+
+/// Whether a position, plus one, is above everything that ends the scope.
+priv fn is_within(b: Builder, scope: u32, at: u32) -> bool { at != 0 && at >= nearest(b, scope) }
+
+priv fn generate_implied_end_tags(mut b: Builder, sets: u32) { while current_in(b, sets) { pop_open(mut b) } }
+
+priv fn generate_implied_end_tags_except(mut b: Builder, key: u32) {
+    while current_in(b, IMPLIED_END) && !current_is(b, key) { pop_open(mut b) }
+}
+
+/// Closes elements until the current one is in `sets`. The root is in every set this is used with.
+priv fn pop_until_current_in(mut b: Builder, sets: u32) { while !current_in(b, sets) { pop_open(mut b) } }
+
+/// Closes elements up to and including the last one called `key`.
+priv fn close_named(mut b: Builder, key: u32) {
+    let at = last_open_named(b, key)
+    if at > 1 { truncate_open(mut b, at.to_u64() - 1) }
+}
+
+/// Closes elements up to and including the nearest one in `sets`.
+priv fn close_nearest_in(mut b: Builder, sets: u32) {
+    while !current_in(b, sets) && b.open.len() > 1 { pop_open(mut b) }
+    pop_open(mut b)
+}
+
+priv fn close_paragraph(mut b: Builder) {
+    generate_implied_end_tags_except(mut b, T_P)
+    close_named(mut b, T_P)
+}
+
+priv fn close_paragraph_in_button_scope(mut b: Builder) {
+    if in_scope(b, BUTTON_SCOPE, T_P) { close_paragraph(mut b) }
+}
+
+/// The "any other end tag" rule: closes the nearest element with this name, unless a special element
+/// is in between.
+priv fn close_any(mut b: Builder, key: u32) {
+    let at = last_open_named(b, key)
+    if !is_within(b, SPECIAL, at) { return }
+    generate_implied_end_tags_except(mut b, key)
+    close_named(mut b, key)
+}
+
+// What the parser knows about a node, one bit each.
+priv const IS_OPEN: u8 = 1
+/// It is in the list of active formatting elements.
+priv const IS_FORMATTING: u8 = 2
+
+priv fn set_flag(mut b: Builder, node: dom.NodeId, flag: u8, on: bool) {
+    while b.flags.len() <= node.index() { b.flags.push(0) }
+    if on { b.flags[node.index()] |= flag } else { b.flags[node.index()] &= ~flag }
+}
+
+priv fn has_flag(b: Builder, node: dom.NodeId, flag: u8) -> bool {
+    node.index() < b.flags.len() && b.flags[node.index()] & flag != 0
+}

@@ -1,0 +1,5 @@
+/// HTTP/2 without sockets: bytes in, events out (RFC 9113, RFC 7541). The caller owns the connection.
+Package {
+    name: "h2"
+    caps: []
+}

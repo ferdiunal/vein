@@ -1,0 +1,152 @@
+# Vein
+
+*written in Blood, flows like a vein*
+
+A headless browser in [Blood](https://github.com/anomalyco/blood) v0.0.22: its own HTML parser, DOM, CSS
+selectors, network stack and renderer, with V8 for JavaScript.
+
+## Rules
+
+1. **Blood first.** What Blood's `std` or its own packages do well comes from there. The rest is written
+   here. No Rust: no code, library, bridge or tool.
+2. **C and C++ only where Blood has nothing fit for the job:** V8 for JavaScript, OpenSSL 3 for HTTPS
+   (Blood's own TLS is unaudited and has no TLS 1.2), and BoringSSL for stealth mode.
+3. **Browsers decide.** Where the standards leave room or pages expect something else, do what Chrome and
+   Firefox do. Test against a real browser where one can answer.
+4. **Every input is hostile.** Pages, headers, cookies and files from a server must not crash the
+   program, and must not cost more than linear time without a reason written down here.
+5. **Do not translate MPL-2.0 source.** CSS parsing and matching are written from the W3C
+   specifications.
+
+## Packages
+
+| Package | What it does | State |
+|---|---|---|
+| `pkg/ssrf` | Which addresses a request may reach | done |
+| `pkg/dom` | The tree, forms, shadow roots, style sheets, serializer | done |
+| `pkg/html` | HTML tokenizer and tree construction | done |
+| `pkg/selectors` | CSS selectors: parsing, matching, queries | done |
+| `pkg/encoding` | The 39 encodings of the web, and finding out which one a page has | done |
+| `pkg/brotli` | Blood's own Brotli decoder, plus output for streams that were cut off | done |
+| `pkg/h2` | HTTP/2 without sockets, from Blood's own `http` package | done |
+| `pkg/net` | Cookies, `robots.txt`, blocklists, public suffixes | done |
+| `pkg/wire` | Connections: DNS, TLS, proxies, HTTP/1.1, decompression | done; HTTP/2 next |
+| `pkg/net` client | Requests as a browser makes them: redirects, cookies, CORS, cache | next |
+| `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
+| `pkg/js` | Web APIs, event loop, modules | |
+| `pkg/browser` | Pages, frames, navigation | |
+| `apps/vein` | The `vein` command | `fetch`, without JavaScript |
+| `pkg/cdp`, `pkg/mcp` | DevTools protocol and MCP servers | |
+| `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |
+| `pkg/e2e` | End-to-end and load checks against a local site | grows with the packages |
+
+URLs come from `std.url`, which agreed with Node's `URL` on 53 of 54 test URLs. It escapes `^` in a path.
+
+Settings are environment variables that start with `VEIN_`, such as `VEIN_ALLOW_PRIVATE_NETWORK`.
+
+## The HTTP client
+
+**`pkg/wire` moves bytes and knows no policy.** It picks HTTP/2 or HTTP/1.1 in the TLS handshake and
+decodes gzip, deflate, Brotli and Zstandard. `pkg/h2` does the HTTP/2 work on plain bytes, so TLS,
+proxies and address checks stay in one place. In a trial against Node's server, 25 requests shared one
+connection, and 20 answers that each took 300 ms arrived in 311 ms.
+
+- **Connecting.** It races IPv6 and IPv4 (RFC 8305), so a broken IPv6 route costs a fraction of a second.
+- **Retrying.** Only requests that can be repeated safely are sent again: `GET`, `HEAD` and `OPTIONS`
+  without a body, at most twice more, after a failed connection, a reset before the first response byte,
+  or status 502, 503 or 504. `Retry-After` counts, and the deadline of the request covers all tries.
+- **Limits.** The caller sets one deadline and one limit on the decoded body. What arrived before a
+  timeout stays available, so a slow page can still be shown in part.
+
+**`pkg/net` decides what a request may do and carry.** Redirects, cookies, CORS, `Referer`, the SSRF
+check and the cache live there.
+
+- **Cache.** It follows RFC 9111, private cache: `max-age`, `Expires`, `Vary`, and heuristics from
+  `Last-Modified`. A stale response is checked with `If-None-Match` or `If-Modified-Since`, and a 304
+  keeps the stored body. It lives in memory, or in a folder that several runs share. It never stores what
+  a response forbids, and it keeps the sites that load a resource apart, as browsers do.
+- **Headers of one request stay with that request.** An interceptor that adds a header changes no other.
+
+**`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
+`robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow
+links on their own.
+
+**No tracker list comes with it.** The well-known lists have licences that this project cannot pass on.
+`net.Blocklist` reads a list of domains or a hosts file that the user brings.
+
+**Cookies follow RFC 6265bis as Chrome and Firefox do.** Where the two differ:
+
+- A cookie without a `=` is sent as it was set, `foo`, as the RFC says. Firefox sends `foo=`.
+- `kawasaki.jp` is a public suffix because of the rule `*.kawasaki.jp`, as in both browsers.
+- `<meta charset=utf-16>` means UTF-8, and `x-user-defined` there means windows-1252, as in Firefox.
+
+## V8
+
+`pkg/v8` drives V8 through `shim.cc`, a small C++ file of our own. For now it links Fedora's
+`libnode.so.137` (package `nodejs24-libs`, V8 13.6), with headers from `v8-13.6-devel`. The finished
+browser needs a newer V8 built from source.
+
+**Bugs in Blood code must not end the process.** A trap (Blood's crash on a bug) inside a V8 callback
+ends an ordinary program. In a shared library (`--emit cdylib`) the call returns `undefined` and V8
+goes on. The engine therefore has to be a shared library behind a small launcher. That way a bug costs one
+page and not the browser.
+
+**Endless scripts.** V8 13.6 can drop the interrupt check from a loop that it optimizes while the loop
+runs. Neither a watchdog nor the heap limit can stop such a page, and its memory keeps growing.
+`shim.cc` turns that optimization off (`--no-use-osr`). Medians of five runs:
+
+| Work | Default | `--no-use-osr` |
+|---|---|---|
+| One call that loops 300 million times | 97 ms | 1,601 ms |
+| 2 million calls of a small function | 106 ms | 109 ms |
+| Building, mapping and sorting 300,000 objects | 58 ms | 68 ms |
+| JSON, 20 rounds of 20,000 objects | 61 ms | 61 ms |
+
+Measure both again on every V8 upgrade. One shape still cannot be stopped: endless recursion that
+catches its own stack overflow. It needs a deadline on the whole process.
+
+## Blood patterns used here
+
+- **Locks and V8.** Do nothing under a shared jar's lock except call the jar. A trap that an exported
+  function catches while a `Mutex` is held leaves it locked for good, going by std's source.
+- A pattern cannot edit an enum's payload in place. Move it out, edit it and move it back, as
+  `Node.edit_element` does. Never put data that needs in-place edits inside an `Option`.
+- A string a page controls is keyed with `std.SecureMap`. `Map` is fine for `NodeId` keys.
+- A closure is only an argument: it cannot be stored, or used inside another closure.
+- Capabilities stay as narrow as they can. `dom`, `html` and `selectors` have `caps: []`.
+- Use one `Matcher` per tree, and let whoever owns the page own its `SelectorCache`.
+
+## How it compares
+
+- **HTML parser.** Of the 3,522 html5lib tree-construction runs, 10 fail: 2 for an `<input>` in a
+  `<select>` fragment and 8 for `<selectedcontent>`. 2,247 HTML files found on a Fedora machine, mostly
+  documentation, give the same tree as parse5. To repeat the first check, see
+  `pkg/html/tools/gen_html5lib_tests.py`.
+- **Selectors.** On random selectors, three differences from Firefox 157 are left: `&` is refused, and so
+  are `::slotted(a):is(b)` and `::slotted(a):where(b)`. `::before` and `:nth-child(2 of .x)` are refused
+  too. Brackets nest at most 64 deep.
+- **Encodings.** The same text as Firefox on 48,160 random inputs: decoding, fatal mode, byte order
+  marks, split input and URL queries.
+
+- **Whole pages.** `pkg/e2e/run.sh` serves 240 generated pages over HTTP/2 without TLS, in UTF-8 and
+  windows-1254, plain, gzip and Brotli. It checks the text, the selectors and the cookies of every page.
+  On four cores shared with the server, 163,392 pages came through without a fault, about 5,500 a
+  second. Each client stayed at 6 MB.
+
+## Known costs
+
+- **Parser.** Some hostile pages take quadratic time: 55 KB of `<a>`, 10,000 `<div>`s and 1,250 `</a>`
+  take about a second. A 13 KB page can also build a million nodes (277 MB).
+- **Selectors.** Nested `:is()` with descendant combinators, and `:has()` with several `~`, grow quickly
+  with depth or with the number of siblings. Firefox grows the same way.
+
+The deadline on the whole process has to cover both.
+
+## Working on it
+
+```sh
+export PATH="$PWD/.toolchain/blood-0.0.22:$PATH"
+blood check && blood test && blood lint
+blood build e2e.main --release -o out/e2e && pkg/e2e/run.sh out/e2e 12 1 4 16
+blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein
+```

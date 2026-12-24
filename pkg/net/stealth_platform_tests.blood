@@ -1,0 +1,50 @@
+/// Tests of the platforms that stealth mode can claim.
+namespace net
+
+priv const PLATFORMS: [StealthPlatform; 4] = [.Windows, .MacOs, .Linux, .Android]
+
+test "default_is_the_historical_windows_identity" { assert StealthPlatform.default() is .Windows }
+
+test "host_parses_to_the_build_target_os_family" {
+    assert StealthPlatform.parse("host")? == StealthPlatform.host()
+    assert StealthPlatform.parse(" HOST ")? == StealthPlatform.host()
+}
+
+test "host_is_a_valid_platform" { assert StealthPlatform.host() is .Windows | .MacOs | .Linux | .Android }
+
+test "from_str_round_trips_through_name" {
+    for platform in PLATFORMS { assert StealthPlatform.parse(platform.name())? == platform }
+}
+
+test "from_str_is_case_and_whitespace_insensitive" {
+    assert StealthPlatform.parse("WINDOWS ")? is .Windows
+    assert StealthPlatform.parse(" macOS")? is .MacOs
+    assert StealthPlatform.parse("LINUX")? is .Linux
+}
+
+test "from_user_agent_matches_each_identity_user_agent" {
+    for platform in PLATFORMS { assert StealthPlatform.from_user_agent(platform.user_agent()) == platform }
+}
+
+test "every_identity_has_a_platform_version" {
+    assert StealthPlatform.Windows.ua_platform_version() == "15.0.0"
+    assert StealthPlatform.MacOs.ua_platform_version() == "14.5.0"
+    assert StealthPlatform.Linux.ua_platform_version() == "6.8.0"
+    assert StealthPlatform.Android.ua_platform_version() == "15.0.0"
+}
+
+test "from_str_rejects_unknown_names" {
+    let message = try { StealthPlatform.parse("freebsd")?.name() } catch { e => "$e" }
+    assert message == "unknown platform \"freebsd\"; expected windows, macos, linux, android, or host"
+}
+
+test "only an Android phone is a phone" {
+    assert StealthPlatform.Android.is_phone(StealthPlatform.Android.user_agent())
+    assert !StealthPlatform.Android.is_phone("Mozilla/5.0 (Linux; Android 10; K) Chrome/145.0.0.0 Safari/537.36")
+    assert !StealthPlatform.Linux.is_phone(StealthPlatform.Android.user_agent())
+}
+
+test "an unknown name is printed with its control characters escaped" {
+    let message = try { StealthPlatform.parse("a\u{1b}[0m\u{7f}\0\"\\'é\u{301}\u{200b}")?.name() } catch { e => "$e" }
+    assert message == r#"unknown platform "a\u{1b}[0m\u{7f}\0\"\\'é\u{301}\u{200b}"; expected windows, macos, linux, android, or host"#
+}

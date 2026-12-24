@@ -1,0 +1,102 @@
+/// Copying nodes within a tree and between trees, and template contents.
+///
+/// These copy node data directly instead of serializing and parsing it again, so they keep element
+/// types and namespaces that depend on context. They use an explicit stack: a deeply nested page
+/// must not overflow the thread's.
+namespace dom
+
+@derive(Copy)
+priv struct CopyStep {
+    dest_parent: NodeId
+    source: NodeId
+}
+
+priv fn push_children_reversed(mut stack: Vec<CopyStep>, source: DomTree, from: NodeId, dest_parent: NodeId) {
+    let kids = source.children(from)
+    kids.reverse()
+    for k in kids { stack.push(CopyStep { dest_parent, source: k }) }
+}
+
+priv fn template_contents_of(t: DomTree, id: NodeId) -> Option<NodeId> {
+    let .Some(n) = t.node(id) else { return .None }
+    match n.data { .Element(e) => e.template_contents, _ => .None }
+}
+
+priv fn set_template_contents(mut t: DomTree, id: NodeId, contents: NodeId) {
+    let _ = t.nodes[id.index()].edit_element { mut e => e.template_contents = .Some(contents) }
+}
+
+/// The node that holds a `<template>`'s contents, which the parser keeps apart from the element. A
+/// template built with `createElement` has none yet, so this allocates one. `None` for a node that
+/// is not an element.
+pub fn DomTree.template_contents(mut t: DomTree, id: NodeId) -> Option<NodeId> {
+    let is_element = match t.node(id) { .Some(n) => n.is_element(), .None => false }
+    if !is_element { return .None }
+    if template_contents_of(t, id) is .Some(existing) { return .Some(existing) }
+    let contents = t.new_node(.Document)
+    touch(mut t)
+    set_template_contents(mut t, id, contents)
+    .Some(contents)
+}
+
+/// `cloneNode`: a detached copy of a node, with its subtree when `deep`. A host's copy has no shadow
+/// root, and a shadow root cannot be cloned.
+pub fn DomTree.clone_node(mut t: DomTree, source: NodeId, deep: bool) -> Option<NodeId> {
+    if t.is_shadow_root(source) || !t.contains(source) { return .None }
+    let stack: Vec<CopyStep> = []
+    let root = clone_one(mut t, source, deep, mut stack)
+    while stack.try_pop() is .Some(step) {
+        if !t.contains(step.source) { continue }
+        let copy = clone_one(mut t, step.source, true, mut stack)
+        t.append_child(step.dest_parent, copy)
+    }
+    .Some(root)
+}
+
+/// Copies one node with its live control state, and queues what is below it when `deep`.
+priv fn clone_one(mut t: DomTree, source: NodeId, deep: bool, mut stack: Vec<CopyStep>) -> NodeId {
+    let copy = t.new_node(t.nodes[source.index()].data.clone())
+    if t.form_states.lookup(source) is .Some(state) {
+        let live = state.clone()
+        live.indeterminate = false
+        touch(mut t)
+        t.form_states.insert(copy, live)
+    }
+    if template_contents_of(t, source) is .Some(contents) {
+        let copied = t.new_node(.Document)
+        t.depth_cache = .None
+        touch(mut t)
+        set_template_contents(mut t, copy, copied)
+        if deep { push_children_reversed(mut stack, t, contents, copied) }
+    }
+    if deep { push_children_reversed(mut stack, t, source, copy) }
+    copy
+}
+
+/// Copies every child of `source_node` in another tree to the end of `parent`.
+pub fn DomTree.import_children_from(mut t: DomTree, parent: NodeId, source: DomTree, source_node: NodeId) {
+    for child in source.children(source_node) { let _ = t.import_node_from(parent, source, child) }
+}
+
+/// Copies a node and its subtree from another tree to the end of `parent`, and returns the copy.
+pub fn DomTree.import_node_from(mut t: DomTree, parent: NodeId, source: DomTree, source_node: NodeId) -> Option<NodeId> {
+    let imported: Option<NodeId> = .None
+    let stack: Vec<CopyStep> = [CopyStep { dest_parent: parent, source: source_node }]
+    while stack.try_pop() is .Some(step) {
+        let .Some(n) = source.node(step.source) else { continue }
+        let copy = t.new_node(n.data.clone())
+        if source.parser_script_already_started(step.source) { t.mark_parser_script_started(copy) }
+        t.append_child(step.dest_parent, copy)
+        if imported is .None { imported = .Some(copy) }
+        // The copied data still names the source tree's contents node, which here is some unrelated
+        // slot. Give the copy a contents node of its own.
+        if template_contents_of(source, step.source) is .Some(contents) {
+            let copied = t.new_node(.Document)
+            touch(mut t)
+            set_template_contents(mut t, copy, copied)
+            push_children_reversed(mut stack, source, contents, copied)
+        }
+        push_children_reversed(mut stack, source, step.source, copy)
+    }
+    imported
+}

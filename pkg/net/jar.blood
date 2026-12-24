@@ -1,0 +1,377 @@
+/// The cookies of one browser context.
+namespace net
+
+priv const MAX_COOKIES_PER_DOMAIN: u64 = 180
+priv const MAX_COOKIES_TOTAL: u64 = 3300
+
+/// RFC 6265 5.3 identifies a cookie by name, domain and path. The domain is the key of the map that
+/// holds it, so cookies with one name on different paths live side by side.
+priv struct Cookie {
+    name: str
+    value: str
+    path: str
+    /// Set without a `Domain` attribute: for the exact host, never for a subdomain.
+    host_only: bool
+    secure: bool
+    http_only: bool
+    /// Unix seconds, or `.None` for a session cookie.
+    expires: Option<u64>
+    same_site: SameSite
+    /// The number of the write that stored it. A lower one is older.
+    written: u64 = 0
+}
+
+/// A cookie jar. It has no lock of its own.
+///
+/// To share one between tasks, wrap it once and lend it for each call:
+///
+/// ```
+/// let jar = Shared.new_mutex(net.CookieJar.new()?)
+/// let header = Shared.with_mutex(jar) { mut j => j.get_cookie_header(url) }
+/// ```
+///
+/// Give each task its own handle from `Shared.share(jar)`, and end every handle with
+/// `Shared.release_mutex(move h)`. A failure inside the block unlocks the jar. A trap inside it does
+/// not: when an exported function catches that trap, the jar stays locked for good and every later
+/// call traps. So do nothing in the block but call the jar.
+///
+/// A lookup returns cookies in a fixed order: domains as they came in, except that removing one can
+/// move another, and within a domain the cookie written longest ago first.
+pub struct CookieJar {
+    /// The cookies of each domain, the one written longest ago first. No list is empty.
+    priv domains: std.SecureMap<str, Vec<Cookie>>
+    /// The number and domain of every write, oldest first, to find what to evict. Empty until the jar
+    /// is full. An entry whose cookie was rewritten or removed since is skipped.
+    priv writes: std.VecDeque<(u64, str)> = std.VecDeque.new()
+    priv next_write: u64 = 1
+    /// No cookie expires before this time.
+    priv next_expiry: u64 = std.u64.MAX
+    priv count: u64 = 0
+}
+
+/// An empty jar. The random bytes key its hash table, since pages choose the domains.
+pub fn CookieJar.new() -> CookieJar needs { std.sys.Random } fails { std.sys.IoError } {
+    CookieJar { domains: std.SecureMap.new()? }
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
+}
+
+priv fn is_expired(cookie: Cookie, now: u64) -> bool {
+    match cookie.expires { .Some(at) => at <= now, .None => false }
+}
+
+priv fn find_cookie(cookies: Vec<Cookie>, name: str, path: str) -> Option<u64> {
+    for i in 0..cookies.len() {
+        if cookies[i].name == name && cookies[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Writing ----
+
+/// Stores the cookie of one `Set-Cookie` header from a response at `url`, or drops it when the rules
+/// say so. One that is already expired removes the cookie it names.
+pub fn CookieJar.set_cookie(mut jar: CookieJar, text: str, url: std.url.Url) needs { std.sys.Clock } {
+    store_cookie(mut jar, text, url, false)
+}
+
+/// Assigns `document.cookie`. A script can neither make, replace nor remove an `HttpOnly` cookie.
+pub fn CookieJar.set_cookie_from_js(mut jar: CookieJar, text: str, url: std.url.Url) needs { std.sys.Clock } {
+    store_cookie(mut jar, text, url, true)
+}
+
+priv fn store_cookie(mut jar: CookieJar, text: str, url: std.url.Url, from_script: bool) needs { std.sys.Clock } {
+    let now = unix_now()
+    let .Some(asked) = parse_set_cookie(text, now) else { return }
+    if !prefix_allows(asked.name, asked.secure, asked.domain is .Some(_), asked.path) { return }
+    let path = match asked.path { .Some(p) => p.clone(), .None => default_cookie_path(url.path) }
+    let .Some((domain, host_only)) = resolve_cookie_domain(url.host, asked.domain) else { return }
+
+    let from_secure = is_secure_context(url)
+    if asked.secure && !from_secure || asked.same_site is .None && !asked.secure { return }
+    if !from_secure && hides_secure_cookie(jar, asked.name, domain, path) { return }
+    if from_script && (asked.http_only || is_http_only(jar, domain, asked.name, path)) { return }
+
+    let cookie = Cookie {
+        name: asked.name
+        value: asked.value
+        path
+        host_only
+        secure: asked.secure
+        http_only: asked.http_only
+        expires: asked.expires
+        same_site: asked.same_site
+    }
+    if is_expired(cookie, now) { remove_cookie(mut jar, domain, cookie.name, cookie.path) } else { insert_cookie(mut jar, domain, move cookie, now) }
+}
+
+/// Whether a response over plain HTTP would replace or shadow a `Secure` cookie (RFC 6265bis). This
+/// reads the whole jar, but writes are rare and an index would slow every request.
+priv fn hides_secure_cookie(jar: CookieJar, name: str, domain: str, path: str) -> bool {
+    let domains = jar.domains.keys_view()
+    let lists = jar.domains.values_view()
+    for i in 0..domains.len() {
+        if !domain_matches(domain, domains[i]) && !domain_matches(domains[i], domain) { continue }
+        for cookie in lists[i] {
+            if cookie.secure && cookie.name == name
+                && (cookie_path_matches(path, cookie.path) || cookie_path_matches(cookie.path, path)) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_http_only(jar: CookieJar, domain: str, name: str, path: str) -> bool {
+    let .Some(cookies) = jar.domains.get_view_str(domain) else { return false }
+    match find_cookie(cookies, name, path) { .Some(i) => cookies[i].http_only, .None => false }
+}
+
+priv fn insert_cookie(mut jar: CookieJar, domain: str, move cookie: Cookie, now: u64) {
+    let written = jar.next_write
+    cookie.written = written
+    jar.next_write = jar.next_write.wrapping_add(1)
+    if cookie.expires is .Some(at) { jar.next_expiry = std.num.min(jar.next_expiry, at) }
+
+    let at = jar.domains.ensure_str(domain, [])
+    let cookies = jar.domains.values_view_mut()
+    let before = cookies[at].len()
+    if find_cookie(cookies[at], cookie.name, cookie.path) is .Some(i) { let _ = cookies[at].try_remove(i) }
+    cookies[at].push(move cookie)
+    if cookies[at].len() > MAX_COOKIES_PER_DOMAIN { let _ = cookies[at].try_remove(0) }
+    jar.count = jar.count + cookies[at].len() - before
+
+    if !jar.writes.is_empty() { jar.writes.push_back((written, domain.clone())) }
+    if jar.writes.len() > 2 * MAX_COOKIES_TOTAL { relist_writes(mut jar) }
+    if jar.count > MAX_COOKIES_TOTAL { make_room(mut jar, now) }
+}
+
+/// Brings a full jar back to its limit: first drops expired cookies, then the oldest writes.
+priv fn make_room(mut jar: CookieJar, now: u64) {
+    if jar.next_expiry <= now {
+        let lists = jar.domains.values_view_mut()
+        for cookies in mut lists { cookies.retain { cookie => !is_expired(cookie, now) } }
+        drop_empty_domains(mut jar)
+        jar.next_expiry = std.u64.MAX
+        for cookies in jar.domains.values_view() {
+            for cookie in cookies {
+                if cookie.expires is .Some(at) { jar.next_expiry = std.num.min(jar.next_expiry, at) }
+            }
+        }
+        jar.writes.clear()
+    }
+    if jar.count > MAX_COOKIES_TOTAL && jar.writes.is_empty() { relist_writes(mut jar) }
+    while jar.count > MAX_COOKIES_TOTAL {
+        let .Some((written, domain)) = jar.writes.pop_front() else { return }
+        let .Some(at) = jar.domains.index_of_str_opt(domain) else { continue }
+        // A domain's list is in the order of writes too, so a cookie that is still there comes first.
+        if jar.domains.values_view()[at][0].written == written { take_cookie(mut jar, domain, at, 0) }
+    }
+}
+
+/// Lists the write of every cookie in the jar anew, without entries that no longer count.
+priv fn relist_writes(mut jar: CookieJar) {
+    let writes: Vec<(u64, str)> = []
+    let domains = jar.domains.keys_view()
+    let lists = jar.domains.values_view()
+    for i in 0..domains.len() {
+        for cookie in lists[i] { writes.push((cookie.written, domains[i].clone())) }
+    }
+    writes.sort_by { a, b => a.0.cmp(b.0) }
+    jar.writes.clear()
+    for write in move writes { jar.writes.push_back(move write) }
+}
+
+priv fn remove_cookie(mut jar: CookieJar, domain: str, name: str, path: str) {
+    let .Some(at) = jar.domains.index_of_str_opt(domain) else { return }
+    if find_cookie(jar.domains.values_view()[at], name, path) is .Some(i) { take_cookie(mut jar, domain, at, i) }
+}
+
+/// Removes cookie `i` of `domain`, which is entry `at` of the map, and the entry with its last cookie.
+priv fn take_cookie(mut jar: CookieJar, domain: str, at: u64, i: u64) {
+    let cookies = jar.domains.values_view_mut()
+    let _ = cookies[at].try_remove(i)
+    let is_empty = cookies[at].is_empty()
+    jar.count -= 1
+    if is_empty { let _ = jar.domains.remove(domain) }
+}
+
+priv fn drop_empty_domains(mut jar: CookieJar) {
+    jar.domains.retain { _, cookies => !cookies.is_empty() }
+    jar.count = 0
+    for cookies in jar.domains.values_view() { jar.count += cookies.len() }
+}
+
+// ---- Reading ----
+
+/// The `Cookie` header for a request to `url` from the same site.
+///
+/// Existing callers have no initiator at hand. Where one is known, use
+/// [[CookieJar.get_cookie_header_in_context]], which applies the cross-site rules.
+pub fn CookieJar.get_cookie_header(jar: CookieJar, url: std.url.Url) -> str needs { std.sys.Clock } {
+    jar.get_cookie_header_same_site(url)
+}
+
+pub fn CookieJar.get_cookie_header_same_site(jar: CookieJar, url: std.url.Url) -> str needs { std.sys.Clock } {
+    jar.get_cookie_header_in_context(url, .SameSite)
+}
+
+/// The `Cookie` header for a request to `url`, or `""`.
+///
+/// The text has no control character but the tab. It can hold characters outside ASCII, which go on the
+/// wire as UTF-8.
+pub fn CookieJar.get_cookie_header_in_context(jar: CookieJar, url: std.url.Url, context: SameSiteContext) -> str needs { std.sys.Clock } {
+    cookies_for(jar, url, context, false)
+}
+
+/// What `document.cookie` returns for a page at `url`.
+pub fn CookieJar.get_js_visible_cookies(jar: CookieJar, url: std.url.Url) -> str needs { std.sys.Clock } {
+    cookies_for(jar, url, .SameSite, true)
+}
+
+priv fn cookies_for(jar: CookieJar, url: std.url.Url, context: SameSiteContext, for_script: bool) -> str needs { std.sys.Clock } {
+    let now = unix_now()
+    let is_secure = is_secure_context(url)
+    let domains = jar.domains.keys_view()
+    let lists = jar.domains.values_view()
+    let out: str = ""
+    for i in 0..domains.len() {
+        if !domain_matches(url.host, domains[i]) { continue }
+        let is_host = url.host.eq_ignore_ascii_case(domains[i])
+        for cookie in lists[i] {
+            if cookie.host_only && !is_host || for_script && cookie.http_only { continue }
+            if is_expired(cookie, now) || cookie.secure && !is_secure { continue }
+            let may_cross = match context {
+                .SameSite => true
+                .CrossSiteTopLevelSafe => !(cookie.same_site is .Strict)
+                .CrossSite => cookie.same_site is .None
+            }
+            if !may_cross || !cookie_path_matches(url.path, cookie.path) { continue }
+            if !out.is_empty() { out.push("; ") }
+            if !cookie.name.is_empty() {
+                out.push(cookie.name)
+                out.push("=")
+            }
+            out.push(cookie.value)
+        }
+    }
+    out
+}
+
+/// Every cookie that has not expired.
+pub fn CookieJar.get_all_cookies(jar: CookieJar) -> Vec<CookieInfo> needs { std.sys.Clock } {
+    let out: Vec<CookieInfo> = []
+    for saved in move live_cookies(jar) { out.push(saved.cookie) }
+    out
+}
+
+/// Every cookie that has not expired, each with its host-only flag.
+priv fn live_cookies(jar: CookieJar) -> Vec<SavedCookie> needs { std.sys.Clock } {
+    let now = unix_now()
+    let domains = jar.domains.keys_view()
+    let lists = jar.domains.values_view()
+    let out: Vec<SavedCookie> = []
+    for i in 0..domains.len() {
+        for cookie in lists[i] {
+            if is_expired(cookie, now) { continue }
+            let info = CookieInfo {
+                name: cookie.name.clone()
+                value: cookie.value.clone()
+                domain: domains[i].clone()
+                path: cookie.path.clone()
+                secure: cookie.secure
+                http_only: cookie.http_only
+                same_site: same_site_name(cookie.same_site)
+                expires: match cookie.expires { .Some(at) => .Some(at.to_i64()), .None => .None }
+            }
+            out.push(SavedCookie { cookie: info, host_only: .Some(cookie.host_only) })
+        }
+    }
+    out
+}
+
+// ---- Importing and removing ----
+
+pub fn CookieJar.set_cookies_from_cdp(mut jar: CookieJar, move cookies: Vec<CookieInfo>) needs { std.sys.Clock } {
+    let now = unix_now()
+    for cookie in move cookies { import_cookie(mut jar, move cookie, false, now) }
+}
+
+/// Imports DevTools cookies. The flag says whether a cookie came from a URL, which makes it
+/// host-only, or from an explicit `Domain` field.
+pub fn CookieJar.set_cookies_from_cdp_with_scope(mut jar: CookieJar, move cookies: Vec<(CookieInfo, bool)>) needs { std.sys.Clock } {
+    let now = unix_now()
+    for (cookie, host_only) in move cookies { import_cookie(mut jar, move cookie, host_only, now) }
+}
+
+/// Stores one cookie from a trusted source, unless no response could have set it. A public suffix is
+/// accepted here, but only for that exact host.
+priv fn import_cookie(mut jar: CookieJar, move cookie: CookieInfo, from_url: bool, now: u64) {
+    if !is_well_formed(cookie) { return }
+    let domain = canonical_domain(cookie.domain)
+    let same_site = parse_same_site(cookie.same_site)
+    if domain.is_empty() || domain.starts_with(".") || same_site is .None && !cookie.secure { return }
+    let path: str = if cookie.path.is_empty() { "/" } else { cookie.path }
+    let is_alone = is_ip_address(domain) || is_public_suffix(domain) && domain != "localhost"
+    // A dot before a public suffix is still an explicit `Domain`, which `__Host-` forbids.
+    let has_domain = !from_url && !(is_alone && !trim_space(cookie.domain).starts_with("."))
+    if !prefix_allows(cookie.name, cookie.secure, has_domain, .Some(path.clone())) { return }
+
+    let at = cookie.expires ?? -1
+    if at == 0 || at > 0 && at.to_u64() <= now {
+        remove_cookie(mut jar, domain, cookie.name, path)
+        return
+    }
+    insert_cookie(mut jar, domain, Cookie {
+        host_only: from_url || is_alone
+        secure: cookie.secure
+        http_only: cookie.http_only
+        expires: if at > 0 { .Some(std.num.min(at.to_u64(), now + MAX_COOKIE_LIFETIME)) } else { .None }
+        same_site
+        name: cookie.name
+        value: cookie.value
+        path
+    }, now)
+}
+
+/// Whether the parts of a cookie fit where a `Set-Cookie` header has them. A `;` in a value would add a
+/// second cookie to every request.
+priv fn is_well_formed(cookie: CookieInfo) -> bool {
+    if !allows_pair(cookie.name, cookie.value) || cookie.path.len() > MAX_COOKIE_ATTRIBUTE_BYTES
+        || cookie.domain.len() > MAX_COOKIE_ATTRIBUTE_BYTES { return false }
+    if !cookie.path.is_empty() && !cookie.path.starts_with("/") { return false }
+    is_one_part(cookie.name) && !cookie.name.contains("=") && is_one_part(cookie.value)
+        && is_one_part(cookie.domain) && is_one_part(cookie.path)
+}
+
+priv fn is_one_part(text: str) -> bool { !has_control(text) && !text.contains(";") }
+
+/// Replaces this jar with a copy of `source`, including which cookies are host-only.
+pub fn CookieJar.copy_from(mut jar: CookieJar, source: CookieJar) { jar = source.clone() }
+
+/// Removes every cookie called `name` from `domain`, or from all domains when that is `""`.
+pub fn CookieJar.delete_cookie(mut jar: CookieJar, name: str, domain: str) {
+    jar.delete_cookies_filtered(name, domain, .None)
+}
+
+/// Like [[CookieJar.delete_cookie]], but only for the exact `path` when there is one.
+pub fn CookieJar.delete_cookies_filtered(mut jar: CookieJar, name: str, domain: str, path: Option<str>) {
+    if domain.is_empty() {
+        let lists = jar.domains.values_view_mut()
+        for cookies in mut lists { drop_named(mut cookies, name, path) }
+    } else if jar.domains.index_of_str_opt(canonical_domain(domain)) is .Some(at) {
+        jar.domains.with_value_mut(at) { mut cookies => drop_named(mut cookies, name, path) }
+    }
+    drop_empty_domains(mut jar)
+}
+
+priv fn drop_named(mut cookies: Vec<Cookie>, name: str, path: Option<str>) {
+    cookies.retain { cookie => cookie.name != name || match path { .Some(p) => cookie.path != p, .None => false } }
+}
+
+pub fn CookieJar.clear(mut jar: CookieJar) {
+    jar.domains.clear()
+    jar.writes.clear()
+    jar.next_expiry = std.u64.MAX
+    jar.count = 0
+}

@@ -1,0 +1,307 @@
+/// Tree construction: what each insertion mode makes of markup that breaks the rules.
+namespace html
+
+test "misnested formatting keeps its reach" {
+    assert wrong_bodies([
+        ("<b><i></b></i>", "<b><i></i></b>"),
+        ("<b>1<i>2</b>3</i>4", "<b>1<i>2</i></b><i>3</i>4"),
+        ("<b>1<p>2</b>3</p>", "<b>1</b><p><b>2</b>3</p>"),
+        ("<a>1<div>2<div>3</a>4</div>5</div>", "<a>1</a><div><a>2</a><div><a>3</a>4</div>5</div>"),
+        ("<p><b>1<p>2</b>3", "<p><b>1</b></p><p><b>2</b>3</p>"),
+        // More than three elements in between lose their formatting, and more than eight blocks keep it.
+        ("<b><i><u><s><em><div>x</b>y", "<b><i><u><s><em></em></s></u></i></b><u><s><em><div><b>x</b>y</div></em></s></u>"),
+        ("<b><p><p><p>x</b>y", "<b><p></p><p></p></b><p><b>x</b>y</p>"),
+        ("x</b>y</p>z", "xy<p></p>z"),
+    ]) == ""
+}
+
+test "at most three equal formatting elements are opened again" {
+    assert wrong_bodies([
+        ("<p><b><b><b><b><b>x<p>y", "<p><b><b><b><b><b>x</b></b></b></b></b></p><p><b><b><b>y</b></b></b></p>"),
+        ("<p><b a=1 c=2><b c=2 a=1><b a=1 c=2><b a=1 c=2>x<p>y",
+            "<p><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b a=\"1\" c=\"2\">x</b></b></b></b></p><p><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b a=\"1\" c=\"2\">y</b></b></b></p>"),
+        ("<p><b><b><b><b a=1>x<p>y", "<p><b><b><b><b a=\"1\">x</b></b></b></b></p><p><b><b><b><b a=\"1\">y</b></b></b></b></p>"),
+    ]) == ""
+}
+
+test "links, nobr and buttons do not nest" {
+    assert wrong_bodies([
+        ("<a href=x>1<a href=y>2", "<a href=\"x\">1</a><a href=\"y\">2</a>"),
+        ("<a>1<table><a>2</table>3", "<a>1<a>2</a><table></table></a><a>3</a>"),
+        ("<nobr>1<nobr>2", "<nobr>1</nobr><nobr>2</nobr>"),
+        ("<button>1<button>2", "<button>1</button><button>2</button>"),
+    ]) == ""
+}
+
+test "end tags the author left out are implied" {
+    assert wrong_bodies([
+        ("<p>1<p>2<div>3", "<p>1</p><p>2</p><div>3</div>"),
+        ("<ul><li>1<li>2<ul><li>3</ul><li>4</ul>", "<ul><li>1</li><li>2<ul><li>3</li></ul></li><li>4</li></ul>"),
+        ("<dl><dt>1<dd>2<dt>3</dl>", "<dl><dt>1</dt><dd>2</dd><dt>3</dt></dl>"),
+        ("<li>1<div><li>2", "<li>1<div></div></li><li>2</li>"),
+        ("<li>1<section><li>2", "<li>1<section><li>2</li></section></li>"),
+        ("<h1>1<h2>2</h3>3", "<h1>1</h1><h2>2</h2>3"),
+        ("<ruby>a<rt>b<rp>c</ruby>", "<ruby>a<rt>b</rt><rp>c</rp></ruby>"),
+        ("<ruby>a<rb>b<rtc>c<rt>d", "<ruby>a<rb>b</rb><rtc>c<rt>d</rt></rtc></ruby>"),
+        ("<p>1<hr>2<br></br a=b>3", "<p>1</p><hr>2<br><br>3"),
+        ("<image src=x>", "<img src=\"x\">"),
+        ("<foo><div></foo>x", "<foo><div>x</div></foo>"),
+        ("<foo><bar></foo>x", "<foo><bar></bar></foo>x"),
+    ]) == ""
+}
+
+test "stray text and elements in a table move in front of it" {
+    assert wrong_bodies([
+        ("<table>a<tr>b<td>c</table>d", "ab<table><tbody><tr><td>c</td></tr></tbody></table>d"),
+        ("<table> \n<tr> <td>c</table>", "<table> \n<tbody><tr> <td>c</td></tr></tbody></table>"),
+        ("<table> a <tr>", " a <table><tbody><tr></tr></tbody></table>"),
+        ("<p>x</p><table><b>a<tr>b", "<p>x</p><b>a</b><b>b</b><table><tbody><tr></tr></tbody></table>"),
+        ("<table><tr><p>a<td>b</table>", "<p>a</p><table><tbody><tr><td>b</td></tr></tbody></table>"),
+        ("<table><input type=HIDDEN><input>", "<input><table><input type=\"HIDDEN\"></table>"),
+        ("<table><style>a</style><script>b</script>", "<table><style>a</style><script>b</script></table>"),
+    ]) == ""
+}
+
+test "table parts are opened and closed as needed" {
+    assert wrong_bodies([
+        ("<table><td>1<td>2<tr><th>3", "<table><tbody><tr><td>1</td><td>2</td></tr><tr><th>3</th></tr></tbody></table>"),
+        ("<table><col><col><tr><tfoot><tr><td>1<tbody>",
+            "<table><colgroup><col><col></colgroup><tbody><tr></tr></tbody><tfoot><tr><td>1</td></tr></tfoot><tbody></tbody></table>"),
+        ("<table><caption>1<b>2<td>3", "<table><caption>1<b>2</b></caption><tbody><tr><td>3</td></tr></tbody></table>"),
+        ("<table><tr><td>1<table><tr><td>2</table>3</table>4",
+            "<table><tbody><tr><td>1<table><tbody><tr><td>2</td></tr></tbody></table>3</td></tr></tbody></table>4"),
+        ("<table><table>x", "<table></table>x<table></table>"),
+    ]) == ""
+}
+
+test "a form inside a form is ignored, and a table does not separate a form from its controls" {
+    assert wrong_bodies([
+        ("<form id=a><form id=b><input></form>x</form>", "<form id=\"a\"><input></form>x"),
+        ("<form><div></form>x", "<form><div>x</div></form>"),
+        ("<table><form><tr><td><input>", "<table><form></form><tbody><tr><td><input></td></tr></tbody></table>"),
+        ("<table><form><form><tr><td></form>", "<table><form></form><tbody><tr><td></td></tr></tbody></table>"),
+    ]) == ""
+    let t = parse_html("<table><form id=f><tr><td><input id=in><input id=other form=g></table><input id=after></form><input id=out>")
+    let form = by_id(t, "f")?
+    assert t.form_owner(by_id(t, "in")?) == .Some(form)
+    assert t.form_owner(by_id(t, "other")?) is .None
+    assert t.form_owner(by_id(t, "after")?) == .Some(form)
+    assert t.form_owner(by_id(t, "out")?) is .None
+}
+
+test "a select holds ordinary content, but no input and no other select" {
+    assert wrong_bodies([
+        ("<select><option>1<option>2<optgroup label=x><option>3</select>4",
+            "<select><option>1</option><option>2</option><optgroup label=\"x\"><option>3</option></optgroup></select>4"),
+        ("<select><div>1</div><b>2</select>3", "<select><div>1</div><b>2</b></select><b>3</b>"),
+        ("<select><option>1<input>2", "<select><option>1</option></select><input>2"),
+        ("<select><option>1<select>2", "<select><option>1</option></select>2"),
+        ("<select><option>1<hr><option>2", "<select><option>1</option><hr><option>2</option></select>"),
+        ("<table><tr><td><select><option>1<td>2", "<table><tbody><tr><td><select><option>1</option></select></td><td>2</td></tr></tbody></table>"),
+        ("<option>1<option>2<optgroup>3", "<option>1</option><option>2</option><optgroup>3</optgroup>"),
+    ]) == ""
+}
+
+test "templates keep their contents apart and pick the mode for them" {
+    assert wrong_bodies([
+        ("<p>1<template><tr><td>2</template>3", "<p>1<template><tr><td>2</td></tr></template>3</p>"),
+        ("<p><template><col><template><td>1</template></template>2", "<p><template><col><template><td>1</td></template></template>2</p>"),
+        ("<table><template><tr></template><tr><template>1", "<table><template><tr></tr></template><tbody><tr><template>1</template></tr></tbody></table>"),
+        ("<p><b><template>1</b>2</template>3", "<p><b><template>12</template>3</b></p>"),
+        ("<p><template></p><div></template>1", "<p><template><div></div></template>1</p>"),
+        ("<p></template>1", "<p>1</p>"),
+    ]) == ""
+    let t = parse_html("<template><template><i id=x>")
+    let inner = by_id(t, "x")?
+    assert outline(t, t.document()) == "| <html>\n|   <head>\n|     <template>\n|       content\n|         <template>\n|           content\n|             <i>\n|               id=\"x\"\n|   <body>"
+    assert !t.is_connected(inner)
+}
+
+test "a declarative shadow root needs a host in the document" {
+    // The outer template's contents are no element, so the inner template stays one.
+    let t = parse_html("<template><template shadowrootmode=open></template></template><p id=p><template id=t shadowrootmode=closed>a</template>b")
+    let host = by_id(t, "p")?
+    let .Some(root) = t.shadow_root(host) else { fail std.NotFound {} }
+    assert t.text_content(root) == "a"
+    assert t.text_content(host) == "b"
+    assert t.get_element_by_id("t") is .None
+    assert all_named(t, t.document(), "template").len() == 1
+}
+
+test "foreign elements and attributes get their capitals and namespaces" {
+    let t = parse_html("<svg VIEWBOX=0 xlink:href=a xml:lang=b xml:base=c definitionurl=d><foreignobject><div></div></foreignObject><lineargradient /><g></svg><math definitionurl=e viewbox=f>")
+    assert outline(t, first_named(t, "body")?) == """
+        | <svg svg>
+        |   definitionurl="d"
+        |   viewBox="0"
+        |   xlink href="a"
+        |   xml lang="b"
+        |   xml:base="c"
+        |   <svg foreignObject>
+        |     <div>
+        |   <svg linearGradient>
+        |   <svg g>
+        | <math math>
+        |   definitionURL="e"
+        |   viewbox="f"
+        """
+}
+
+test "HTML tags end foreign content, except where it holds HTML" {
+    assert wrong_bodies([
+        ("<svg><g><p>1</svg>2", "<svg><g></g></svg><p>12</p>"),
+        ("<svg><g></p>1", "<svg><g></g></svg><p></p>1"),
+        ("<svg><font>1<font color=x>2", "<svg><font>1</font></svg><font color=\"x\">2</font>"),
+        ("<svg><desc><p>1</p></desc>2</svg>3", "<svg><desc><p>1</p></desc>2</svg>3"),
+        ("<svg><desc><p>1</desc>2", "<svg><desc><p>12</p></desc></svg>"),
+        ("<svg><title><b>1</title>2", "<svg><title><b>12</b></title></svg>"),
+        ("<svg><a><g></a>1", "<svg><a><g></g></a>1</svg>"),
+        ("<math><mi><p>1</mi>2", "<math><mi><p>12</p></mi></math>"),
+        ("<math><mi><mglyph><malignmark>1", "<math><mi><mglyph><malignmark>1</malignmark></mglyph></mi></math>"),
+        ("<math><annotation-xml encoding=Text/HTML><p>1", "<math><annotation-xml encoding=\"Text/HTML\"><p>1</p></annotation-xml></math>"),
+        ("<math><annotation-xml encoding=x><p>1", "<math><annotation-xml encoding=\"x\"></annotation-xml></math><p>1</p>"),
+        ("<math><annotation-xml><svg><g/>1", "<math><annotation-xml><svg><g></g>1</svg></annotation-xml></math>"),
+        ("<svg><path/><script/>1</svg>", "<svg><path></path><script></script>1</svg>"),
+    ]) == ""
+}
+
+test "the doctype decides quirks mode" {
+    let quirky = [
+        "", "<p>", "<!DOCTYPE>", "<!DOCTYPE foo>", "<!DOCTYPE html PUBLIC>", "<!DOCTYPE html PUBLIC \"html\">",
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.0 Transitional//EN' 'x'>",
+        "<!DOCTYPE html PUBLIC '-//w3c//dtd html 4.01 transitional//EN'>",
+        "<!DOCTYPE html PUBLIC '-//IETF//DTD HTML 3.0//'>",
+        "<!DOCTYPE html SYSTEM 'http://www.IBM.com/data/dtd/v11/ibmxhtml1-transitional.dtd'>",
+    ]
+    for doctype in quirky { assert parse_html(doctype).is_quirks() }
+    let standard = [
+        "<!doctype html>", "<!--c--> <!DOCTYPE html>", "<!DOCTYPE html SYSTEM 'about:legacy-compat'>",
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01//EN' 'http://www.w3.org/TR/html4/strict.dtd'>",
+        // Limited quirks: nothing a selector can see.
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN' ''>",
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN'>",
+        "<!DOCTYPE html SYSTEM 'x' junk>",
+    ]
+    for doctype in standard { assert !parse_html(doctype).is_quirks() }
+    // Only quirks mode lets a table stay inside a paragraph.
+    let loose = parse_html("<p>1<table>")
+    let strict = parse_html("<!DOCTYPE html><p>1<table>")
+    assert body_of(loose) == "<p>1<table></table></p>"
+    assert body_of(strict) == "<p>1</p><table></table>"
+    assert !parse_fragment("<p>1<table>").is_quirks()
+}
+
+test "the head is closed, opened again and filled as needed" {
+    assert rewritten("<title>a</title><p>b") == "<html><head><title>a</title></head><body><p>b</p></body></html>"
+    assert rewritten("<!--1--><html a=1><!--2--><head><!--3--></head> <!--4--><link><style>x</style><body b=2><html a=3 c=4><body b=5 d=6>")
+        == "<!--1--><html a=\"1\" c=\"4\"><!--2--><head><!--3--><link><style>x</style></head> <!--4--><body b=\"2\" d=\"6\"></body></html>"
+    assert rewritten("<head><title>a</title>b") == "<html><head><title>a</title></head><body>b</body></html>"
+    assert rewritten("</div></p></head><base>") == "<html><head><base></head><body></body></html>"
+    assert rewritten("</head>\0<base>") == "<html><head></head><body><base></body></html>"
+    assert rewritten(" \n") == "<html><head></head><body></body></html>"
+}
+
+test "what follows the body goes back into it, and comments go after it" {
+    assert rewritten("<!DOCTYPE html><p>a</body> b<!--1--></html> c<!--2-->")
+        == "<!DOCTYPE html><html><head></head><body><p>a b<!--1--> c<!--2--></p></body></html>"
+    assert rewritten("<p>a</p></body><!--1--></html><!--2--> ")
+        == "<html><head></head><body><p>a</p> </body><!--1--></html><!--2-->"
+}
+
+test "a frameset takes the place of a body with nothing in it" {
+    assert rewritten("<p></p><frameset cols=1><frame>x<frameset></frameset><noframes><b></noframes></frameset> <!--1--></html><!--2--><p>")
+        == "<html><head></head><frameset cols=\"1\"><frame><frameset></frameset><noframes><b></noframes></frameset> <!--1--></html><!--2-->"
+    assert rewritten("x<frameset>") == "<html><head></head><body>x</body></html>"
+    assert rewritten("<body><frameset>") == "<html><head></head><body></body></html>"
+}
+
+test "noscript is text only when scripts run" {
+    let page = "<!DOCTYPE html><head><noscript><link><b></noscript><p><noscript><i></noscript>"
+    let on = parse_srcdoc(page, true)
+    assert on.inner_html(first_named(on, "head")?) == "<noscript><link><b></noscript>"
+    assert body_of(on) == "<p><noscript><i></noscript></p>"
+    let off = parse_srcdoc(page, false)
+    assert off.inner_html(first_named(off, "head")?) == "<noscript><link></noscript>"
+    assert body_of(off) == "<b><p><noscript><i></i></noscript></p></b>"
+}
+
+test "a srcdoc is in standards mode without a doctype" {
+    assert !parse_srcdoc("<p>1<table>", true).is_quirks()
+    assert !parse_srcdoc("<!DOCTYPE html PUBLIC 'html'>", true).is_quirks()
+    // html5ever still looks at the name.
+    assert parse_srcdoc("<!DOCTYPE foo>", true).is_quirks()
+    assert parse_srcdoc("<x-a><template shadowrootmode=open>", true).has_shadow_roots()
+}
+
+test "the first line break in pre, listing and textarea is dropped" {
+    assert wrong_bodies([
+        ("<pre>\n\n1</pre>", "<pre>\n1</pre>"),
+        ("<listing>\r\n1</listing>", "<listing>1</listing>"),
+        ("<textarea>\n1</textarea>", "<textarea>1</textarea>"),
+        ("<pre>&#10;1", "<pre>1</pre>"),
+        ("<pre><b>\n1", "<pre><b>\n1</b></pre>"),
+        // html5ever reports parse errors as tokens, and those use up the exception.
+        ("<pre>&#10 1", "<pre>\n 1</pre>"),
+        ("<pre></>\n1", "<pre>\n1</pre>"),
+    ]) == ""
+}
+
+priv fn fragment_in(context: dom.QualName, text: str) -> str {
+    let t = parse_fragment_with_context(text, context)
+    t.inner_html(t.fragment_root())
+}
+
+test "a fragment is parsed for its context" {
+    let cases: [(str, str, str); 13] = [
+        ("div", "<tr><td>1", "1"),
+        ("table", "<tr><td>1", "<tbody><tr><td>1</td></tr></tbody>"),
+        ("tbody", "<tr><td>1</tbody>2", "<tr><td>12</td></tr>"),
+        ("tr", "<td>1<td>2</tr>", "<td>1</td><td>2</td>"),
+        ("td", "1<td>2</td>", "12"),
+        ("colgroup", "<col>x<col>", "<col><col>"),
+        ("select", "<select>1<option>2", "1<option>2</option>"),
+        ("title", "<b>&amp;</title>", "&lt;b&gt;&amp;&lt;/title&gt;"),
+        ("style", "<b>&amp;", "&lt;b&gt;&amp;amp;"),
+        ("script", "<!--<script>", "&lt;!--&lt;script&gt;"),
+        ("plaintext", "<b>", "&lt;b&gt;"),
+        ("noscript", "<b>", "&lt;b&gt;"),
+        ("html", "<title>1</title>2", "<head><title>1</title></head><body>2</body>"),
+    ]
+    for c in cases { assert fragment_in(dom.QualName.html(c.0), c.1) == c.2 }
+    let svg = parse_fragment_with_context("<lineargradient/><![CDATA[1]]><p>2", dom.QualName { ns: .Svg, local: "svg" })
+    assert outline(svg, svg.fragment_root()) == "| <svg linearGradient>\n| \"1\"\n| <p>\n|   \"2\""
+    let title = dom.QualName { ns: .Svg, local: "title" }
+    assert fragment_in(title, "<b>1</b>") == "<b>1</b>"
+}
+
+/// Where html5ever and the standard part, this parser is with html5ever.
+test "html5ever's own rules are kept" {
+    // A row group that starts with `<thead>` does not make room for the next one.
+    assert fragment_in(dom.QualName.html("table"), "<thead><tr><td>1<tbody><tr><td>2") == "<thead><tr><td>1</td></tr><tr><td>2</td></tr></thead>"
+    // The standard ignores the input.
+    assert fragment_in(dom.QualName.html("select"), "<input><option>1") == "<input><option>1</option>"
+    // The standard counts the context as the open form.
+    assert fragment_in(dom.QualName.html("form"), "<form>1") == "<form>1</form>"
+    assert wrong_bodies([
+        // SVG and MathML elements are not "special", so they do not stop an end tag.
+        ("<foo><svg><desc></foo>1", "<foo><svg><desc></desc></svg></foo>1"),
+        // An HTML `annotation-xml` does not stop the search for the end of foreign content.
+        ("<math><annotation-xml encoding=text/html><svg><p>1", "<math><annotation-xml encoding=\"text/html\"><svg></svg></annotation-xml></math><p>1</p>"),
+        // A doctype between two runs of table text does not separate them.
+        ("<table>1<!DOCTYPE html> <tr>", "1 <table><tbody><tr></tr></tbody></table>"),
+        ("<foo><search></foo>1", "<foo><search></search></foo>1"),
+    ]) == ""
+}
+
+test "a key changes nothing in the tree" {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let page = "<x-a id=a><x-b id=b class=c>1</x-b><p>2"
+    let plain = parse_html(page)
+    let keyed = parse_html_with_key(page, key)
+    assert outline(keyed, keyed.document()) == outline(plain, plain.document())
+    assert keyed.get_element_by_id("b") == plain.get_element_by_id("b")
+    let srcdoc = parse_srcdoc_with_key(page, true, key)
+    assert outline(srcdoc, srcdoc.document()) == outline(plain, plain.document())
+    let fragment = parse_fragment_with_key("<td>1", dom.QualName.html("tr"), key)
+    assert fragment.inner_html(fragment.fragment_root()) == "<td>1</td>"
+}

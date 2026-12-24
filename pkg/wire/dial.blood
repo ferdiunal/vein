@@ -1,0 +1,118 @@
+/// Opening a TCP connection to a host with several addresses. They race as RFC 8305 has it, so a network
+/// whose IPv6 does not work costs a fraction of a second and not a minute.
+namespace wire
+
+/// How long one address has before the next one starts too.
+priv const HEAD_START: u64 = 250_000_000
+
+/// Addresses of a host, best first. The [[Resolver]] sees every host that is dialled, even one that is
+/// already an address, so that it can refuse any of them.
+priv fn resolve(host: str, mut w: Waiter) -> Vec<std.sys.IpAddr> needs { Services, Resolver } fails { Error } {
+    match try Resolver.resolve(host, mut w) {
+        .Ok(found) => {
+            if found.is_empty() { fail error(.Name, "the host has no address") }
+            found.clone()
+        }
+        .Err(e) => {
+            // If the time ran out, that is the reason, whatever the resolver made of it.
+            check_time(w)?
+            fail error(if e.blocked { .Blocked } else { .Name }, e.message)
+        }
+    }
+}
+
+/// Takes turns between IPv6 and IPv4, starting with the kind of the best address.
+priv fn interleave(found: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
+    let first: Vec<std.sys.IpAddr> = []
+    let second: Vec<std.sys.IpAddr> = []
+    for ip in found {
+        if ip.family() == found[0].family() { first.push(ip) } else { second.push(ip) }
+    }
+    let turns: Vec<std.sys.IpAddr> = []
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { turns.push(first[i]) }
+        if i < second.len() { turns.push(second[i]) }
+    }
+    turns
+}
+
+/// Connects to the first of `addresses` that answers.
+priv fn dial(addresses: Vec<std.sys.IpAddr>, port: u16, keepalive: Option<std.time.Duration>, mut w: Waiter) -> std.os.Fd needs { Services } fails { Error } {
+    let going: Vec<std.os.Fd> = Vec.new_linear()
+    let result = try race(interleave(addresses), port, mut going, mut w)
+    for fd in going.view_linear() { unwatch(mut w, raw_fd(fd)) }
+    going.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    match move result {
+        .Ok(fd) => {
+            tune(fd, keepalive)
+            fd
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn race(turns: Vec<std.sys.IpAddr>, port: u16, mut going: Vec<std.os.Fd>, mut w: Waiter) -> std.os.Fd needs { Services } fails { Error } {
+    let next: u64 = 0
+    let start_at: u64 = 0
+    let problem: Option<Error> = .None
+    loop {
+        if next < turns.len() && (going.is_empty_linear() || std.sys.Clock.now() >= start_at) {
+            check_time(w)?
+            match move try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(turns[next], port)) {
+                .Ok(.Connected { fd }) => return fd
+                .Ok(.InProgress { fd }) => {
+                    let raw = raw_fd(fd)
+                    going.push_linear(move fd)
+                    watch(mut w, raw, true)?
+                    start_at = std.sys.Clock.now() + HEAD_START
+                }
+                .Err(e) => if problem is .None { problem = .Some(refused(e)) }
+            }
+            next += 1
+            continue
+        }
+        if going.is_empty_linear() { fail problem ?? error(.Name, "the host has no address") }
+        pause(mut w, if next < turns.len() { .Some(start_at) } else { .None })?
+        let i: u64 = 0
+        while i < going.len_linear() {
+            let raw = raw_fd(going.view_linear()[i])
+            if !is_ready(w, raw) {
+                i += 1
+                continue
+            }
+            unwatch(mut w, raw)
+            let .Ok(fd) = move try going.swap_remove(i) else { continue }
+            match try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => return fd
+                .Err(e) => {
+                    if problem is .None { problem = .Some(refused(e)) }
+                    std.sys.Net.close_quiet(move fd)
+                    // The next address need not wait for this one any more.
+                    start_at = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn refused(e: std.sys.IoError) -> Error { error(.Connect, "cannot connect: ${io_text(e)}") }
+
+/// Socket options that `std.os` has no names for, with Linux's numbers.
+priv const SO_KEEPALIVE: i32 = 9
+priv const TCP_KEEPIDLE: i32 = 4
+priv const TCP_KEEPINTVL: i32 = 5
+priv const TCP_KEEPCNT: i32 = 6
+
+/// Makes the kernel notice a server that is gone, even while a request without a deadline waits for it. It
+/// is only a help, so a socket that does not take an option is still used.
+priv fn tune(fd: std.os.Fd, keepalive: Option<std.time.Duration>) needs { std.os.Libc } {
+    let .Some(idle) = keepalive else { return }
+    let seconds = std.num.clamp(idle.ns / 1_000_000_000, 1, 32_767).to_i32()
+    let options: Vec<(i32, i32, i32)> = [
+        (std.os.SOL_SOCKET, SO_KEEPALIVE, 1), (std.os.IPPROTO_TCP, TCP_KEEPIDLE, seconds),
+        (std.os.IPPROTO_TCP, TCP_KEEPINTVL, seconds), (std.os.IPPROTO_TCP, TCP_KEEPCNT, 3),
+    ]
+    for (level, name, value) in options {
+        if (try std.os.set_option(fd, level, name, value)) is .Err(_) { return }
+    }
+}

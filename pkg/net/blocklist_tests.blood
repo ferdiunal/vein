@@ -1,0 +1,16 @@
+/// Tests of the blocklist.
+namespace net
+
+test "a list blocks its domains and everything below them" {
+    let list = Blocklist.parse("ads.example\nTracker.Example\n")
+    assert list.len() == 2
+    assert list.blocks("ads.example") && list.blocks("cdn.eu.ads.example") && list.blocks("tracker.example")
+    assert !list.blocks("example") && !list.blocks("myads.example") && !list.blocks("ads.example.org") && !list.blocks("")
+}
+
+test "a hosts file works too, and its other lines are skipped" {
+    let list = Blocklist.parse("# my list\r\n127.0.0.1 localhost\r\n0.0.0.0 ads.example # an ad server\r\n:: six.example\n\n0.0.0.0 0.0.0.0\none two three.example\n")
+    assert list.len() == 2
+    assert list.blocks("ads.example") && list.blocks("a.six.example")
+    assert !list.blocks("localhost") && !list.blocks("0.0.0.0") && !list.blocks("three.example")
+}

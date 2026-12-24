@@ -1,0 +1,306 @@
+/// Rules of a stylesheet, compiled once and then tested against many elements.
+///
+/// A cascade indexes each rule by its candidate keys, so that an element meets only the rules that
+/// could match it, and tests those with a [[Matcher]] that knows the element's ancestors.
+namespace selectors
+
+/// A simple selector to index a rule by. The rule needs testing only against elements that carry it.
+@derive(Eq, Hash, Show)
+pub enum SelectorKey {
+    /// The document element. `:root` can match only that one, which is far more selective than
+    /// `Universal`, although it names no id, class or tag.
+    Root
+    Id(str)
+    Class(str)
+    Attribute(str)
+    Local(str)
+    Universal
+}
+
+/// A parsed selector with its specificity, its keys and the hashes its ancestors must have.
+pub struct CompiledSelector {
+    priv selector: Complex
+    priv keys: Vec<SelectorKey>
+    priv ancestors: Vec<u32>
+}
+
+/// Compiles the first selector of `selector`, or returns `None` when the list does not parse.
+pub fn compile_rule_selector(t: dom.DomTree, selector: str) -> Option<CompiledSelector> {
+    match move (try parse_selector(selector)) {
+        .Ok(list) => {
+            let first = list.items[0].clone()
+            let keys = subject_keys(first.compounds[0])
+            let ancestors = ancestor_hashes(first, t.is_quirks())
+            .Some(CompiledSelector { selector: move first, keys: move keys, ancestors: move ancestors })
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Whether one element matches, as a [[Matcher]] with no ancestors pushed answers it. A selector
+/// that names an ancestor, such as `.a .b`, therefore never matches here.
+/// Use [[matches_selector]], or push the ancestors on a matcher.
+pub fn element_matches(t: dom.DomTree, id: dom.NodeId, compiled: CompiledSelector) -> bool {
+    let m = matcher(t)
+    m.matches(t, id, compiled)
+}
+
+/// Whether the selector can match the host of the shadow tree its stylesheet is in. Only `:host` can.
+pub fn CompiledSelector.matches_featureless_host(c: CompiledSelector) -> bool { names_host(c.selector.compounds[0]) }
+
+/// Whether the selector ends in `::slotted()`, and so matches elements outside its own tree.
+pub fn CompiledSelector.is_slotted(c: CompiledSelector) -> bool {
+    c.selector.combinators.len() > 0 && c.selector.combinators[0] is .Slot
+}
+
+/// The key for an index with one bucket for each rule. A selector with several alternatives is
+/// `Universal` there; [[CompiledSelector.candidate_keys]] names them all.
+pub fn CompiledSelector.key(c: CompiledSelector) -> SelectorKey {
+    if c.keys.len() == 1 { c.keys[0].clone() } else { .Universal }
+}
+
+/// Keys that together cover every element the selector can match, without duplicates. File the rule
+/// under all of them, and expect an element to find it more than once.
+pub fn CompiledSelector.candidate_keys(c: CompiledSelector) -> view Vec<SelectorKey> { c.keys }
+
+/// The specificity as one number, greater for a more specific selector.
+pub fn CompiledSelector.specificity(c: CompiledSelector) -> u32 { packed(c.selector.specificity) }
+
+priv fn key_rank(key: SelectorKey) -> u64 {
+    match key {
+        .Universal => 0
+        .Local(_) => 1
+        .Attribute(_) => 2
+        .Class(_) => 3
+        .Id(_) => 4
+        .Root => 5
+    }
+}
+
+priv fn lowest_rank(keys: Vec<SelectorKey>) -> u64 {
+    let lowest: u64 = 5
+    for key in keys { lowest = std.num.min(lowest, key_rank(key)) }
+    lowest
+}
+
+/// The candidate keys of a subject compound.
+///
+/// Its best simple selector is one key. An `:is()` or `:where()` in it can do better with the keys of
+/// all its arms, but only if every arm is more selective than that one: `.control:is(button, #save)`
+/// keeps `.control`, while `.control:is(#save, #cancel)` uses the two ids.
+priv fn subject_keys(subject: Compound) -> Vec<SelectorKey> {
+    let direct: SelectorKey = .Universal
+    let sets: Vec<Vec<SelectorKey>> = []
+    for part in subject.parts {
+        let key: SelectorKey = match part {
+            .Root => .Root
+            .Id(id) => .Id(id.clone())
+            .Class(class) => .Class(class.clone())
+            .Attribute(rule) => .Attribute(rule.lower.clone())
+            .Type { lower, .. } => .Local(lower.clone())
+            .Is { arms, .. } => {
+                sets.push(arm_keys(arms))
+                .Universal
+            }
+            _ => .Universal
+        }
+        // The last of two classes wins.
+        if key_rank(key) >= key_rank(direct) { direct = move key }
+    }
+    let best: Vec<SelectorKey> = [move direct]
+    let improved = false
+    for set in sets {
+        let rank = lowest_rank(set)
+        let better = if improved {
+            rank > lowest_rank(best) || (rank == lowest_rank(best) && set.len() < best.len())
+        } else {
+            rank > key_rank(best[0])
+        }
+        if better {
+            best = set.clone()
+            improved = true
+        }
+    }
+    best
+}
+
+/// The keys of every arm, or just `Universal` when one arm has no better key.
+priv fn arm_keys(arms: Vec<Complex>) -> Vec<SelectorKey> {
+    let keys: Vec<SelectorKey> = []
+    for arm in arms {
+        for key in subject_keys(arm.compounds[0]) {
+            if key is .Universal { return [.Universal] }
+            if !keys.contains(key) { keys.push(key.clone()) }
+        }
+    }
+    keys
+}
+
+/// Hashes that the subject's ancestors must have between them for the selector to match.
+priv fn ancestor_hashes(selector: Complex, quirks: bool) -> Vec<u32> {
+    let hashes: Vec<u32> = []
+    for i in 0..selector.combinators.len() {
+        // A compound reached by a step to a parent stands for an ancestor of the subject, even when
+        // the step starts from a sibling.
+        if selector.combinators[i] is .Child | .Descendant {
+            push_required_hashes(selector.compounds[i + 1], quirks, mut hashes)
+        }
+    }
+    hashes
+}
+
+priv fn push_required_hashes(compound: Compound, quirks: bool, mut hashes: Vec<u32>) {
+    for part in compound.parts {
+        match part {
+            // A mixed-case name compares differently in HTML and elsewhere.
+            .Type { name, lower } => if name == lower { hashes.push(name_hash(name)) }
+            .Id(name) | .Class(name) => if !quirks { hashes.push(name_hash(name)) }
+            // One of several arms may match, so only a lone arm requires anything.
+            .Is { arms, .. } => if arms.len() == 1 { push_required_hashes(arms[0].compounds[0], quirks, mut hashes) }
+            _ => {}
+        }
+    }
+}
+
+/// FNV-1a. Names that collide cost a full match and never a wrong answer.
+priv fn name_hash(name: str) -> u32 {
+    let hash: u32 = 0x811c9dc5
+    for i in 0..name.len() { hash = (hash ^ name.byte(i).to_u32()).wrapping_mul(0x01000193) }
+    hash ^ (hash >> 12)
+}
+
+priv const FILTER_SLOTS: u64 = 4096
+
+/// A counting Bloom filter over the names of the current element's ancestors. It may claim a name
+/// that is not there, never the reverse.
+priv struct AncestorFilter {
+    counts: Vec<u8>
+    /// The hashes of every pushed element, and where those of each element begin.
+    hashes: Vec<u32> = []
+    levels: Vec<u64> = []
+}
+
+priv fn low_slot(hash: u32) -> u64 { (hash & 4095).to_u64() }
+
+priv fn high_slot(hash: u32) -> u64 { (hash >> 20).to_u64() }
+
+priv fn may_contain(f: AncestorFilter, hash: u32) -> bool {
+    f.counts[low_slot(hash)] != 0 && f.counts[high_slot(hash)] != 0
+}
+
+priv fn insert_name(mut f: AncestorFilter, name: str) {
+    let hash = name_hash(name)
+    f.hashes.push(hash)
+    for slot in [low_slot(hash), high_slot(hash)] {
+        if f.counts[slot] < 255 { f.counts[slot] += 1 }
+    }
+}
+
+priv fn push_level(mut f: AncestorFilter, t: dom.DomTree, id: dom.NodeId) {
+    f.levels.push(f.hashes.len())
+    let .Some(n) = t.node(id) else { return }
+    let .Some(name) = n.as_element() else { return }
+    insert_name(mut f, name.local)
+    if n.get_attribute("id") is .Some(own) { insert_name(mut f, own) }
+    let .Some(classes) = n.get_attribute("class") else { return }
+    let at: u64 = 0
+    while at < classes.len() {
+        let from = at
+        while at < classes.len() && space_len(classes, at, true) == 0 { at += 1 }
+        if at > from { insert_name(mut f, classes[from..at]) }
+        while at < classes.len() && space_len(classes, at, true) > 0 { at += space_len(classes, at, true) }
+    }
+}
+
+priv fn pop_level(mut f: AncestorFilter) {
+    let .Some(from) = f.levels.try_pop() else { return }
+    for i in from..f.hashes.len() {
+        for slot in [low_slot(f.hashes[i]), high_slot(f.hashes[i])] {
+            // A full counter has lost count, so it stays full.
+            if f.counts[slot] < 255 { f.counts[slot] -= 1 }
+        }
+    }
+    f.hashes.truncate(from)
+}
+
+/// Tests compiled selectors against the elements of one tree, and remembers what helps: positions
+/// among siblings, and the names of the ancestors above the current element.
+///
+/// Reuse one for a whole pass. Push each element on the way down the tree and pop it on the way up;
+/// most rules then fail without walking any combinator.
+pub struct Matcher {
+    priv context: Context
+    priv ancestors: AncestorFilter
+    priv candidate_generation: u32 = 0
+    priv candidate_seen: Vec<u32> = []
+}
+
+pub fn matcher(t: dom.DomTree) -> Matcher {
+    Matcher { context: context(t), ancestors: AncestorFilter { counts: Vec.filled(FILTER_SLOTS, 0) } }
+}
+
+/// Starts collecting candidate rules for one element, for rules that sit under several keys. The
+/// table is not cleared, only outdated.
+pub fn Matcher.begin_candidate_collection(mut m: Matcher, candidate_count: u64) {
+    m.candidate_generation = m.candidate_generation.wrapping_add(1)
+    if m.candidate_generation == 0 {
+        m.candidate_seen.clear()
+        m.candidate_generation = 1
+    }
+    m.candidate_seen.truncate(candidate_count)
+    m.candidate_seen.reserve(candidate_count - m.candidate_seen.len())
+    while m.candidate_seen.len() < candidate_count { m.candidate_seen.push(0) }
+}
+
+/// Returns true the first time an index comes up in this collection. An index past the count is
+/// always new: one match too many is better than a rule lost.
+pub fn Matcher.mark_candidate(mut m: Matcher, index: u64) -> bool {
+    if index >= m.candidate_seen.len() { return true }
+    let fresh = m.candidate_seen[index] != m.candidate_generation
+    m.candidate_seen[index] = m.candidate_generation
+    fresh
+}
+
+/// Whether `id` matches in the document. The pushed ancestors must be those of `id`, without `id`.
+pub fn Matcher.matches(mut m: Matcher, t: dom.DomTree, id: dom.NodeId, compiled: CompiledSelector) -> bool {
+    if !is_element(t, id) { return false }
+    for hash in compiled.ancestors {
+        if !may_contain(m.ancestors, hash) { return false }
+    }
+    refresh(mut m, t, .None)
+    matches_complex(t, mut m.context, compiled.selector, Place { node: id }, .None)
+}
+
+/// Whether `id` is `host` and matches a selector from `host`'s own shadow tree. The explicit scope
+/// keeps `:host` from reaching into the document or another shadow tree.
+pub fn Matcher.matches_shadow_host(
+    mut m: Matcher, t: dom.DomTree, id: dom.NodeId, compiled: CompiledSelector, host: dom.NodeId,
+) -> bool {
+    id == host && m.matches_in_shadow_scope(t, id, compiled, host)
+}
+
+/// Whether `id` matches a selector from the shadow tree of `host`, which is what `:host` and
+/// `::slotted()` need.
+///
+/// The pushed ancestors do not apply. `::slotted()` goes from the element to its slot and on through
+/// the ancestors of the slot, which are not those of the element.
+pub fn Matcher.matches_in_shadow_scope(
+    mut m: Matcher, t: dom.DomTree, id: dom.NodeId, compiled: CompiledSelector, host: dom.NodeId,
+) -> bool {
+    if !is_element(t, id) { return false }
+    refresh(mut m, t, .Some(host))
+    matches_complex(t, mut m.context, compiled.selector, Place { node: id, featureless: id == host }, .None)
+}
+
+/// Readies the context for one match, and drops positions counted before the tree last changed.
+priv fn refresh(mut m: Matcher, t: dom.DomTree, host: Option<dom.NodeId>) {
+    if m.context.positions.generation != t.mutation_generation() { m.context = context(t) }
+    m.context.host = host
+}
+
+/// Adds an element's names before going down to its children. Pair it with
+/// [[Matcher.pop_ancestor]].
+pub fn Matcher.push_ancestor(mut m: Matcher, t: dom.DomTree, id: dom.NodeId) { push_level(mut m.ancestors, t, id) }
+
+/// Removes the names the last unpaired [[Matcher.push_ancestor]] added.
+pub fn Matcher.pop_ancestor(mut m: Matcher) { pop_level(mut m.ancestors) }

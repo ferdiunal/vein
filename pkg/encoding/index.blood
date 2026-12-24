@@ -1,0 +1,111 @@
+/// Reads the standard's indexes, the tables from a pointer to a code point.
+///
+/// They take 90 KB in a packed form, with one row for each lead byte. A decoder unpacks a row when it
+/// first meets its lead byte, so a short text does not pay for a whole index.
+namespace encoding
+
+/// `rows` rows of `width` code points each. A pointer is `row * width + column`.
+@derive(Copy)
+priv struct Index {
+    /// The place of the first row in [[ROW_STARTS]].
+    first: u64
+    rows: u64
+    width: u64
+}
+
+priv fn packed_byte(i: u64) -> u8 { PACKED[i >> 5][i & 31] }
+
+/// Two bytes of [[PACKED]], the high one first.
+priv fn packed_pair(i: u64) -> u32 { (packed_byte(i).to_u32() << 8) | packed_byte(i + 1).to_u32() }
+
+/// Appends one row to `cells`, with 0 where the index has no entry. `next` is the code point after
+/// the last one, and each code says how the row goes on:
+///
+/// - `00` to `3f`: 1 to 64 code points in order, from `next` on
+/// - `40` to `6f`: 1 to 48 code points left out, then one
+/// - `70` to `7c`: 1 to 13 empty cells
+/// - `7d`: nothing but empty cells
+/// - `7e hh ll`: U+hhll
+/// - `7f hh ll`: U+2hhll
+/// - `80` to `ff`, with one more byte: U+4E00 plus the lower 15 bits
+priv fn unpack_row(row: u64, width: u64, mut cells: Vec<u32>) {
+    let at = ROW_STARTS[row].to_u64()
+    let end = cells.len() + width
+    let next: u32 = 0
+    while cells.len() < end {
+        let code = packed_byte(at).to_u32()
+        at += 1
+        if code < 0x40 {
+            for _ in 0..code + 1 {
+                cells.push(next)
+                next += 1
+            }
+            continue
+        }
+        if code >= 0x70 && code <= 0x7d {
+            let empty = if code == 0x7d { end - cells.len() } else { code.to_u64() - 0x6f }
+            for _ in 0..empty { cells.push(0) }
+            continue
+        }
+        if code < 0x70 {
+            next += code - 0x3f
+        } else if code == 0x7e {
+            next = packed_pair(at)
+            at += 2
+        } else if code == 0x7f {
+            next = 0x20000 + packed_pair(at)
+            at += 2
+        } else {
+            next = 0x4e00 + (packed_pair(at - 1) & 0x7fff)
+            at += 1
+        }
+        cells.push(next)
+        next += 1
+    }
+}
+
+/// The rows of one index that are unpacked so far.
+priv struct Rows {
+    cells: Vec<u32> = []
+    /// For each row, 1 + its place in `cells`, or 0 for a row that is still packed.
+    places: [u8; 128] = [0; 128]
+}
+
+/// The code point at a row and a column, or 0. A row past the end of the index is empty.
+priv fn cell(mut rows: Rows, index: Index, row: u64, column: u64) -> u32 {
+    if row >= index.rows { return 0 }
+    if rows.places[row] == 0 {
+        unpack_row(index.first + row, index.width, mut rows.cells)
+        rows.places[row] = (rows.cells.len() / index.width).to_u8()
+    }
+    rows.cells[(rows.places[row].to_u64() - 1) * index.width + column]
+}
+
+/// Which range a value lies in: the last one that begins at or before it. Column 0 of the ranges is
+/// the pointer and column 1 the code point, and both only grow.
+priv fn gb18030_range(value: u32, column: u64) -> [u16; 2] {
+    let low: u64 = 0
+    let high = GB18030_RANGES.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if GB18030_RANGES[middle][column] <= value { low = middle } else { high = middle }
+    }
+    GB18030_RANGES[low]
+}
+
+/// "Index gb18030 ranges code point": the code point of a four-byte sequence, or 0.
+priv fn gb18030_code_point(pointer: u32) -> u32 {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1237575 { return 0 }
+    if pointer == 7457 { return 0xe7c7 }
+    if pointer >= 189000 { return pointer - 189000 + 0x10000 }
+    let range = gb18030_range(pointer, 0)
+    range[1].to_u32() + pointer - range[0].to_u32()
+}
+
+/// "Index gb18030 ranges pointer": the way back. `c` is above ASCII and not in index gb18030.
+priv fn gb18030_pointer(c: u32) -> u32 {
+    if c == 0xe7c7 { return 7457 }
+    if c >= 0x10000 { return c - 0x10000 + 189000 }
+    let range = gb18030_range(c, 1)
+    range[0].to_u32() + c - range[1].to_u32()
+}

@@ -1,0 +1,41 @@
+/// Tests of the text helpers.
+namespace net
+
+test "to_lowercase follows Unicode's full rules" {
+    let cases: Vec<(str, str)> = [
+        ("", "")
+        ("Hello WORLD", "hello world")
+        ("ÄÖ ẞ ǅ", "äö ß ǆ")
+        ("İi", "i\u{307}i")
+        ("Σ", "σ")
+        ("ὈΔΥΣΣΕΎΣ", "ὀδυσσεύς")
+        ("ΑΣ ΑΣΑ ΣΑ", "ας ασα σα")
+        // Accents, dots and quotes stand inside a word, and digits do not.
+        ("Α\u{301}Σ\u{301}", "α\u{301}ς\u{301}")
+        ("Α.Σ.Α", "α.σ.α")
+        ("Α'Σ'", "α'ς'")
+        ("1Σ", "1σ")
+        ("ΑΣ1Α", "ας1α")
+        (".Σ", ".σ")
+        ("农历新年", "农历新年")
+    ]
+    for (text, want) in cases { std.test.assert_eq_str(text, to_lowercase(text), want) }
+}
+
+test "a run of sigmas costs time in proportion to its length" {
+    provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        assert to_lowercase(std.text.repeat("Σ", 200_000)).ends_with("σσς")
+        assert to_lowercase("Α${std.text.repeat("Σ.", 200_000)}").ends_with("σ.ς.")
+        assert to_lowercase("ΑΣ${std.text.repeat(".", 1_000_000)}Σ").ends_with(".ς")
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "quote_debug escapes what does not print" {
+    assert quote_debug("") == r#""""#
+    assert quote_debug("plain 'text' é 公司") == r#""plain 'text' é 公司""#
+    assert quote_debug("\0\t\r\n\"\\") == r#""\0\t\r\n\"\\""#
+    assert quote_debug("\u{1}\u{1f}\u{7f}\u{80}\u{a0}\u{ad}") == r#""\u{1}\u{1f}\u{7f}\u{80}\u{a0}\u{ad}""#
+    assert quote_debug("e\u{301}\u{2028}\u{3000}\u{feff}\u{e000}\u{10ffff}") == r#""e\u{301}\u{2028}\u{3000}\u{feff}\u{e000}\u{10ffff}""#
+}

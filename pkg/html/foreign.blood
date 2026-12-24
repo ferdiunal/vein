@@ -1,0 +1,120 @@
+/// SVG and MathML inside HTML: which tokens the foreign rules get, and what those rules are.
+namespace html
+
+/// SVG names keep their capitals, which the tokenizer has dropped. Sorted without regard to case.
+priv const SVG_TAGS: [str; 37] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform",
+    "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix",
+    "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA",
+    "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode",
+    "feMorphology", "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient", "textPath",
+]
+
+priv const SVG_ATTRIBUTES: [str; 58] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits",
+    "diffuseConstant", "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits",
+    "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust",
+    "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits",
+    "numOctaves", "pathLength", "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX",
+    "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX", "refY",
+    "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale",
+    "systemLanguage", "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget",
+    "xChannelSelector", "yChannelSelector", "zoomAndPan",
+]
+
+/// The name in `names` that `lower` is the lower-case form of.
+priv fn with_capitals(names: [str], lower: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let candidate = std.text.ascii_lower_str(names[mid])
+        match std.text.cmp(candidate, lower) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(names[mid].clone())
+        }
+    }
+    .None
+}
+
+/// Whether text goes by the foreign rules here.
+priv fn is_foreign_text(b: Builder) -> bool {
+    is_in_foreign_content(b) && adjusted_current(b).sets & (MATHML_TEXT | SVG_HTML | HTML_ANNOTATION) == 0
+}
+
+priv fn is_foreign_tag(b: Builder, tag: Tag) -> bool {
+    if !is_in_foreign_content(b) { return false }
+    if !tag.start { return true }
+    let sets = adjusted_current(b).sets
+    if sets & MATHML_TEXT != 0 { return tag.key == T_MGLYPH || tag.key == T_MALIGNMARK }
+    if sets & ANNOTATION != 0 && tag.key == T_SVG { return false }
+    sets & (SVG_HTML | HTML_ANNOTATION) == 0
+}
+
+priv fn foreign_tag(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start && tag.key != T_BR && tag.key != T_P { return foreign_end_tag(mut b, mut tag) }
+    if !tag.start || html_sets(tag.key) & BREAKOUT != 0 || (tag.key == T_FONT && has_font_attribute(tag)) {
+        // An HTML tag ends the foreign content.
+        pop_until_current_in(mut b, HTML | MATHML_TEXT | SVG_HTML)
+        return tag_in_mode(mut b, mut tag)
+    }
+    let ns = namespace_of(b.tree, adjusted_current(b).node)
+    if ns is .Svg && with_capitals(SVG_TAGS, tag.name) is .Some(name) { tag.name = name }
+    insert_foreign(mut b, mut tag, ns)
+}
+
+/// `</g>` and the like. It also closes foreign elements in between, but an HTML element in the way
+/// means the HTML rules decide.
+priv fn foreign_end_tag(mut b: Builder, mut tag: Tag) -> Outcome {
+    let html = nearest(b, HTML)
+    let at = b.last_open[foreign_slot(tag.key)]
+    if at > html {
+        truncate_open(mut b, at.to_u64() - 1)
+        return DONE
+    }
+    // Only the root is below, so nothing matches.
+    if html <= 1 { DONE } else { tag_in_mode(mut b, mut tag) }
+}
+
+priv fn has_font_attribute(tag: Tag) -> bool {
+    tag.attrs.any { a => a.name.ns is .None && is_one_of(a.name.local, ["color", "face", "size"]) }
+}
+
+priv fn namespace_of(t: dom.DomTree, id: dom.NodeId) -> dom.Namespace {
+    let .Some(n) = t.node(id) else { return .Html }
+    match n.as_element() { .Some(name) => name.ns.clone(), .None => .Html }
+}
+
+/// Inserts an SVG, MathML or other foreign element. `<g/>` really closes itself here.
+priv fn insert_foreign(mut b: Builder, mut tag: Tag, ns: dom.Namespace) -> Outcome {
+    let attrs = std.mem.take(mut tag.attrs)
+    for a in mut attrs { adjust_attribute(mut a.name, ns) }
+    let node = create_element(mut b.tree, dom.QualName { ns: ns.clone(), local: tag.name.clone() }, move attrs)
+    insert_node(mut b, node)
+    if !tag.self_closing { push_open(mut b, foreign_entry(b.tree, node, tag.key)) }
+    DONE
+}
+
+/// Gives an attribute its capitals and, for `xlink:href` and the like, its namespace.
+priv fn adjust_attribute(mut name: dom.QualName, ns: dom.Namespace) {
+    if ns is .Svg && with_capitals(SVG_ATTRIBUTES, name.local) is .Some(local) { name.local = local }
+    if ns is .MathMl && name.local == "definitionurl" { name.local = "definitionURL" }
+    // html5ever gives `xmlns` an empty prefix here, which would make its name `:xmlns`. The standard
+    // gives it none.
+    if name.local == "xmlns" { name.ns = .Xmlns }
+    let colon = std.text.find(name.local, ":") ?? 0
+    if colon == 0 { return }
+    let prefix: view str = name.local[..colon]
+    let local: view str = name.local[colon + 1..]
+    let foreign: dom.Namespace = match prefix {
+        "xlink" => if is_one_of(local, ["actuate", "arcrole", "href", "role", "show", "title", "type"]) { .XLink } else { .None }
+        "xml" => if local == "lang" || local == "space" { .Xml } else { .None }
+        "xmlns" => if local == "xlink" { .Xmlns } else { .None }
+        _ => .None
+    }
+    if foreign is .None { return }
+    name = dom.QualName { prefix: .Some(prefix.to_owned()), ns: foreign, local: local.to_owned() }
+}

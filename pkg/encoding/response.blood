@@ -1,0 +1,138 @@
+/// Decoding for the network layer and for `TextDecoder`.
+///
+/// The encoding of a page comes from its byte order mark, then from its `Content-Type` header, then from a
+/// `<meta>` tag in the first 1024 bytes, and is UTF-8 without any of them. A script, a style sheet or JSON has no `<meta>` to read.
+namespace encoding
+
+/// The name of the encoding a label names, in lower case, as `TextDecoder.encoding` has it. `None` for
+/// an unknown label.
+pub fn label_name(label: str) -> Option<str> {
+    let .Some(encoding) = Encoding.for_label(label) else { return .None }
+    .Some(std.text.ascii_lower_str(encoding.name()))
+}
+
+/// The whole of `bytes` as `TextDecoder` decodes it. `None` for an unknown label, and in fatal mode for
+/// bytes that are not valid in the encoding.
+///
+/// A byte order mark of another encoding does not change the encoding.
+pub fn decode_with_label(label: str, bytes: [u8], fatal: bool, ignore_bom: bool) -> Option<str> {
+    let .Some(encoding) = Encoding.for_label(label) else { return .None }
+    let decoder = Decoder.new(encoding, fatal: fatal, ignore_bom: ignore_bom)
+    decoder.decode(bytes, false)
+}
+
+/// "Decode": a byte order mark wins over `encoding` and is no part of the text.
+priv fn decode_marked(encoding: Encoding, bytes: [u8], fatal: bool) -> Option<str> {
+    let decoder = Decoder.new(Encoding.for_bom(bytes) ?? encoding, fatal: fatal)
+    decoder.decode(bytes, false)
+}
+
+/// The text of a response body. `content_type` is the value of the header, as `text/html; charset=gbk`.
+pub fn decode_response(bytes: [u8], content_type: Option<str>) -> str {
+    decode_response_with_name(bytes, content_type).0
+}
+
+/// The text of a response body and the name of the encoding it was found to have, for
+/// `document.characterSet` and for [[url_encode_query]].
+pub fn decode_response_with_name(bytes: [u8], content_type: Option<str>) -> (str, str) {
+    let (encoding, _) = detect_encoding(bytes, content_type)
+    (decode_marked(encoding, bytes, false) ?? "", encoding.name())
+}
+
+/// The text of a script, a style sheet, JSON or plain text, where a `<meta>` tag declares nothing.
+pub fn decode_non_html(bytes: [u8], content_type: Option<str>) -> str {
+    decode_marked(header_encoding(content_type) ?? .Utf8, bytes, false) ?? ""
+}
+
+priv fn header_encoding(content_type: Option<str>) -> Option<Encoding> {
+    let .Some(header) = content_type else { return .None }
+    let .Some(label) = charset_of(header) else { return .None }
+    Encoding.for_label(label)
+}
+
+/// The encoding of an HTML response and where it was found: `byte-order-mark`, `content-type`,
+/// `meta-charset` or `default-utf8`.
+pub fn detect_encoding(bytes: [u8], content_type: Option<str>) -> (Encoding, str) {
+    if Encoding.for_bom(bytes) is .Some(encoding) { return (encoding, "byte-order-mark") }
+    if header_encoding(content_type) is .Some(encoding) { return (encoding, "content-type") }
+    if sniff_meta_charset(bytes) is .Some(encoding) { return (encoding, "meta-charset") }
+    (.Utf8, "default-utf8")
+}
+
+/// The text of a response as DevTools shows it. `None` means that the body is not text, and that the
+/// caller has to send the bytes in Base64.
+///
+/// This follows Blink, which parses `charset` more strictly than [[detect_encoding]] does.
+pub fn decode_devtools_response_body(bytes: [u8], content_type: Option<str>) -> Option<str> {
+    if bytes.len() == 0 { return .Some("") }
+    let .Some(header) = content_type else { return .None }
+    let parts = split_parameters(header)
+    let mime = std.text.ascii_lower_str(trim(parts[0]))
+    for i in 1..parts.len() {
+        if charset_parameter(parts[i]) is .Some(label) {
+            if label == "" { break }
+            // Blink reads an unknown label as its default for plain text.
+            return decode_marked(Encoding.for_label(label) ?? .Windows1252, bytes, true)
+        }
+    }
+    let encoding: Encoding = if mime == "text/html" { sniff_meta_charset(bytes) ?? .Utf8 }
+        else if is_utf8_mime(mime) { .Utf8 }
+        else if mime.starts_with("text/") && mime != "text/xsl" { .Windows1252 }
+        else { return .None }
+    decode_marked(encoding, bytes, true)
+}
+
+/// Splits a header at each `;` outside quotes. There is always a first part.
+priv fn split_parameters(header: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        if escaped { escaped = false }
+        else if quoted && b == '\\' { escaped = true }
+        else if b == '"' { quoted = !quoted }
+        else if b == ';' && !quoted {
+            parts.push(header[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(header[start..].clone())
+    parts
+}
+
+/// The label in a `charset` parameter, "" when there is nothing in it, and `None` for any other
+/// parameter. Single quotes are part of the label.
+priv fn charset_parameter(part: str) -> Option<str> {
+    let start = skip_white(part, 0)
+    let equals = part.find_byte_in(start, part.len(), '=')
+    if equals == part.len() || !std.text.eq_ignore_ascii_case(part[start..equals], "charset") { return .None }
+    let value = trim(part[equals + 1..])
+    if !value.starts_with("\"") { return .Some(value) }
+    let label = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < value.len() && value.byte(i) != '"' {
+        // A backslash stands for the character after it, or for nothing at the end.
+        if value.byte(i) == '\\' { i += 1 }
+        if i < value.len() { label.push_byte(value.byte(i)) }
+        i += 1
+    }
+    .Some(label.into_str_lossy())
+}
+
+priv const JAVASCRIPT: [str; 16] = [
+    "application/javascript", "application/ecmascript", "application/x-ecmascript",
+    "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
+    "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+    "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript",
+]
+
+/// XML, JSON and JavaScript, which are UTF-8 unless they say otherwise.
+priv fn is_utf8_mime(mime: str) -> bool {
+    if mime == "text/xml" || mime == "application/xml" { return true }
+    if mime.contains("/") && mime.ends_with("+xml") { return true }
+    if mime == "application/json" || mime == "text/json" || mime.ends_with("+json") { return true }
+    for name in JAVASCRIPT { if mime == name { return true } }
+    false
+}

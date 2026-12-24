@@ -1,0 +1,182 @@
+/// The questions matching asks about one element. Links to text, comments and other nodes are
+/// stepped over, so an element's neighbours are the elements next to it.
+namespace selectors
+
+priv fn is_element(t: dom.DomTree, id: dom.NodeId) -> bool {
+    match t.node(id) { .Some(n) => n.is_element(), .None => false }
+}
+
+/// The parent, unless it is a document, a shadow root or missing.
+priv fn parent_element(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> {
+    let .Some(n) = t.node(id) else { return .None }
+    let .Some(parent) = n.parent else { return .None }
+    if is_element(t, parent) { .Some(parent) } else { .None }
+}
+
+priv fn parent_node_is_shadow_root(t: dom.DomTree, id: dom.NodeId) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    match n.parent { .Some(parent) => t.is_shadow_root(parent), .None => false }
+}
+
+/// The host of the innermost shadow tree that `id` is in.
+priv fn containing_shadow_host(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> {
+    let .Some(root) = t.containing_shadow_root(id) else { return .None }
+    match t.shadow_root_info(root) { .Some(info) => .Some(info.host), .None => .None }
+}
+
+priv fn next_sibling_element(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> { sibling_element(t, id, true) }
+
+priv fn prev_sibling_element(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> { sibling_element(t, id, false) }
+
+/// The nearest sibling element after `id`, or before it.
+priv fn sibling_element(t: dom.DomTree, id: dom.NodeId, after: bool) -> Option<dom.NodeId> {
+    let current = id
+    loop {
+        let .Some(n) = t.node(current) else { return .None }
+        let .Some(near) = (if after { n.next_sibling } else { n.prev_sibling }) else { return .None }
+        if is_element(t, near) { return .Some(near) }
+        current = near
+    }
+}
+
+priv fn first_element_child(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> { t.element_child_from_edge(id, false) }
+
+/// `:root`: a child of a document. A shadow root stores its node as a document too, but the elements
+/// at the top of a shadow tree are not roots.
+priv fn is_root(t: dom.DomTree, id: dom.NodeId) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    let .Some(parent) = n.parent else { return false }
+    if t.is_shadow_root(parent) { return false }
+    match t.node(parent) { .Some(p) => p.is_document(), .None => false }
+}
+
+/// `:empty`: no element children and no text, not even white space. Comments do not count.
+priv fn has_no_content(t: dom.DomTree, id: dom.NodeId) -> bool {
+    let content = t.find_child(id) { child =>
+        match child.data {
+            .Element(_) => true
+            .Text(contents) => !contents.is_empty()
+            _ => false
+        }
+    }
+    content is .None
+}
+
+priv fn has_attribute(n: dom.Node, name: str) -> bool { n.get_attribute(name) is .Some(_) }
+
+priv fn is_same_type(t: dom.DomTree, a: dom.NodeId, b: dom.NodeId) -> bool {
+    let .Some(n) = t.node(a) else { return false }
+    let .Some(m) = t.node(b) else { return false }
+    let .Some(x) = n.as_element() else { return false }
+    let .Some(y) = m.as_element() else { return false }
+    x.local == y.local && x.ns == y.ns
+}
+
+/// Whether an element is in one of the states that selectors can name.
+priv fn has_state(t: dom.DomTree, id: dom.NodeId, state: ElementState) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    match state {
+        .Hover => t.is_hovered(id)
+        .Focus => t.is_focused(id)
+        // Not tracked. `:visited` never will be: there is no history, so every link is unvisited.
+        .Active | .FocusVisible | .FocusWithin | .Visited => false
+        .Enabled => is_form_control(n) && !has_attribute(n, "disabled")
+        .Disabled => is_form_control(n) && has_attribute(n, "disabled")
+        .Checked => t.form_control_checked(id) ?? (has_attribute(n, "checked") || has_attribute(n, "selected"))
+        .Link => is_link(n)
+    }
+}
+
+/// Whether `:enabled` and `:disabled` apply. This ignores the namespace.
+priv fn is_form_control(n: dom.Node) -> bool {
+    let .Some(name) = n.as_element() else { return false }
+    match name.local {
+        "input" | "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true
+        _ => false
+    }
+}
+
+priv fn is_link(n: dom.Node) -> bool {
+    let .Some(name) = n.as_element() else { return false }
+    match name.local {
+        "a" | "area" | "link" => has_attribute(n, "href")
+        _ => false
+    }
+}
+
+/// Whether `word` is one of the words in `text`. CSS white space parts them, or `unicode` white space.
+priv fn has_word(text: str, word: str, fold: bool, unicode: bool) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let gap = space_len(text, at, unicode)
+        if gap > 0 {
+            at += gap
+            continue
+        }
+        let from = at
+        while at < text.len() && space_len(text, at, unicode) == 0 { at += 1 }
+        if at - from == word.len() && matches_at(text, from, word, fold) { return true }
+    }
+    false
+}
+
+/// The length of the white space character at `at`, or 0.
+priv fn space_len(text: str, at: u64, unicode: bool) -> u64 {
+    let b = text.byte(at)
+    if b < 128 { return if is_space(b.to_u32()) || (unicode && b == 11) { 1 } else { 0 } }
+    if !unicode || !text.is_char_boundary(at) { return 0 }
+    let c = std.text.decode_char(text, at)
+    if std.text.is_whitespace(std.text.Char(c.c)) { c.len } else { 0 }
+}
+
+/// Whether `want` lies at `at` in `text`, which must have room for it. `fold` ignores ASCII case.
+priv fn matches_at(text: str, at: u64, want: str, fold: bool) -> bool {
+    for i in 0..want.len() {
+        let a = text.byte(at + i)
+        let b = want.byte(i)
+        if a != b && !(fold && std.text.ascii_lower(a) == std.text.ascii_lower(b)) { return false }
+    }
+    true
+}
+
+priv fn equals(text: str, want: str, fold: bool) -> bool { text.len() == want.len() && matches_at(text, 0, want, fold) }
+
+/// `class` is split at Unicode white space, so a no-break space parts two classes. In HTML it would not.
+priv fn has_class(n: dom.Node, name: str, fold: bool) -> bool {
+    match n.get_attribute("class") {
+        .Some(classes) => has_word(classes, name, fold, true)
+        .None => false
+    }
+}
+
+/// Whether any of the element's attributes passes.
+priv fn attribute_matches(n: dom.Node, rule: AttributeTest) -> bool {
+    let .Some(name) = n.as_element() else { return false }
+    let .Some(attrs) = n.attrs() else { return false }
+    let html = name.ns is .Html
+    let want: view str = if html { rule.lower } else { rule.name }
+    let fold = rule.case is .Ignore || (html && rule.case is .IgnoreInHtml)
+    for a in attrs.view_of() {
+        let named = a.name.local == want && (rule.any_namespace || a.name.ns is .None)
+        if named && value_matches(a.value, rule, fold) { return true }
+    }
+    false
+}
+
+priv fn value_matches(value: str, rule: AttributeTest, fold: bool) -> bool {
+    let want: view str = rule.value
+    let room = value.len() >= want.len()
+    match rule.operator {
+        .Exists => true
+        .Equals => equals(value, want, fold)
+        .DashMatch => equals(value, want, fold)
+            || (value.len() > want.len() && value.byte(want.len()) == '-' && matches_at(value, 0, want, fold))
+        // An empty value is no word, and the other three never match one.
+        .Includes => has_word(value, want, fold, false)
+        .Prefix => want != "" && room && matches_at(value, 0, want, fold)
+        .Suffix => want != "" && room && matches_at(value, value.len() - want.len(), want, fold)
+        .Substring => {
+            want != "" && if fold { (try std.text.find_fold_from(value, want, 0)).is_ok() } else { value.contains(want) }
+        }
+    }
+}

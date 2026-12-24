@@ -1,0 +1,58 @@
+/// Turning a host name into the addresses that are dialled.
+namespace wire
+
+/// Why a host has no address to dial. `blocked` marks a refusal by policy, which reaches the caller as
+/// [[ErrorKind.Blocked]].
+pub struct Unresolved {
+    pub blocked: bool = false
+    pub message: str
+}
+
+/// Answers with the addresses of a host, best first. These very addresses are dialled, so a check on them
+/// cannot be fooled by a second lookup with another answer.
+///
+/// It is asked about every host that is dialled, a proxy too, and also when the host already is an address.
+/// It never hears of a target that a proxy looks up (`http`, `https`, `socks4a` and `socks5h`).
+pub shareable service Resolver default Resolver.System {
+    fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved };
+}
+
+/// The machine's own resolver, with no policy.
+pub layer Resolver.System: Resolver needs { Native, std.sys.Poll, std.sys.Clock } {
+    fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved } { lookup(host, mut waiter)? }
+}
+
+/// Asks the machine's resolver, but not for longer than the request may take.
+pub fn lookup(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> needs { Native, std.sys.Poll, std.sys.Clock } fails { Unresolved } {
+    let job = Native.lookup_start(host)
+    if job == 0 { fail Unresolved { message: "the name is not valid, or no resources are left" } }
+    defer Native.lookup_end(job)
+    let event = Native.lookup_event(job)
+    defer unwatch(mut waiter, event)
+    try {
+        watch(mut waiter, event, false)?
+        while !is_ready(waiter, event) { pause(mut waiter, .None)? }
+    } catch {
+        // The caller of the resolver sees the deadline or the cancellation for itself.
+        Error { message, .. } => fail Unresolved { message }
+    }
+    let records = Vec.zeroed_u8(64 * 17)
+    let n = Native.lookup_addresses(job, mut records.view_of_mut())
+    if n < 0 {
+        let text = Vec.zeroed_u8(256)
+        text.truncate(Native.lookup_error(job, mut text.view_of_mut()))
+        fail Unresolved { message: std.text.from_utf8_lossy(text) }
+    }
+    let found: Vec<std.sys.IpAddr> = []
+    for i in 0..std.num.min(n.to_u64(), 64) {
+        let r = records.view_of()[i * 17..(i + 1) * 17]
+        if r[0] == 4 {
+            found.push(.V4(std.sys.Ipv4Addr.from_octets([r[1], r[2], r[3], r[4]])))
+        } else {
+            let octets: [u8; 16] = [0; 16]
+            for k in 0..16 { octets[k] = r[k + 1] }
+            found.push(.V6(std.sys.Ipv6Addr.from_octets(octets)))
+        }
+    }
+    found
+}

@@ -1,0 +1,243 @@
+/// Tests of [[decode_some]] and what surrounds it. The fixtures come from the `gzip` and `zlib` modules of
+/// Python and from the `brotli` and `zstd` programs, all from the text of [[page]].
+namespace wire
+
+priv const GZIP: [u8; 116] = [
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 141, 209, 203, 9, 128, 48, 20, 5, 209, 189, 85, 188, 18, 188,
+    254, 45, 231, 129, 81, 3, 33, 138, 6, 108, 95, 172, 192, 217, 207, 106, 78, 138, 57, 88, 109, 199, 106, 110,
+    167, 111, 193, 202, 238, 197, 226, 109, 207, 113, 149, 221, 174, 224, 75, 204, 91, 149, 190, 76, 44, 107, 88, 214,
+    178, 172, 99, 89, 207, 178, 129, 101, 35, 203, 38, 150, 205, 112, 47, 101, 128, 14, 130, 16, 130, 18, 130, 20,
+    130, 22, 130, 24, 130, 26, 130, 28, 250, 247, 120, 1, 166, 130, 81, 93, 22, 3, 0, 0,
+]
+priv const ZLIB: [u8; 104] = [
+    120, 218, 141, 209, 203, 9, 128, 48, 20, 5, 209, 189, 85, 188, 18, 188, 254, 45, 231, 129, 81, 3, 33, 138,
+    6, 108, 95, 172, 192, 217, 207, 106, 78, 138, 57, 88, 109, 199, 106, 110, 167, 111, 193, 202, 238, 197, 226, 109,
+    207, 113, 149, 221, 174, 224, 75, 204, 91, 149, 190, 76, 44, 107, 88, 214, 178, 172, 99, 89, 207, 178, 129, 101,
+    35, 203, 38, 150, 205, 112, 47, 101, 128, 14, 130, 16, 130, 18, 130, 20, 130, 22, 130, 24, 130, 26, 130, 28,
+    250, 247, 120, 1, 122, 13, 12, 148,
+]
+priv const RAW: [u8; 98] = [
+    141, 209, 203, 9, 128, 48, 20, 5, 209, 189, 85, 188, 18, 188, 254, 45, 231, 129, 81, 3, 33, 138, 6, 108,
+    95, 172, 192, 217, 207, 106, 78, 138, 57, 88, 109, 199, 106, 110, 167, 111, 193, 202, 238, 197, 226, 109, 207, 113,
+    149, 221, 174, 224, 75, 204, 91, 149, 190, 76, 44, 107, 88, 214, 178, 172, 99, 89, 207, 178, 129, 101, 35, 203,
+    38, 150, 205, 112, 47, 101, 128, 14, 130, 16, 130, 18, 130, 20, 130, 22, 130, 24, 130, 26, 130, 28, 250, 247,
+    120, 1,
+]
+priv const BROTLI: [u8; 75] = [
+    31, 21, 3, 0, 140, 148, 170, 195, 59, 29, 28, 146, 6, 216, 214, 55, 12, 163, 18, 68, 193, 140, 104, 114,
+    0, 212, 41, 180, 69, 143, 150, 192, 131, 135, 108, 253, 153, 41, 162, 96, 213, 71, 229, 183, 62, 67, 115, 59,
+    234, 165, 39, 43, 0, 32, 48, 224, 32, 64, 130, 2, 13, 166, 130, 42, 26, 64, 80, 152, 112, 17, 34, 69,
+    137, 158, 13,
+]
+priv const ZSTD: [u8; 101] = [
+    40, 181, 47, 253, 4, 104, 197, 2, 0, 162, 67, 13, 18, 144, 207, 1, 208, 201, 218, 184, 43, 221, 157, 49,
+    216, 16, 227, 192, 216, 103, 116, 9, 29, 83, 200, 16, 204, 9, 29, 83, 200, 16, 12, 90, 124, 170, 23, 189,
+    179, 84, 222, 215, 119, 219, 206, 126, 181, 158, 239, 51, 249, 240, 21, 31, 12, 20, 168, 16, 248, 250, 255, 6,
+    192, 51, 173, 1, 16, 26, 225, 255, 223, 17, 189, 7, 81, 65, 167, 69, 42, 122, 221, 203, 111, 113, 5, 182,
+    12, 221, 234, 246, 118,
+]
+
+priv fn page() -> str {
+    let text = ""
+    for i in 0..20 { text.push("line $i of a page that is worth reading\n") }
+    text
+}
+
+/// Decodes `body` in pieces of `step` bytes. Returns the output, and what went wrong after it.
+priv fn decoded(coding: Coding, body: [u8], step: u64, limit: u64) -> (Vec<u8>, Option<Error>) {
+    let d = new_decoder(coding, limit)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + step, body.len())
+        if (try feed_decoder(mut d, body[at..end])) is .Err(e) { return (out, .Some(e.clone())) }
+        if drained(mut d, mut out) is .Some(e) { return (out, .Some(e.clone())) }
+        at = end
+    }
+    end_decoder_input(mut d)
+    let problem = drained(mut d, mut out)
+    assert problem is .Some(_) || d.ended
+    (out, problem)
+}
+
+priv fn drained(mut d: Decoder, mut out: Vec<u8>) -> Option<Error> {
+    loop {
+        match try decode_some(mut d, mut out) {
+            .Ok(0) => return .None
+            .Ok(_) => {}
+            .Err(e) => return .Some(e.clone())
+        }
+    }
+}
+
+priv fn kind_of(problem: Option<Error>) -> Option<ErrorKind> {
+    match problem { .Some(e) => .Some(e.kind), .None => .None }
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let both: Vec<u8> = []
+    both.push_bytes(a)
+    both.push_bytes(b)
+    both
+}
+
+/// Checks a whole stream in pieces of every size, and the start of the stream at every length.
+priv fn check_coding(coding: Coding, body: [u8]) {
+    let want = std.bytes.of_str(page())
+    for step in 1..body.len() + 1 {
+        let (out, problem) = decoded(coding, body, step, 10_000)
+        assert problem is .None
+        assert out == want
+    }
+    let longest: u64 = 0
+    for cut in 1..body.len() {
+        let (out, problem) = decoded(coding, body[..cut], 7, 10_000)
+        assert kind_of(problem) == .Some(.Decode)
+        assert out.len() <= want.len() && out == want[..out.len()]
+        longest = std.num.max(longest, out.len())
+    }
+    assert longest > want.len() / 2
+}
+
+test "every encoding decodes in pieces of any size, and a cut body gives its start" {
+    check_coding(.Gzip, GZIP)
+    check_coding(.Deflate, ZLIB)
+    check_coding(.Deflate, RAW)
+    check_coding(.Brotli, BROTLI)
+}
+
+test "a Zstandard body decodes in pieces of any size" {
+    let want = std.bytes.of_str(page())
+    for step in 1..ZSTD.len() + 1 {
+        let (out, problem) = decoded(.Zstd, ZSTD, step, 10_000)
+        assert problem is .None && out == want
+    }
+    // The page is one block, which decodes only as a whole. The checksum follows it.
+    for cut in 1..ZSTD.len() {
+        let (out, problem) = decoded(.Zstd, ZSTD[..cut], 7, 10_000)
+        assert kind_of(problem) == .Some(.Decode)
+        assert out.len() == if cut < ZSTD.len() - 4 { 0 } else { want.len() }
+    }
+}
+
+test "a long Zstandard body gives the blocks before the cut" {
+    let long: Vec<u8> = []
+    for i in 0..60_000 { long.push_str("$i ") }
+    let packed = std.compress.zstd.compress(long)
+    let (out, problem) = decoded(.Zstd, packed.view_of()[..packed.len() - 1000], 1000, 10_000_000)
+    assert kind_of(problem) == .Some(.Decode)
+    assert out.len() >= 100_000 && out == long.view_of()[..out.len()]
+}
+
+test "the limit counts decoded bytes and gives all it allows" {
+    let want = std.bytes.of_str(page())
+    let bodies: Vec<(Coding, Vec<u8>)> = [
+        (.Plain, want.clone()), (.Gzip, GZIP.to_vec()), (.Deflate, ZLIB.to_vec()), (.Brotli, BROTLI.to_vec()),
+        (.Zstd, ZSTD.to_vec()),
+    ]
+    for (coding, body) in bodies {
+        for limit in [0u64, 1, 100, want.len() - 1] {
+            let (out, problem) = decoded(coding, body, 50, limit)
+            assert kind_of(problem) == .Some(.TooLarge)
+            // Brotli writes a few words at a time, and stops before the ones that do not fit.
+            let least = if coding is .Brotli { std.num.max(limit, 50) - 50 } else { limit }
+            assert out.len() >= least && out.len() <= limit && out == want[..out.len()]
+        }
+        let (out, problem) = decoded(coding, body, 50, want.len())
+        assert problem is .None && out == want
+    }
+    let (_, problem) = decoded(.Gzip, GZIP, 50, 100)
+    assert problem is .Some(e) && e.message == "the body is longer than 100 bytes"
+}
+
+test "a small body that would unpack to a gigabyte stops at the limit" {
+    let zeros = Vec.zeroed_u8(1_048_576)
+    for (coding, unit) in [(Coding.Gzip, std.compress.gzip.compress(zeros)), (Coding.Zstd, std.compress.zstd.compress(zeros))] {
+        let bomb: Vec<u8> = []
+        for _ in 0..1024 { bomb.push_bytes(unit) }
+        let d = new_decoder(coding, 3_000_000)
+        assert (try feed_decoder(mut d, bomb)) is .Ok(_)
+        let total: u64 = 0
+        let problem: Option<Error> = .None
+        while problem is .None {
+            let out: Vec<u8> = []
+            match try decode_some(mut d, mut out) {
+                .Ok(n) => { assert n > 0 && n <= 65_536 && n == out.len(); total += n }
+                .Err(e) => problem = .Some(e.clone())
+            }
+        }
+        assert total == 3_000_000 && kind_of(problem) == .Some(.TooLarge)
+    }
+}
+
+test "compressed bytes that wait for the end have a limit too" {
+    for coding in [Coding.Brotli, Coding.Deflate] {
+        let d = new_decoder(coding, 1000)
+        let piece = Vec.zeroed_u8(10_000)
+        let fed: u64 = 0
+        while (try feed_decoder(mut d, piece)) is .Ok(_) { fed += piece.len() }
+        assert fed == 60_000
+    }
+}
+
+test "bytes after the end do not spoil a body" {
+    let want = std.bytes.of_str(page())
+    let codings: Vec<(Coding, Vec<u8>)> = [
+        (.Gzip, GZIP.to_vec()), (.Deflate, ZLIB.to_vec()), (.Deflate, RAW.to_vec()), (.Brotli, BROTLI.to_vec()),
+    ]
+    for (coding, body) in codings {
+        for extra in ["\n", "\0\0\0\0", "a whole line of something else, longer than any trailer\r\n"] {
+            for step in [1u64, 9, 1000] {
+                let (out, problem) = decoded(coding, joined(body, std.bytes.of_str(extra)), step, 10_000)
+                assert problem is .None && out == want
+            }
+        }
+    }
+}
+
+test "gzip members and Zstandard frames in a row are one body" {
+    let want = joined(std.bytes.of_str(page()), std.bytes.of_str(page()))
+    for (coding, body) in [(Coding.Gzip, joined(GZIP, GZIP)), (Coding.Zstd, joined(ZSTD, ZSTD))] {
+        for step in [1u64, 64, 1000] {
+            let (out, problem) = decoded(coding, body, step, 10_000)
+            assert problem is .None && out == want
+        }
+    }
+}
+
+test "a flipped byte never traps, and never gives a wrong page without an error" {
+    let want = std.bytes.of_str(page())
+    for (coding, body) in [(Coding.Gzip, GZIP.to_vec()), (Coding.Deflate, ZLIB.to_vec()), (Coding.Zstd, ZSTD.to_vec()), (Coding.Brotli, BROTLI.to_vec())] {
+        for i in 0..body.len() {
+            let broken = body.clone()
+            broken[i] = broken[i] ^ 0x55
+            let (out, problem) = decoded(coding, broken, 13, 5000)
+            assert out.len() <= 5000
+            // Brotli has no checksum, so there a damaged page can look whole.
+            assert problem is .Some(_) || out == want || coding is .Brotli
+        }
+    }
+}
+
+test "an empty body is fine in every encoding" {
+    for coding in [Coding.Plain, Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd] {
+        let (out, problem) = decoded(coding, b"", 1, 10)
+        assert problem is .None && out.is_empty()
+    }
+}
+
+test "the encoding is read as browsers read it" {
+    let cases: Vec<(str, Coding)> = [
+        ("gzip", .Gzip), ("GZip", .Gzip), ("x-gzip", .Gzip), ("deflate", .Deflate), ("br", .Brotli), ("zstd", .Zstd),
+        ("identity", .Plain), ("", .Plain), ("identity, br", .Brotli), ("compress", .Plain), ("utf-8", .Plain),
+    ]
+    for (value, want) in cases {
+        let h = Headers.new()
+        h.append("Content-Encoding", value)?
+        assert coding_of(h)? == want
+    }
+    let twice = Headers.new()
+    twice.append("content-encoding", "gzip")?
+    twice.append("content-encoding", "br")?
+    assert (try coding_of(twice)) is .Err(e) && e.kind is .Decode
+}

@@ -1,0 +1,217 @@
+/// The decoders at the edges: cut and broken characters, byte order marks, streams, labels and size.
+/// oracle_tests.blood covers whole ranges of input.
+namespace encoding
+
+/// Checks one input in both error modes, whole and split at every byte.
+priv fn check_decode(label: str, bytes: [u8], expected: str) {
+    let .Some(encoding) = Encoding.for_label(label) else { fail_label(label); return }
+    assert decode_with_label(label, bytes, false, false) == .Some(expected.clone())
+    let fatal: Option<str> = if expected.contains("\u{fffd}") { .None } else { .Some(expected.clone()) }
+    assert decode_with_label(label, bytes, true, false) == fatal
+    let decoder = Decoder.new(encoding, .{})
+    for at in 0..bytes.len() + 1 {
+        let text = decoder.decode(bytes[..at], true) ?? "none"
+        text.push(decoder.decode(bytes[at..], false) ?? "none")
+        assert text == expected
+    }
+}
+
+test "a_character_cut_off_by_the_end_is_one_error" {
+    check_decode("utf-8", b"a\xe4", "a\u{fffd}")
+    check_decode("utf-8", b"a\xe4\xb8", "a\u{fffd}")
+    check_decode("utf-8", b"a\xf0\x9f\x98", "a\u{fffd}")
+    check_decode("utf-16le", b"a\x00b", "a\u{fffd}")
+    check_decode("utf-16be", b"\x00a\xd8\x3d", "a\u{fffd}")
+    check_decode("utf-16be", b"\x00a\xd8\x3d\xde", "a\u{fffd}")
+    check_decode("gbk", b"a\xc4", "a\u{fffd}")
+    check_decode("gb18030", b"a\x81\x30", "a\u{fffd}")
+    check_decode("gb18030", b"a\x81\x30\x81", "a\u{fffd}")
+    check_decode("big5", b"a\xa4", "a\u{fffd}")
+    check_decode("euc-jp", b"a\xcc", "a\u{fffd}")
+    check_decode("euc-jp", b"a\x8f\xb0", "a\u{fffd}")
+    check_decode("shift_jis", b"a\x83", "a\u{fffd}")
+    check_decode("euc-kr", b"a\xb0", "a\u{fffd}")
+    check_decode("iso-2022-jp", b"a\x1b$B0", "a\u{fffd}")
+    check_decode("iso-2022-jp", b"a\x1b", "a\u{fffd}")
+}
+
+/// A stray lead byte must not swallow the `<` or the quote after it.
+test "an_ascii_byte_that_cannot_end_a_character_is_kept" {
+    check_decode("utf-8", b"\xe4<b>", "\u{fffd}<b>")
+    check_decode("utf-8", b"\xe4\xb8<b>", "\u{fffd}<b>")
+    check_decode("gbk", b"\xc4\"x", "\u{fffd}\"x")
+    check_decode("gb18030", b"\x81\x30\"x", "\u{fffd}0\"x")
+    check_decode("gb18030", b"\x81\x30\x81\"x", "\u{fffd}0\u{fffd}\"x")
+    check_decode("big5", b"\xa4<b>", "\u{fffd}<b>")
+    check_decode("euc-jp", b"\xcc<b>", "\u{fffd}<b>")
+    check_decode("euc-jp", b"\x8e<b>", "\u{fffd}<b>")
+    check_decode("euc-jp", b"\x8f\xb0<b>", "\u{fffd}<b>")
+    check_decode("shift_jis", b"\x83<b>", "\u{fffd}<b>")
+    check_decode("euc-kr", b"\xb0<b>", "\u{fffd}<b>")
+}
+
+/// A byte above ASCII goes with the lead byte before it, in one error.
+test "a_byte_above_ascii_that_cannot_end_a_character_is_dropped" {
+    check_decode("gbk", b"\xc4\xffx", "\u{fffd}x")
+    check_decode("big5", b"\xa4\x80x", "\u{fffd}x")
+    check_decode("euc-jp", b"\xcc\x80x", "\u{fffd}x")
+    check_decode("shift_jis", b"\x83\xffx", "\u{fffd}x")
+    check_decode("euc-kr", b"\xb0\xffx", "\u{fffd}x")
+    // In UTF-8 it begins the next character.
+    check_decode("utf-8", b"\xe4\xc3\xa9x", "\u{fffd}éx")
+}
+
+test "utf8_errors_follow_the_maximal_subpart_rule" {
+    // Overlong forms, a surrogate and a value past U+10FFFF: each byte is an error of its own.
+    check_decode("utf-8", b"\xc0\xaf", "\u{fffd}\u{fffd}")
+    check_decode("utf-8", b"\xe0\x80\xaf", "\u{fffd}\u{fffd}\u{fffd}")
+    check_decode("utf-8", b"\xed\xa0\x80", "\u{fffd}\u{fffd}\u{fffd}")
+    check_decode("utf-8", b"\xf4\x90\x80\x80", "\u{fffd}\u{fffd}\u{fffd}\u{fffd}")
+    // The start of a character that could have been valid is one error.
+    check_decode("utf-8", b"\xf0\x90\x80a", "\u{fffd}a")
+    check_decode("utf-8", b"\xf4\x8f\xbf\xbf", "\u{10ffff}")
+}
+
+test "utf16_surrogates_only_work_in_pairs" {
+    check_decode("utf-16be", b"\xd8\x3d\xde\x00", "\u{1f600}")
+    check_decode("utf-16le", b"\x3d\xd8\x00\xde", "\u{1f600}")
+    check_decode("utf-16be", b"\xde\x00\x00a", "\u{fffd}a")
+    check_decode("utf-16be", b"\xd8\x3d\x00a", "\u{fffd}a")
+    check_decode("utf-16be", b"\xd8\x3d\xd8\x3d\xde\x00", "\u{fffd}\u{1f600}")
+}
+
+test "every_multi_byte_encoding_decodes_a_known_text" {
+    check_decode("gbk", b"\xd6\xd0\xce\xc4 \x80", "中文 €")
+    check_decode("gb18030", b"\xd6\xd0\x81\x35\xf4\x37\x90\x30\x81\x30", "中\u{e7c7}\u{10000}")
+    check_decode("big5", b"\xa4\xa4\xa4\xe5", "中文")
+    check_decode("big5", b"\x88\x62\x88\xa5", "\u{ca}\u{304}\u{ea}\u{30c}")
+    check_decode("euc-jp", b"\xc6\xfc\xcb\xdc\x8e\xb1\x8f\xb0\xa1", "日本\u{ff71}\u{4e02}")
+    check_decode("shift_jis", b"\x93\xfa\x96{\xb1\x80", "日本\u{ff71}\u{80}")
+    check_decode("euc-kr", b"\xc7\xd1\xb1\xdb\x81\x41", "한글\u{ac02}")
+    check_decode("iso-2022-jp", b"\x1b$BF|K\\\x1b(J\\~\x1b(I1\x1b(Bz", "日本\u{a5}\u{203e}\u{ff71}z")
+}
+
+/// GB18030-2022 replaced private use characters. The old four-byte forms still decode too.
+test "gb18030_follows_the_2022_edition" {
+    check_decode("gb18030", b"\xa6\xd9\xfe\x59\xa8\xbc", "\u{fe10}\u{9fb4}\u{1e3f}")
+    check_decode("gb18030", b"\x84\x31\x82\x36\x82\x35\x90\x37", "\u{fe10}\u{9fb4}")
+    check_decode("gb18030", b"\xa3\xa0", "\u{3000}")
+    assert url_encode_query("\u{e78d}\u{fe10}\u{e5e5}", "gb18030", true) == .Some("%A6%D9%A6%D9%26%2358853%3B")
+}
+
+/// Pages could hide text from a filter with escape sequences that do nothing.
+test "iso_2022_jp_escape_sequences_with_nothing_between_them_are_an_error" {
+    check_decode("iso-2022-jp", b"\x1b(B\x1b(Ba", "\u{fffd}a")
+    check_decode("iso-2022-jp", b"\x1b(Ba\x1b(Bb", "ab")
+    check_decode("iso-2022-jp", b"\x1b$Zx", "\u{fffd}$$Zx")
+    check_decode("iso-2022-jp", b"\x1b$B\x1b$", "\u{fffd}\u{fffd}")
+}
+
+test "replacement_is_one_error_for_any_input" {
+    check_decode("iso-2022-kr", b"", "")
+    check_decode("iso-2022-kr", b"<script>", "\u{fffd}")
+    assert label_name("hz-gb-2312") == .Some("replacement")
+}
+
+test "a_byte_order_mark_is_left_out_once_however_it_is_split" {
+    check_decode("utf-8", b"\xef\xbb\xbf\xef\xbb\xbfa", "\u{feff}a")
+    check_decode("utf-16le", b"\xff\xfea\x00", "a")
+    check_decode("utf-16be", b"\xfe\xff\x00a\xfe\xff", "a\u{feff}")
+    check_decode("utf-8", b"\xef\xbb", "\u{fffd}")
+    // gb18030 can write U+FEFF, and there it is text.
+    check_decode("gb18030", b"\x84\x31\x95\x33a", "\u{feff}a")
+}
+
+test "a_byte_order_mark_decides_the_encoding_of_a_response" {
+    assert decode_response(b"\xef\xbb\xbf\xc3\xa9", .Some("text/html; charset=gbk")) == "é"
+    assert decode_response(b"\xfe\xff\x00a", .None) == "a"
+    assert decode_non_html(b"\xff\xfea\x00", .Some("text/css; charset=gbk")) == "a"
+    // The name follows the mark, as `document.characterSet` does in browsers.
+    assert decode_response_with_name(b"\xef\xbb\xbfa", .Some("text/html; charset=gbk")) == ("a", "UTF-8")
+}
+
+test "a_decoder_starts_again_after_the_end_and_after_a_fatal_error" {
+    let decoder = Decoder.new(.Utf8, fatal: true)
+    assert decoder.decode(b"\xef\xbb\xbfa\xe4", true) == .Some("a")
+    assert decoder.decode(b"\xb8\xad", false) == .Some("中")
+    assert decoder.decode(b"\xef\xbb\xbfb", false) == .Some("b")
+    assert decoder.decode(b"\xe4", true) == .Some("")
+    assert decoder.decode(b"a", true) is .None
+    assert decoder.decode(b"\xef\xbb\xbfc", false) == .Some("c")
+    assert decoder.decode(b"\xe4", true) == .Some("")
+    assert decoder.decode([], false) is .None
+    assert decoder.decode([], false) == .Some("")
+}
+
+test "labels_ignore_case_and_ascii_white_space" {
+    assert label_name(" \t\r\n\u{c}UTF-8 \n") == .Some("utf-8")
+    assert label_name("Latin1") == .Some("windows-1252")
+    assert label_name("sHiFt_JiS") == .Some("shift_jis")
+    assert label_name("ISO-8859-8-I") == .Some("iso-8859-8-i")
+}
+
+test "unknown_labels_name_nothing" {
+    let unknown: [str; 9] = ["", " ", "utf", "utf-8x", "utf 8", "\u{b}utf-8", "\u{a0}utf-8", "\u{212a}oi8-r", "utf-7"]
+    for label in unknown {
+        assert label_name(label) is .None
+        assert decode_with_label(label, b"a", false, false) is .None
+        assert url_encode_query("a", label, false) is .None
+    }
+    assert label_name(std.text.repeat("x", 100000)) is .None
+}
+
+test "a_header_charset_keeps_the_quirks_of_the_original" {
+    assert detected([], .Some("text/html; CHARSET = gbk")) == "GBK"
+    assert detected([], .Some("text/html;charset='gbk'")) == "GBK"
+    assert detected([], .Some("text/html; charset=\u{a0}gbk\u{3000}")) == "GBK"
+    // The same value is read in two ways, and only the second one strips the quote.
+    assert detected([], .Some("text/html; charset= \"gbk\"")) == "UTF-8"
+    assert detected([], .Some("text/html; CHARSET= \"gbk\"")) == "GBK"
+    assert detected([], .Some("text/html; charset=; charset=big5")) == "Big5"
+    assert detected([], .Some("text/html; charset=nonsense; charset=big5")) == "UTF-8"
+    // UTF-16 in a `<meta>` cannot be true.
+    assert detected("<meta charset=utf-16>", .None) == "UTF-8"
+}
+
+test "a_query_percent_encodes_what_its_scheme_asks_for" {
+    assert url_encode_query("a b\"#<>'\u{7f}é", "utf-8", true) == .Some("a%20b%22%23%3C%3E%27%7F%C3%A9")
+    assert url_encode_query("'", "gbk", false) == .Some("'")
+    assert url_encode_query("é", "utf-16le", false) == .Some("%C3%A9")
+    assert url_encode_query("é", "iso-2022-kr", false) == .Some("%C3%A9")
+    // Each run of characters begins and ends in ASCII.
+    assert url_encode_query("日a日", "iso-2022-jp", false) == .Some("%1B%24%42%46%7C%1B%28%42a%1B%24%42%46%7C%1B%28%42")
+}
+
+/// Text of `size` bytes made of `piece` again and again.
+priv fn repeated(piece: [u8], size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size + piece.len())
+    while out.len() < size { out.push_bytes(piece) }
+    out
+}
+
+/// Megabytes, with an error every few bytes in some. Anything quadratic would not end.
+test "megabytes_decode_in_linear_time" {
+    let size: u64 = 3000000
+    let labels: [str; 9] = [
+        "utf-8", "utf-16le", "gb18030", "big5", "euc-jp", "iso-2022-jp", "shift_jis", "euc-kr", "windows-1252",
+    ]
+    for label in labels {
+        for piece in [b"\xff\xff", b"a\xe4", b"\x81\x30", b"\x1b("] {
+            let text = decode_with_label(label, repeated(piece, size), false, false) ?? ""
+            assert text.len() >= size / 2
+        }
+    }
+    // A stream of small chunks, each of which cuts a character.
+    let decoder = Decoder.new(.Utf8, fatal: true)
+    let bytes = repeated("中文", size)
+    let length: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1000, bytes.len())
+        length += (decoder.decode(bytes.view_range(at, end), true) ?? "").len()
+        at = end
+    }
+    assert length == bytes.len()
+    let query = std.text.repeat("中", 200000)
+    assert (url_encode_query(query, "gb18030", true) ?? "").len() == 1200000
+}

@@ -1,0 +1,263 @@
+/// Tests of headers, response heads and body framing, on bytes alone.
+namespace wire
+
+/// Reads `raw` as the answer to a `method` request, `step` bytes at a time. Returns the head, the body, and
+/// how many bytes belong to the response.
+priv fn read_message(raw: [u8], method: str, step: u64) -> (Head, Vec<u8>, u64) fails { Error } {
+    let r = new_head_reader()
+    let found: Option<Head> = .None
+    let at: u64 = 0
+    while found is .None {
+        if at == raw.len() { fail protocol("no head") }
+        let end = std.num.min(at + step, raw.len())
+        let (used, head) = read_head(mut r, raw[at..end])?
+        at += used
+        found = head
+    }
+    let .Some(head) = found else { fail protocol("no head") }
+    let f = new_framer(framing_of(head, method)?)
+    let body: Vec<u8> = []
+    while !f.done && at < raw.len() {
+        let end = std.num.min(at + step, raw.len())
+        let p = next_piece(mut f, raw[at..end])?
+        body.push_bytes(raw[at + p.from..at + p.from + p.len])
+        at += p.used
+    }
+    if !f.done { end_framing(mut f)? }
+    (head, body, at)
+}
+
+priv fn head_of(raw: str) -> Head fails { Error } {
+    let (head, _, _) = read_message(std.bytes.of_str(raw), "HEAD", 10_000)?
+    head
+}
+
+priv fn text_of(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+test "a response reads the same however its bytes are split" {
+    let raw = std.bytes.of_str("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n\r\nHTTP/1.1 200 All right\r\nSet-Cookie: a=1\r\nX-Folded: one\r\n  two \r\n\tthree\r\nset-cookie:b=2\t\r\nEmpty:\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n5;name=\"v\"\r\nhello\r\n00c \r\n, wide world\r\n0\r\nChecksum: x\r\nMore: y\r\n\r\nNEXT")
+    for step in 1..raw.len() + 1 {
+        let (head, body, used) = read_message(raw, "GET", step)?
+        assert head.status == 200 && !head.old
+        assert text_of(body) == "hello, wide world"
+        assert text_of(raw.view_of()[used..]) == "NEXT"
+        assert !head.headers.contains("link")
+        assert head.headers.get("x-folded") == .Some("one two three")
+        assert head.headers.get("EMPTY") == .Some("")
+        let lines = ""
+        head.headers.for_each { name, value => lines.push("$name=${text_of(value)};") }
+        assert lines == "Set-Cookie=a=1;X-Folded=one two three;set-cookie=b=2;Empty=;Transfer-Encoding=gzip, Chunked;"
+    }
+}
+
+test "bare line feeds, a missing reason and bytes outside ASCII are accepted" {
+    let head = head_of("HTTP/1.1 200\nA: 1\nB: caf\u{e9}\n\n")?
+    assert head.status == 200 && head.headers.get("a") == .Some("1")
+    assert head.headers.get("b") is .None
+    assert text_of(head.headers.values("b")[0]) == "caf\u{e9}"
+    assert head_of("HTTP/1.0 999 \r\n\r\n")?.old
+}
+
+test "a head that is not HTTP/1 is refused" {
+    let wrong = [
+        "HTTP/2 200 OK\r\n\r\n", "SSH-2.0-OpenSSH_9.9\r\n", "HTTP/1.2 200 OK\r\n\r\n", "http/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1  200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 099 OK\r\n\r\n",
+        "HTTP/1.1 200 O\0K\r\n\r\n", "HTTP/1.1 200 OK\r\nNo colon\r\n\r\n", "HTTP/1.1 200 OK\r\nBad name: x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nName : x\r\n\r\n", "HTTP/1.1 200 OK\r\n: x\r\n\r\n", "HTTP/1.1 200 OK\r\n folded: x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nA: x\0y\r\n\r\n", "HTTP/1.1 200 OK\r\nA: x\ry\r\n\r\n", "HTTP/1.1 200 OK\r\nA: x\r\n \u{7f}\r\n\r\n",
+        "\u{16}\u{3}\u{1}\0\u{1}",
+    ]
+    for raw in wrong {
+        for step in [1u64, 1000] {
+            assert (try read_message(std.bytes.of_str(raw), "HEAD", step)) is .Err(e) && e.kind is .Protocol
+        }
+    }
+}
+
+test "a server that does not speak HTTP fails at its first wrong byte" {
+    let r = new_head_reader()
+    assert (try read_head(mut r, b"HTT")) is .Ok((3, .None))
+    assert (try read_head(mut r, b"X")) is .Err(e) && e.message == "the server does not speak HTTP/1"
+}
+
+test "a head has a limit on its fields and on its bytes" {
+    let raw = "HTTP/1.1 200 OK\r\n"
+    for i in 0..500 { raw.push("a$i: b\r\n") }
+    assert head_of("$raw\r\n")?.headers.len() == 500
+    assert (try head_of("${raw}one: more\r\n\r\n")) is .Err(e) && e.message == "the response has too many headers"
+    let long = "HTTP/1.1 200 OK\r\nA: "
+    for _ in 0u64..262_144 - 21 { long.push("x") }
+    let r = new_head_reader()
+    assert (try read_head(mut r, std.bytes.of_str(long))) is .Ok((262_143, .None))
+    assert (try read_head(mut r, b"yyy")) is .Err(e) && e.message == "the response headers are too long"
+    // Endless interim responses count as one head each, so the deadline is what ends them.
+    let again = new_head_reader()
+    let interim = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
+    for _ in 0..20_000 { assert (try read_head(mut again, interim)) is .Ok((25, .None)) }
+}
+
+test "a head of many small pieces takes linear time" {
+    let r = new_head_reader()
+    assert (try read_head(mut r, b"HTTP/1.1 200 OK\r\nA: ")) is .Ok(_)
+    for _ in 0..200_000 { assert (try read_head(mut r, b"x")) is .Ok((1, .None)) }
+}
+
+test "statuses and methods that have no body" {
+    for status in ["101", "204", "304"] {
+        let raw = std.bytes.of_str("HTTP/1.1 $status X\r\nContent-Length: 5\r\n\r\nhello")
+        let (_, body, used) = read_message(raw, "GET", 1000)?
+        assert body.is_empty() && used == raw.len() - 5
+    }
+    let raw = std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let (_, body, used) = read_message(raw, "HEAD", 1000)?
+    assert body.is_empty() && used == raw.len()
+}
+
+test "a length frames a body only when all agree" {
+    let good = ["Content-Length: 5", "Content-Length: 5, 5", "Content-Length: 005\r\ncontent-length: 5"]
+    for line in good {
+        let (_, body, used) = read_message(std.bytes.of_str("HTTP/1.1 200 X\r\n$line\r\n\r\nhelloREST"), "GET", 3)?
+        assert text_of(body) == "hello" && used == 16 + line.len() + 4 + 5
+    }
+    let bad = [
+        "Content-Length: 5, 6", "Content-Length: 5\r\nContent-Length: 6", "Content-Length: -5", "Content-Length: +5",
+        "Content-Length: 0x5", "Content-Length: ", "Content-Length: 5,", "Content-Length: 5 5",
+        "Content-Length: 18446744073709551616", "Content-Length: 5\r\nContent-Length: caf\u{e9}",
+    ]
+    for line in bad {
+        let raw = std.bytes.of_str("HTTP/1.1 200 X\r\n$line\r\n\r\nhello")
+        assert (try read_message(raw, "GET", 1000)) is .Err(e) && e.kind is .Protocol
+    }
+}
+
+test "chunks win over a length, and other transfer codings end with the connection" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n")
+    let (_, body, used) = read_message(raw, "GET", 1000)?
+    assert text_of(body) == "a" && used == raw.len()
+    let other = std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: chunked, gzip\r\n\r\n1\r\na")
+    let (_, all, _) = read_message(other, "GET", 1000)?
+    assert text_of(all) == "1\r\na"
+    let old = std.bytes.of_str("HTTP/1.0 200 X\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert (try read_message(old, "GET", 1000)) is .Err(e) && e.kind is .Protocol
+}
+
+test "malformed chunks are refused" {
+    let bad = [
+        "\r\n", "x\r\n", "-1\r\n", " 1\r\na\r\n", "1\na\r\n0\r\n\r\n", "1 2\r\n", "1\r\nab\r\n", "1\r\na\n0\r\n\r\n",
+        "10000000000000000\r\n", "1;a\nb\r\na\r\n", "1\rX", "0\r\n\rX", "0\r\nno colon\r\n\r\n", "0\r\nbad name: x\r\n\r\n",
+        "0\r\na: \0\r\n\r\n", "0\r\na: b\rX",
+    ]
+    for chunks in bad {
+        for step in [1u64, 1000] {
+            let raw = std.bytes.of_str("HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n$chunks")
+            assert (try read_message(raw, "GET", step)) is .Err(e) && e.kind is .Protocol
+        }
+    }
+}
+
+test "chunk extensions and trailers have limits for the whole body" {
+    let f = new_framer(.Chunked)
+    let problem = ""
+    for _ in 0..1000 {
+        if (try pieces_of(mut f, b"1;an-extension-of-some-length\r\na\r\n")) is .Err(e) { problem = e.message.clone(); break }
+    }
+    assert problem == "the chunk extensions are too long"
+    let fields = new_framer(.Chunked)
+    assert (try pieces_of(mut fields, b"0\r\n")) is .Ok(_)
+    for _ in 0..100 { assert (try pieces_of(mut fields, b"a: b\r\n")) is .Ok(_) }
+    assert (try pieces_of(mut fields, b"a: b\r\n")) is .Err(e) && e.message == "there are too many trailers"
+    let long = new_framer(.Chunked)
+    assert (try pieces_of(mut long, b"0\r\na: ")) is .Ok(_)
+    assert (try pieces_of(mut long, Vec.zeroed_u8(20_000))) is .Err(e) && e.message == "the trailers are too long"
+}
+
+priv fn pieces_of(mut f: Framer, data: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < data.len() && !f.done { at += next_piece(mut f, data[at..])?.used }
+}
+
+test "a connection that ends early breaks a framed body, and ends one that has no length" {
+    for headers in ["Content-Length: 6", "Transfer-Encoding: chunked"] {
+        let raw = std.bytes.of_str("HTTP/1.1 200 X\r\n$headers\r\n\r\n3\r\nab")
+        assert (try read_message(raw, "GET", 1000)) is .Err(e) && e.message == "the connection closed before the whole body came"
+    }
+    let (_, body, _) = read_message(b"HTTP/1.1 200 X\r\n\r\nto the end", "GET", 4)?
+    assert text_of(body) == "to the end"
+}
+
+test "the server says whether a connection lives on" {
+    let cases = [
+        ("HTTP/1.1 200 X\r\n\r\n", true), ("HTTP/1.1 200 X\r\nConnection: close\r\n\r\n", false),
+        ("HTTP/1.1 200 X\r\nConnection: Keep-Alive, Close\r\n\r\n", false), ("HTTP/1.0 200 X\r\n\r\n", false),
+        ("HTTP/1.0 200 X\r\nConnection: Keep-Alive\r\n\r\n", true),
+        ("HTTP/1.0 200 X\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", false),
+    ]
+    for (raw, want) in cases { assert keeps_alive(head_of(raw)?) == want }
+}
+
+test "headers keep their order and spelling, and ignore case in lookups" {
+    let h = Headers.new()
+    h.append("X-One", "1")?
+    h.append("x-two", "2")?
+    h.append("X-ONE", "3")?
+    assert h.len() == 3 && h.values("x-one").len() == 2 && h.get("x-one") == .Some("1")
+    h.insert("x-one", "4")?
+    assert h.len() == 2 && h.values("X-One").len() == 1 && h.get("X-One") == .Some("4")
+    h.insert("New", "5")?
+    h.remove("X-TWO")
+    assert !h.contains("x-two") && h.len() == 2
+    let order = ""
+    h.for_each { name, _ => order.push("$name ") }
+    assert order == "x-one New "
+}
+
+test "a header that could start a line of its own is refused" {
+    let h = Headers.new()
+    for name in ["", "a b", "a:", "a\r\nb", "caf\u{e9}", "a\0"] {
+        assert (try h.append(name, "x")) is .Err(e) && e == .Name
+        assert (try h.insert(name, "x")) is .Err(e) && e == .Name
+    }
+    for value in ["a\r\nb: c", "a\n", "a\r", "a\0", "caf\u{e9}", "\u{7f}"] {
+        assert (try h.append("a", value)) is .Err(e) && e == .Value
+        assert (try h.insert("a", value)) is .Err(e) && e == .Value
+    }
+    assert h.len() == 0
+}
+
+test "no response traps, however its bytes are garbled" (seed: u64) {
+    provide { std.sys.Clock.Live } {
+        let good: Vec<str> = [
+            "HTTP/1.1 200 OK\r\nA: b\r\n c\r\nContent-Encoding: gzip, br\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\nT: u\r\n\r\n",
+            "HTTP/1.1 100 Go\r\n\r\nHTTP/1.0 503 No\r\nRetry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\nConnection: a, keep-alive\r\nContent-Length: 5, 5\r\n\r\nhello",
+        ]
+        let words = ["\r\n", "\r", "\n", ":", ",", ";", " ", "\t", "\0", "\u{ff}", "ffffffffffffffff", "18446744073709551615", "-1", "0", "chunked", "HTTP/1.1 "]
+        let dice: u64 = seed * 7919 + 1
+        for _ in 0..4000 {
+            let raw = std.bytes.of_str(good[dice % 2])
+            for _ in 0..dice / 3 % 4 + 1 {
+                // The constants of a well-known generator. Any scramble would do.
+                dice = (dice * 1_103_515_245 + 12_345) % 2_147_483_648
+                let at = dice / 7 % raw.len()
+                let tail = raw.view_of()[at..].to_vec()
+                raw.truncate(at)
+                if dice % 3 != 0 { raw.push_str(words[dice / 11 % 16]) }
+                raw.push_bytes(tail.view_of()[std.num.min(dice / 13 % 3, tail.len())..])
+            }
+            let step = dice / 17 % 40 + 1
+            match try read_message(raw, "GET", step) {
+                .Ok((head, body, used)) => {
+                    assert body.len() <= raw.len() && used <= raw.len()
+                    if (try coding_of(head.headers)) is .Err(e) { assert e.kind is .Decode }
+                    assert retry_after(head.headers) is .None | .Some(_)
+                    // However the bytes are split, they mean the same.
+                    let (_, again, end) = read_message(raw, "GET", 1)?
+                    assert again == body && end == used
+                }
+                .Err(e) => {
+                    assert e.kind is .Protocol
+                    assert (try read_message(raw, "GET", 1)) is .Err(_)
+                }
+            }
+        }
+    }
+}

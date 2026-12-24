@@ -1,0 +1,262 @@
+/// The states after `<!`: comments, doctypes and CDATA sections.
+namespace html
+
+/// `<!--`, `<!DOCTYPE` or, in foreign content, `<![CDATA[`. Anything else is a bogus comment.
+priv fn markup_declaration(mut tk: Tokenizer, b: Builder) -> bool {
+    let .Some(is_comment) = goes_on_with(tk, "--") else { return false }
+    if is_comment {
+        tk.at += 2
+        return go(mut tk, .CommentStart)
+    }
+    let .Some(is_doctype) = goes_on_with(tk, "doctype") else { return false }
+    if is_doctype {
+        tk.at += 7
+        tk.doctype = Doctype {}
+        return go(mut tk, .BeforeDoctypeName)
+    }
+    if is_in_foreign_content(b) {
+        let .Some(is_cdata) = goes_on_with(tk, "[CDATA[") else { return false }
+        if is_cdata && std.text.matches_at(tk.input, tk.at, "[CDATA[") {
+            tk.at += 7
+            return go(mut tk, .Cdata)
+        }
+    }
+    go(mut tk, .BogusComment)
+}
+
+priv fn emit_comment(mut tk: Tokenizer, mut b: Builder) {
+    on_comment(mut b, std.mem.take(mut tk.comment))
+    tk.state = .Data
+}
+
+/// Ends the comment at the `>` just read.
+priv fn end_comment(mut tk: Tokenizer, mut b: Builder) -> bool {
+    emit_comment(mut tk, mut b)
+    true
+}
+
+/// Reads comment data up to a byte in `stop`, and that byte. NUL and line breaks are data. Returns
+/// `false` when the input ran out first.
+priv fn comment_data(mut tk: Tokenizer, stop: u16) -> bool {
+    loop {
+        let run = take_run(mut tk, stop)
+        let text: view str = tk.input[run.0..run.1]
+        tk.comment.push(text)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => tk.comment.push(REPLACEMENT)
+            '\n' => tk.comment.push("\n")
+            _ => return true
+        }
+    }
+}
+
+priv fn bogus_comment(mut tk: Tokenizer, mut b: Builder) -> bool {
+    comment_data(mut tk, IN_BOGUS) && end_comment(mut tk, mut b)
+}
+
+priv fn comment_start(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    match c {
+        '-' => go(mut tk, .CommentStartDash)
+        '>' => end_comment(mut tk, mut b)
+        _ => reconsume(mut tk, .Comment)
+    }
+}
+
+priv fn comment_start_dash(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    match c {
+        '-' => go(mut tk, .CommentEnd)
+        '>' => end_comment(mut tk, mut b)
+        _ => {
+            tk.comment.push("-")
+            reconsume(mut tk, .Comment)
+        }
+    }
+}
+
+priv fn comment(mut tk: Tokenizer) -> bool {
+    comment_data(mut tk, IN_COMMENT) && go(mut tk, .CommentEndDash)
+}
+
+priv fn comment_end_dash(mut tk: Tokenizer) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if c == '-' { return go(mut tk, .CommentEnd) }
+    tk.comment.push("-")
+    reconsume(mut tk, .Comment)
+}
+
+priv fn comment_end(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '>' => return end_comment(mut tk, mut b)
+            '!' => return go(mut tk, .CommentEndBang)
+            '-' => tk.comment.push("-")
+            _ => {
+                tk.comment.push("--")
+                return reconsume(mut tk, .Comment)
+            }
+        }
+    }
+}
+
+priv fn comment_end_bang(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if c == '>' { return end_comment(mut tk, mut b) }
+    tk.comment.push("--!")
+    if c == '-' { go(mut tk, .CommentEndDash) } else { reconsume(mut tk, .Comment) }
+}
+
+priv fn emit_doctype(mut tk: Tokenizer, mut b: Builder) {
+    on_doctype(mut b, std.mem.replace(mut tk.doctype, Doctype {}))
+    tk.state = .Data
+}
+
+/// Ends the doctype at the `>` just read.
+priv fn end_doctype(mut tk: Tokenizer, mut b: Builder, force_quirks: bool) -> bool {
+    if force_quirks { tk.doctype.force_quirks = true }
+    emit_doctype(mut tk, mut b)
+    true
+}
+
+/// Skips the rest of a doctype that makes no sense, with the byte just read.
+priv fn skip_doctype(mut tk: Tokenizer) -> bool {
+    tk.doctype.force_quirks = true
+    reconsume(mut tk, .BogusDoctype)
+}
+
+/// The next byte that is not white space.
+priv fn take_after_space(mut tk: Tokenizer) -> Option<u8> {
+    loop {
+        let .Some(c) = take(mut tk) else { return .None }
+        if !is_space(c) { return .Some(c) }
+    }
+}
+
+priv fn before_doctype_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take_after_space(mut tk) else { return false }
+    if c == '>' { end_doctype(mut tk, mut b, true) } else { reconsume(mut tk, .DoctypeName) }
+}
+
+priv fn doctype_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let run = take_run(mut tk, IN_DOCTYPE_NAME)
+        let name: view str = tk.input[run.0..run.1]
+        tk.doctype.name.push(name)
+        let .Some(c) = take(mut tk) else { return false }
+        if is_space(c) { return go(mut tk, .AfterDoctypeName) }
+        match c {
+            '>' => return end_doctype(mut tk, mut b, false)
+            '\0' => tk.doctype.name.push(REPLACEMENT)
+            _ => push_letter(mut tk.doctype.name, std.text.ascii_lower(c))
+        }
+    }
+}
+
+priv fn after_doctype_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take_after_space(mut tk) else { return false }
+    if c == '>' { return end_doctype(mut tk, mut b, false) }
+    tk.at -= 1
+    let .Some(is_public) = goes_on_with(tk, "public") else { return false }
+    let .Some(is_system) = goes_on_with(tk, "system") else { return false }
+    if !is_public && !is_system {
+        tk.at += 1
+        return skip_doctype(mut tk)
+    }
+    tk.at += 6
+    go(mut tk, .BeforeDoctypeId(if is_public { .Public } else { .System }))
+}
+
+priv fn before_doctype_id(mut tk: Tokenizer, mut b: Builder, id: IdKind) -> bool {
+    let .Some(c) = take_after_space(mut tk) else { return false }
+    match c {
+        '"' => start_doctype_id(mut tk, id, .Double)
+        '\'' => start_doctype_id(mut tk, id, .Single)
+        '>' => end_doctype(mut tk, mut b, true)
+        _ => skip_doctype(mut tk)
+    }
+}
+
+priv fn start_doctype_id(mut tk: Tokenizer, id: IdKind, quote: Quote) -> bool {
+    if id is .System { tk.doctype.has_system_id = true }
+    go(mut tk, .DoctypeId { id, quote })
+}
+
+priv fn push_doctype_id(mut d: Doctype, id: IdKind, text: str) {
+    match id {
+        .Public => d.public_id.push(text)
+        .System => d.system_id.push(text)
+    }
+}
+
+priv fn doctype_id(mut tk: Tokenizer, mut b: Builder, id: IdKind, quote: Quote) -> bool {
+    let stop = if quote is .Double { IN_DOUBLE_QUOTED_ID } else { IN_SINGLE_QUOTED_ID }
+    loop {
+        let run = take_run(mut tk, stop)
+        let text: view str = tk.input[run.0..run.1]
+        push_doctype_id(mut tk.doctype, id, text)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => push_doctype_id(mut tk.doctype, id, REPLACEMENT)
+            '\n' => push_doctype_id(mut tk.doctype, id, "\n")
+            '>' => return end_doctype(mut tk, mut b, true)
+            _ => return go(mut tk, .AfterDoctypeId(id))
+        }
+    }
+}
+
+/// After the public identifier a system one may follow. After the system identifier nothing may, but
+/// what does follow is skipped without forcing quirks mode.
+priv fn after_doctype_id(mut tk: Tokenizer, mut b: Builder, id: IdKind) -> bool {
+    let .Some(c) = take_after_space(mut tk) else { return false }
+    if c == '>' { return end_doctype(mut tk, mut b, false) }
+    if id is .System { return reconsume(mut tk, .BogusDoctype) }
+    match c {
+        '"' => start_doctype_id(mut tk, .System, .Double)
+        '\'' => start_doctype_id(mut tk, .System, .Single)
+        _ => skip_doctype(mut tk)
+    }
+}
+
+priv fn bogus_doctype(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let _ = take_run(mut tk, IN_BOGUS)
+        let .Some(c) = take(mut tk) else { return false }
+        if c == '>' { return end_doctype(mut tk, mut b, false) }
+    }
+}
+
+priv fn cdata(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        send_run(mut tk, mut b, IN_CDATA)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            ']' => return go(mut tk, .CdataBracket)
+            '\0' => on_null(mut b)
+            _ => on_text(mut b, "\n")
+        }
+    }
+}
+
+priv fn cdata_bracket(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if c == ']' { return go(mut tk, .CdataEnd) }
+    on_text(mut b, "]")
+    reconsume(mut tk, .Cdata)
+}
+
+priv fn cdata_end(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            ']' => on_text(mut b, "]")
+            '>' => return go(mut tk, .Data)
+            _ => {
+                on_text(mut b, "]]")
+                return reconsume(mut tk, .Cdata)
+            }
+        }
+    }
+}

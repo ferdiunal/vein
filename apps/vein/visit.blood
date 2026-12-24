@@ -1,0 +1,159 @@
+/// Opening a page: redirects, cookies between them, and what may not be opened at all.
+namespace vein
+
+/// The machine's resolver, without the addresses that a public page must not reach.
+priv layer Guarded: wire.Resolver needs { wire.Native, std.sys.Poll, std.sys.Clock } {
+    fn resolve(host: str, mut waiter: wire.Waiter) -> Vec<std.sys.IpAddr> fails { wire.Unresolved } {
+        let found = wire.lookup(host, mut waiter)?
+        for ip in found {
+            if ssrf.is_forbidden_ip(ip) { fail wire.Unresolved { blocked: true, message: private_message(host) } }
+        }
+        found
+    }
+}
+
+priv fn private_message(host: str) -> str { "$host is on a private network. --allow-private-network allows that" }
+
+pub struct Page {
+    pub url: std.url.Url
+    pub status: u16
+    pub content_type: Option<str>
+    pub body: Vec<u8> = []
+    /// Why the body is not complete.
+    pub broken: Option<str> = .None
+}
+
+/// Why there is no page.
+pub struct VisitError { pub message: str }
+
+/// Browsers follow this many redirects.
+priv const MAX_REDIRECTS: u64 = 20
+/// RFC 9309 asks for at least 500 KiB.
+priv const MAX_ROBOTS: u64 = 524_288
+priv const MAX_ROBOTS_REDIRECTS: u64 = 5
+
+priv struct Visit {
+    options: Options
+    /// When the time for everything is over.
+    deadline: u64
+    jar: net.CookieJar
+    robots: net.RobotsCache
+}
+
+/// Fetches the page at `o.url`, wherever its redirects lead.
+pub fn visit(o: Options) -> Page
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { VisitError, std.sys.IoError } {
+    let v = Visit {
+        options: o.clone()
+        deadline: std.sys.Clock.now() + o.timeout_s * 1_000_000_000
+        jar: net.CookieJar.new()?
+        robots: net.RobotsCache.new()?
+    }
+    let first = try std.url.parse(o.url)
+    let .Ok(url) = first else { fail VisitError { message: "this is not a URL: ${o.url}" } }
+    let proxy: Option<wire.Proxy> = match o.proxy {
+        .Some(text) => {
+            let parsed = try wire.Proxy.parse(text)
+            match parsed { .Ok(p) => .Some(p.clone()), .Err(e) => fail VisitError { message: "--proxy: ${e.reason}" } }
+        }
+        .None => .None
+    }
+    let opened = try wire.Client.open(wire.Config { proxy })
+    match move opened {
+        .Err(e) => fail VisitError { message: e.message }
+        .Ok(client) => {
+            defer wire.Client.close(move client)
+            follow(client, mut v, url, MAX_REDIRECTS, true)?
+        }
+    }
+}
+
+/// Fetches `start` and follows up to `limit` redirects. `robots.txt` itself is not a `page`.
+priv fn follow(client: wire.Client, mut v: Visit, start: std.url.Url, limit: u64, is_page: bool) -> Page
+    needs { wire.Services, wire.Resolver, std.sys.Stdio }
+    fails { VisitError } {
+    let url = start.clone()
+    let count: u64 = 0
+    loop {
+        if url.scheme != "http" && url.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${url.scheme}" } }
+        refuse_private_host(v.options, url)?
+        if is_page && v.options.obey_robots { obey_robots(client, mut v, url)? }
+        let (page, target) = load(client, mut v, url, if is_page { 104_857_600 } else { MAX_ROBOTS })?
+        if v.options.verbose { std.sys.Stdio.eprintln("vein: ${page.status} ${url.text}") }
+        let .Some(location) = target else { return page }
+        if count == limit { fail VisitError { message: "more than $limit redirects" } }
+        count += 1
+        let next = try url.resolve(location)
+        let .Ok(to) = next else { fail VisitError { message: "a redirect to something that is not a URL: $location" } }
+        url = to.clone()
+    }
+}
+
+/// One request. The second part is where a redirect points to.
+priv fn load(client: wire.Client, mut v: Visit, url: std.url.Url, max_body: u64) -> (Page, Option<str>)
+    needs { wire.Services, wire.Resolver }
+    fails { VisitError } {
+    let request = wire.Request.new("GET", url)
+    let now = std.sys.Clock.now()
+    if now >= v.deadline { fail VisitError { message: "no answer within ${v.options.timeout_s} seconds" } }
+    request.timeout = .Some(std.time.Duration { ns: (v.deadline - now).to_i64() })
+    request.max_body = max_body
+    let cookies = v.jar.get_cookie_header(url)
+    let added = try {
+        request.headers.insert("User-Agent", v.options.user_agent)?
+        request.headers.insert("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
+        request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
+        if cookies != "" { request.headers.insert("Cookie", cookies)? }
+        for (name, value) in v.options.headers { request.headers.insert(name, value)? }
+    }
+    if added is .Err(_) { fail VisitError { message: "a header has a character that cannot be sent" } }
+    let sent = try client.send(request)
+    match move sent {
+        .Err(e) => fail VisitError { message: "${url.host}: ${e.message}" }
+        .Ok(answer) => {
+            defer wire.Response.close(move answer)
+            for value in answer.headers.values("set-cookie") { v.jar.set_cookie(std.text.from_utf8_lossy(value), url) }
+            let page = Page { url: url.clone(), status: answer.status, content_type: answer.headers.get("content-type") }
+            let is_redirect = match answer.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
+            if is_redirect && answer.headers.get("location") is .Some(to) { return (page, .Some(to)) }
+            if (try answer.read_all(mut page.body)) is .Err(e) { page.broken = .Some(e.message.clone()) }
+            (page, .None)
+        }
+    }
+}
+
+/// A host that is an address needs no lookup, and with a proxy nothing is looked up here at all.
+priv fn refuse_private_host(o: Options, url: std.url.Url) fails { VisitError } {
+    if o.allow_private { return }
+    let host = url.host
+    let bare: view str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host[..host.len()] }
+    let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare)
+    let is_private = match address { .Some(ip) => ssrf.is_forbidden_ip(ip), .None => is_localhost(bare) }
+    if is_private { fail VisitError { message: private_message(url.host) } }
+}
+
+priv fn is_localhost(host: str) -> bool {
+    let name: view str = if host.ends_with(".") { host[..host.len() - 1] } else { host[..host.len()] }
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// RFC 9309 2.3.1: no `robots.txt` allows everything, and a server that cannot answer allows nothing.
+priv fn obey_robots(client: wire.Client, mut v: Visit, url: std.url.Url)
+    needs { wire.Services, wire.Resolver, std.sys.Stdio }
+    fails { VisitError } {
+    let origin = "${url.scheme}://${url.host}:${url.port ?? 0}"
+    if !v.robots.contains(origin) {
+        let file = try url.resolve("/robots.txt")
+        let .Ok(address) = file else { fail VisitError { message: "this is not a URL: ${url.text}" } }
+        let rules: str = match try follow(client, mut v, address, MAX_ROBOTS_REDIRECTS, false) {
+            .Ok(p) => if p.status >= 200 && p.status < 300 { std.text.from_utf8_lossy(p.body) } else if p.status >= 500 { ALLOW_NOTHING } else { "" }
+            .Err(_) => ALLOW_NOTHING
+        }
+        v.robots.parse_and_store(origin, rules, v.options.user_agent)
+    }
+    let path: str = if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
+    if !v.robots.is_allowed(origin, path) { fail VisitError { message: "robots.txt of ${url.host} does not allow this page" } }
+}
+
+priv const ALLOW_NOTHING: str = "User-agent: *\nDisallow: /\n"

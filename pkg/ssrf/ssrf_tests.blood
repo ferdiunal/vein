@@ -1,0 +1,62 @@
+/// Each forbidden range, on both edges.
+namespace ssrf
+
+priv fn check_all(ips: Vec<str>, forbidden: bool) needs { std.test.Asserts } fails { std.Malformed } {
+    for ip in ips {
+        std.test.assert_eq("forbidden $ip", is_forbidden_ip(std.sys.IpAddr.parse(ip)?), forbidden)
+    }
+}
+
+test "IPv4 ranges are forbidden from their first address to their last" {
+    check_all([
+        "0.0.0.0", "0.255.255.255", "10.0.0.0", "10.255.255.255", "127.0.0.1", "127.255.255.255",
+        "169.254.0.0", "169.254.169.254", "169.254.255.255", "172.16.0.0", "172.31.255.255",
+        "192.168.0.0", "192.168.255.255", "192.0.2.1", "198.51.100.1", "203.0.113.1",
+        "100.64.0.0", "100.100.100.200", "100.127.255.255", "198.18.0.0", "198.19.255.255",
+        "192.88.99.1", "192.0.0.0", "192.0.0.8", "192.0.0.11", "224.0.0.1", "239.255.255.255",
+        "240.0.0.0", "255.255.255.255",
+    ], true)?
+}
+
+test "IPv4 neighbours of each forbidden range stay reachable" {
+    check_all([
+        "1.0.0.0", "9.255.255.255", "11.0.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255",
+        "169.255.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0",
+        "192.0.1.255", "192.0.3.0", "198.51.99.255", "198.51.101.0", "203.0.112.255", "203.0.114.0",
+        "100.63.255.255", "100.128.0.0", "198.17.255.255", "198.20.0.0", "192.88.98.255",
+        "192.88.100.0", "192.0.0.9", "192.0.0.10", "223.255.255.255", "8.8.8.8", "93.184.216.34",
+    ], false)?
+}
+
+test "IPv6 special ranges are forbidden" {
+    check_all([
+        "::", "::1", "fc00::1", "fdff::1", "fe80::1", "febf::1", "ff02::1", "100::1",
+        "64:ff9b:1::1", "2001:db8::1", "3fff::1", "3fff:fff::1",
+    ], true)?
+    check_all([
+        "2606:4700:4700::1111", "2001:4860:4860::8888", "fbff::1", "fec0::1", "100:0:0:1::1",
+        "64:ff9b:2::1", "2001:db9::1", "3fff:1000::1",
+    ], false)?
+}
+
+test "an IPv6 address that embeds a forbidden IPv4 address is forbidden" {
+    check_all([
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::10.0.0.1", "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe", "2002:7f00:1::1", "2002:c0a8:1::1",
+        // Teredo: a private server, then an inverted private client (10.0.0.1).
+        "2001:0:a00:1::f7f7:f7f7", "2001:0:808:808::f5ff:fffe",
+    ], true)?
+    check_all([
+        "::ffff:8.8.8.8", "::8.8.8.8", "64:ff9b::808:808", "2002:808:808::1",
+        "2001:0:808:808::f7f7:f7f7",
+    ], false)?
+}
+
+test "the opt-in accepts the documented spellings and nothing else" {
+    for v in ["1", "true", "yes", "on", " TRUE ", "On\n"] { assert is_opt_in(v) }
+    for v in ["", "0", "false", "no", "off", "2", "truee"] { assert !is_opt_in(v) }
+}
+
+test "an unset variable keeps the restriction" {
+    provide { std.sys.Env.Test } { assert !env_allows_private_network() }
+}

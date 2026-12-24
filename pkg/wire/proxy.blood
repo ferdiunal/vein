@@ -1,0 +1,211 @@
+/// Proxies, and how each is asked for a way to the target.
+///
+/// Who looks up the target's name depends on the scheme. For `socks4` and `socks5` it happens here, through
+/// the [[Resolver]]. `http`, `https`, `socks4a` and `socks5h` leave it to the proxy.
+namespace wire
+
+@derive(Copy, Eq, Show)
+pub enum ProxyScheme { Http, Https, Socks4, Socks4a, Socks5, Socks5h }
+
+pub struct Proxy {
+    pub scheme: ProxyScheme
+    /// Without brackets.
+    pub host: str
+    pub port: u16
+    /// User and password. SOCKS4 has a place for the user only, so there the password is not sent.
+    priv login: Option<(Vec<u8>, Vec<u8>)>
+}
+
+/// The reason never repeats the setting, which may hold a password.
+@derive(Show)
+pub struct InvalidProxy { pub reason: str }
+
+/// Reads a setting like `socks5h://user:password@host:1080`. Without a scheme it means `http`. The usual
+/// port for SOCKS is 1080.
+pub fn Proxy.parse(setting: str) -> Proxy fails { InvalidProxy } {
+    let text = setting.trim()
+    let parsed: Option<std.url.Url> = try std.url.parse(text)
+    // `proxy.example:8080` is a URL too, with `proxy.example` as its scheme.
+    let known = match parsed { .Some(u) => scheme_named(u.scheme) is .Some(_), .None => false }
+    if !known && !text.contains("://") { parsed = try std.url.parse("http://$text") }
+    let .Some(url) = parsed else { fail InvalidProxy { reason: "expected a proxy host and an optional port" } }
+    let .Some(scheme) = scheme_named(url.scheme) else { fail InvalidProxy { reason: "expected an http, https or socks proxy" } }
+    if url.host.is_empty() || !is_plain(url.host, "/?#@\\") { fail InvalidProxy { reason: "the proxy has no usable host" } }
+    let usual: u16 = match scheme { .Http => 80, .Https => 443, _ => 1080 }
+    let login: Option<(Vec<u8>, Vec<u8>)> = .None
+    if !url.userinfo.is_empty() {
+        let user = percent_decode(url.username())
+        let password = percent_decode(url.password())
+        if !fits(scheme, user, password) { fail InvalidProxy { reason: "the proxy scheme cannot carry this login" } }
+        login = .Some((user, password))
+    }
+    Proxy { scheme, host: bare_host(url.host), port: url.port ?? usual, login }
+}
+
+priv fn scheme_named(name: str) -> Option<ProxyScheme> {
+    match name {
+        "http" => .Some(.Http)
+        "https" => .Some(.Https)
+        "socks4" => .Some(.Socks4)
+        "socks4a" => .Some(.Socks4a)
+        "socks5" => .Some(.Socks5)
+        "socks5h" => .Some(.Socks5h)
+        _ => .None
+    }
+}
+
+/// Whether the login survives its way to the proxy unchanged.
+priv fn fits(scheme: ProxyScheme, user: [u8], password: [u8]) -> bool {
+    match scheme {
+        // A colon would move the border between the two. The rest is encoded.
+        .Http | .Https => user.find_byte(0, user.len(), ':') == user.len() && password.len() <= 4096 && user.len() <= 4096
+        .Socks4 | .Socks4a => user.find_byte(0, user.len(), 0) == user.len() && user.len() <= 255
+        // Each has one byte for its length.
+        .Socks5 | .Socks5h => user.len() <= 255 && password.len() <= 255
+    }
+}
+
+/// Where a SOCKS proxy shall connect to.
+priv enum Target {
+    Address { ip: std.sys.IpAddr }
+    Name { host: str }
+}
+
+/// Asks an HTTP proxy for a tunnel to `target`, which is `host:port`.
+priv fn open_tunnel(mut c: Conn, target: str, login: Option<(Vec<u8>, Vec<u8>)>, mut w: Waiter) needs { Services } fails { Error } {
+    let head = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
+    if login is .Some((user, password)) { head.push("Proxy-Authorization: ${basic_auth(user, password)}\r\n") }
+    head.push("\r\n")
+    push(mut c, std.bytes.of_str(head))?
+    flush_all(mut c, mut w)?
+    let reader = new_head_reader()
+    loop {
+        let (used, answer) = read_head(mut reader, c.input.view_of())?
+        c.input.consume(used)
+        if answer is .Some(a) {
+            if a.status == 407 { fail error(.Proxy, "the proxy wants a user name and a password it accepts") }
+            if a.status < 200 || a.status > 299 { fail error(.Proxy, "the proxy answered ${a.status} instead of opening a tunnel") }
+            // The server only speaks after we do. Anything here would later pass as its words.
+            if !c.input.is_empty() { fail error(.Proxy, "the proxy sent data before the tunnel was used") }
+            return
+        }
+        check_time(w)?
+        match pull(mut c)? {
+            .Data | .Busy => {}
+            .Blocked => wait(c, mut w)?
+            .Closed => fail proxy_hung_up()
+        }
+    }
+}
+
+/// Waits for `n` bytes and takes them from `input`.
+priv fn take_exact(mut c: Conn, n: u64, mut w: Waiter) -> Vec<u8> needs { Services } fails { Error } {
+    while c.input.len() < n {
+        check_time(w)?
+        match pull(mut c)? {
+            .Data | .Busy => {}
+            .Blocked => wait(c, mut w)?
+            .Closed => fail proxy_hung_up()
+        }
+    }
+    let taken = c.input.view_of()[..n].to_vec()
+    c.input.consume(n)
+    taken
+}
+
+/// It counts as a broken connection, so a safe request is tried again.
+priv fn proxy_hung_up() -> Error { error(.Reset, "the proxy closed the connection") }
+
+priv fn open_socks4(mut c: Conn, target: Target, port: u16, login: Option<(Vec<u8>, Vec<u8>)>, mut w: Waiter) needs { Services } fails { Error } {
+    let ask: Vec<u8> = [4, 1]
+    ask.push_u16_be(port)
+    let name = ""
+    match target {
+        .Address { ip } => {
+            let .V4(v4) = ip else { fail error(.Proxy, "a SOCKS4 proxy cannot reach an IPv6 address") }
+            ask.push_bytes(v4.octets())
+        }
+        .Name { host } => {
+            // This address cannot exist. It says that a name follows.
+            ask.push_bytes([0, 0, 0, 1])
+            name = host.clone()
+        }
+    }
+    if login is .Some((user, _)) { ask.push_bytes(user) }
+    ask.push(0)
+    if !name.is_empty() {
+        ask.push_str(name)
+        ask.push(0)
+    }
+    push(mut c, ask)?
+    flush_all(mut c, mut w)?
+    let answer = take_exact(mut c, 8, mut w)?
+    if answer[0] != 0 { fail error(.Proxy, "the proxy does not speak SOCKS4") }
+    match answer[1] {
+        90 => {}
+        91 => fail error(.Proxy, "the SOCKS proxy could not connect to the server")
+        92 | 93 => fail error(.Proxy, "the SOCKS proxy did not accept the user name")
+        code => fail error(.Proxy, "the SOCKS proxy answered with code $code")
+    }
+}
+
+priv fn open_socks5(mut c: Conn, target: Target, port: u16, login: Option<(Vec<u8>, Vec<u8>)>, mut w: Waiter) needs { Services } fails { Error } {
+    // Method 0 is no login, method 2 is a user name and a password.
+    let methods: Vec<u8> = if login is .Some(_) { [5, 2, 0, 2] } else { [5, 1, 0] }
+    push(mut c, methods)?
+    flush_all(mut c, mut w)?
+    let chosen = take_exact(mut c, 2, mut w)?
+    if chosen[0] != 5 { fail error(.Proxy, "the proxy does not speak SOCKS5") }
+    if chosen[1] == 2 && login is .Some((user, password)) {
+        let words: Vec<u8> = [1, user.len().to_u8()]
+        words.push_bytes(user)
+        words.push(password.len().to_u8())
+        words.push_bytes(password)
+        push(mut c, words)?
+        flush_all(mut c, mut w)?
+        if take_exact(mut c, 2, mut w)?[1] != 0 { fail error(.Proxy, "the SOCKS proxy did not accept the login") }
+    } else if chosen[1] != 0 {
+        fail error(.Proxy, "the SOCKS proxy wants a user name and a password")
+    }
+    let ask: Vec<u8> = [5, 1, 0]
+    match target {
+        .Address { ip } => match ip {
+            .V4(v4) => { ask.push(1); ask.push_bytes(v4.octets()) }
+            .V6(v6) => { ask.push(4); ask.push_bytes(v6.octets()) }
+        }
+        .Name { host } => {
+            if host.len() > 255 { fail error(.Invalid, "the host name is too long for a SOCKS proxy") }
+            ask.push(3)
+            ask.push(host.len().to_u8())
+            ask.push_str(host)
+        }
+    }
+    ask.push_u16_be(port)
+    push(mut c, ask)?
+    flush_all(mut c, mut w)?
+    let answer = take_exact(mut c, 4, mut w)?
+    if answer[0] != 5 { fail error(.Proxy, "the proxy does not speak SOCKS5") }
+    if answer[1] != 0 { fail error(.Proxy, socks5_problem(answer[1])) }
+    // The address that the proxy uses follows. It has to be read, but says nothing of use.
+    let rest: u64 = match answer[3] {
+        1 => 4
+        3 => take_exact(mut c, 1, mut w)?[0].to_u64()
+        4 => 16
+        _ => fail error(.Proxy, "the SOCKS proxy sent an unknown kind of address")
+    }
+    if take_exact(mut c, rest + 2, mut w)?.is_empty() { return }
+}
+
+priv fn socks5_problem(code: u8) -> str {
+    match code {
+        1 => "the SOCKS proxy failed"
+        2 => "the SOCKS proxy does not allow this connection"
+        3 => "the SOCKS proxy found no way to the network"
+        4 => "the SOCKS proxy could not reach the server"
+        5 => "the server refused the connection from the SOCKS proxy"
+        6 => "the connection from the SOCKS proxy took too long"
+        7 => "the SOCKS proxy cannot connect to servers"
+        8 => "the SOCKS proxy does not know this kind of address"
+        _ => "the SOCKS proxy answered with code $code"
+    }
+}

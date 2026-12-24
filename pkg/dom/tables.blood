@@ -1,0 +1,72 @@
+/// The rows, sections and cells behind `HTMLTableElement` and its relatives.
+namespace dom
+
+priv fn html_children(t: DomTree, parent: NodeId, tags: [str]) -> Vec<NodeId> {
+    let kids = t.children(parent)
+    kids.retain { k => is_one_of(t, k, tags) }
+    kids
+}
+
+/// A table's rows: header sections, then body sections and direct rows in tree order, then footers.
+/// Rows of a nested table are not included.
+pub fn DomTree.table_rows(t: DomTree, table: NodeId) -> Option<Vec<NodeId>> {
+    if !is_one_of(t, table, ["table"]) { return .None }
+    let head: Vec<NodeId> = []
+    let body: Vec<NodeId> = []
+    let foot: Vec<NodeId> = []
+    for child in t.children(table) {
+        if is_one_of(t, child, ["tr"]) { body.push(child) }
+        if is_one_of(t, child, ["thead"]) { head.append_copy(html_children(t, child, ["tr"])) }
+        if is_one_of(t, child, ["tbody"]) { body.append_copy(html_children(t, child, ["tr"])) }
+        if is_one_of(t, child, ["tfoot"]) { foot.append_copy(html_children(t, child, ["tr"])) }
+    }
+    head.append_copy(body)
+    head.append_copy(foot)
+    .Some(head)
+}
+
+/// The DOM interface of a table element, or `None` for any other node.
+pub fn DomTree.table_interface(t: DomTree, id: NodeId) -> Option<str> {
+    if is_one_of(t, id, ["table"]) { return .Some("HTMLTableElement") }
+    if is_one_of(t, id, ["thead", "tbody", "tfoot"]) { return .Some("HTMLTableSectionElement") }
+    if is_one_of(t, id, ["tr"]) { return .Some("HTMLTableRowElement") }
+    if is_one_of(t, id, ["td", "th"]) { return .Some("HTMLTableCellElement") }
+    .None
+}
+
+pub fn DomTree.table_sections(t: DomTree, table: NodeId, section: str) -> Option<Vec<NodeId>> {
+    if section != "thead" && section != "tbody" && section != "tfoot" { return .None }
+    if is_one_of(t, table, ["table"]) { .Some(html_children(t, table, [section.clone()])) } else { .None }
+}
+
+pub fn DomTree.table_section_rows(t: DomTree, section: NodeId) -> Option<Vec<NodeId>> {
+    if is_one_of(t, section, ["thead", "tbody", "tfoot"]) { .Some(html_children(t, section, ["tr"])) } else { .None }
+}
+
+pub fn DomTree.table_row_cells(t: DomTree, row: NodeId) -> Option<Vec<NodeId>> {
+    if is_one_of(t, row, ["tr"]) { .Some(html_children(t, row, ["td", "th"])) } else { .None }
+}
+
+priv fn position(ids: Option<Vec<NodeId>>, id: NodeId) -> i64 {
+    let .Some(found) = ids else { return -1 }
+    match found.find_index({ x => x == id }) { .Some(i) => i.to_i64(), .None => -1 }
+}
+
+/// `rowIndex`, or `sectionRowIndex` when `section_only`: -1 for a row outside a table, and `None`
+/// when `row` is not a row.
+pub fn DomTree.table_row_index(t: DomTree, row: NodeId, section_only: bool) -> Option<i64> {
+    if !is_one_of(t, row, ["tr"]) { return .None }
+    let .Some(parent) = parent_of(t, row) else { return .Some(-1) }
+    if is_one_of(t, parent, ["table"]) { return .Some(position(t.table_rows(parent), row)) }
+    if !is_one_of(t, parent, ["thead", "tbody", "tfoot"]) { return .Some(-1) }
+    if section_only { return .Some(position(t.table_section_rows(parent), row)) }
+    let .Some(table) = parent_of(t, parent) else { return .Some(-1) }
+    .Some(position(t.table_rows(table), row))
+}
+
+/// `cellIndex`: -1 for a cell outside a row, and `None` when `cell` is not a cell.
+pub fn DomTree.table_cell_index(t: DomTree, cell: NodeId) -> Option<i64> {
+    if !is_one_of(t, cell, ["td", "th"]) { return .None }
+    let .Some(row) = parent_of(t, cell) else { return .Some(-1) }
+    .Some(position(t.table_row_cells(row), cell))
+}

@@ -1,0 +1,116 @@
+/// The command line.
+namespace vein
+
+pub const VERSION: str = "0.1.0"
+/// What a site sees. It says who is calling and where to read about it.
+priv const AGENT: str = "Vein/0.1.0 (+https://github.com/ferdiunal/vein)"
+
+priv const USAGE: str = """
+vein - written in Blood, flows like a vein
+
+Usage: vein fetch URL [options]
+
+  --dump html|text|links    What to print: the parsed page, its text, or its links. Default: html
+  --select CSS              Only the elements that match a selector
+  --output FILE             Write to a file and not to the terminal
+  --timeout SECONDS         For everything together. Default: 30
+  --header "Name: value"    Send one more header. Can be repeated
+  --user-agent TEXT         Say something else than Vein/0.1.0
+  --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
+                            decides whether it may be on a private network
+  --obey-robots             Do not fetch what the site's robots.txt forbids
+  --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
+  --verbose                 Say on standard error what happens
+  --help, --version
+
+Exit status: 0 when the page came through, whatever its HTTP status; 1 when it did not, or only in part;
+2 when the command line is wrong.
+"""
+
+@derive(Copy, Eq)
+pub enum Dump { Html, Text, Links }
+
+pub struct Options {
+    pub url: str = ""
+    pub dump: Dump = .Html
+    pub select: Option<str> = .None
+    pub output: Option<str> = .None
+    pub timeout_s: u64 = 30
+    pub headers: Vec<(str, str)> = []
+    pub user_agent: str = AGENT
+    pub proxy: Option<str> = .None
+    pub obey_robots: bool = false
+    pub allow_private: bool = false
+    pub verbose: bool = false
+}
+
+pub enum Command { Fetch(Options), Help, Version }
+
+/// What is wrong with the command line.
+pub struct UsageError { pub message: str }
+
+pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
+    for a in args {
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "--version" || a == "-V" { return .Version }
+    }
+    if args.is_empty() { return .Help }
+    if args[0] != "fetch" { fail UsageError { message: "unknown command: ${args[0]}" } }
+    let o = Options {}
+    let at: u64 = 1
+    while at < args.len() {
+        let name: str = args[at].clone()
+        at += 1
+        match name {
+            "--obey-robots" => { o.obey_robots = true; continue }
+            "--allow-private-network" => { o.allow_private = true; continue }
+            "--verbose" | "-v" => { o.verbose = true; continue }
+            _ => ()
+        }
+        if !name.starts_with("-") {
+            if o.url != "" { fail UsageError { message: "only one URL at a time: $name" } }
+            o.url = name
+            continue
+        }
+        if !takes_value(name) { fail UsageError { message: "unknown option: $name" } }
+        if at == args.len() { fail UsageError { message: "$name needs a value" } }
+        let value: str = args[at].clone()
+        at += 1
+        match name {
+            "--dump" => o.dump = match value {
+                "html" => .Html
+                "text" => .Text
+                "links" => .Links
+                _ => fail UsageError { message: "--dump takes html, text or links, not $value" }
+            }
+            "--select" => o.select = .Some(value)
+            "--output" | "-o" => o.output = .Some(value)
+            "--user-agent" => o.user_agent = value
+            "--proxy" => o.proxy = .Some(value)
+            "--timeout" => {
+                let seconds: Option<u64> = try std.num.parse_u64(value)
+                match seconds {
+                    .Some(n) => { if n == 0 || n > 86_400 { fail UsageError { message: "--timeout takes 1 to 86400 seconds" } }; o.timeout_s = n }
+                    .None => fail UsageError { message: "--timeout takes a number of seconds, not $value" }
+                }
+            }
+            _ => {
+                let colon = value.find_byte_in(0, value.len(), ':')
+                if colon == 0 || colon == value.len() { fail UsageError { message: "--header takes \"Name: value\", not $value" } }
+                let header_name: str = value[..colon].clone()
+                let header_value: str = value[colon + 1..].trim().clone()
+                o.headers.push((header_name, header_value))
+            }
+        }
+    }
+    if o.url == "" { fail UsageError { message: "fetch needs a URL" } }
+    if !o.url.contains("://") { o.url = "https://${o.url}" }
+    .Fetch(o)
+}
+
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "--dump" | "--select" | "--output" | "-o" | "--user-agent" | "--proxy" | "--timeout" | "--header" => true
+        _ => false
+    }
+}

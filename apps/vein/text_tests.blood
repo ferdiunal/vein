@@ -1,0 +1,27 @@
+/// Tests of the text of a page.
+namespace vein
+
+priv fn text_of(page: str) -> str {
+    let t = html.parse_html(page)
+    visible_text(t, t.document())
+}
+
+test "blocks are lines, and white space collapses" {
+    assert text_of("<title>No</title><h1> Hello\n  there </h1><p>One <b>two</b>three\n four<div>five</div><div>six</div>") == "Hello there\n\nOne twothree four\n\nfive\nsix"
+    assert text_of("<ul><li>a<li>b</ul>c") == "a\nb\n\nc"
+    assert text_of("one<br>two<br><br>three") == "one\ntwo\n\nthree"
+    assert text_of("a <span> </span> b") == "a b"
+}
+
+test "rows are lines and their cells stay apart" {
+    assert text_of("<table><tr><td>1<td>2<tr><th>3</th><td>4</table>") == "1 2\n3 4"
+}
+
+test "white space counts in pre" { assert text_of("x<pre>a\n   b\n</pre>y") == "x\n\na\n   b\n\n\ny" }
+
+test "what nobody sees is left out" {
+    assert text_of("a<script>1</script><style>2</style><template>3</template><noscript>4</noscript><p hidden>5</p><!-- 6 -->b") == "ab"
+    assert text_of("") == "" && text_of("<p></p><p> </p>") == ""
+}
+
+test "a page may nest as deep as it likes" { assert text_of("${std.text.repeat("<b>", 100_000)}deep") == "deep" }

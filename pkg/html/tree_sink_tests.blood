@@ -1,0 +1,353 @@
+/// Tests of how the parser edits the tree. They find elements by name or id, because CSS selectors are a
+/// package above this one.
+namespace html
+
+test "eof_scripts_preserve_parser_state_without_changing_markup" {
+    for attrs in ["", "type=module", "src=/script.js", "type=module src=/script.js"] {
+        for end in ["", "</script", "</script>"] {
+            let markup = "<script id=script $attrs>window.runs++;$end"
+            for is_fragment in [false, true] {
+                let t = if is_fragment { parse_fragment(markup) } else { parse_html(markup) }
+                let script = by_id(t, "script")?
+                assert t.parser_script_already_started(script) == (end != "</script>")
+                let expected: u64 = 1
+                if attrs.contains("module") { expected += 1 }
+                if attrs.contains("src=") { expected += 1 }
+                assert t.node(script) is .Some(n) && n.attrs() is .Some(found) && found.len() == expected
+            }
+        }
+    }
+}
+
+test "eof_script_state_survives_transfers_but_not_explicit_clones_or_freed_slots" {
+    let source = parse_html("<body><section><script id=eof>window.runs++;")
+    let script = by_id(source, "eof")?
+    let section = first_named(source, "section")?
+    assert source.node_allocation_generation(script) == .Some(0)
+    assert source.node_allocation_generation(section) == .Some(0)
+    let .Some(clone) = source.clone_node(section, true) else { fail std.NotFound {} }
+    let cloned_script = source.children(clone)[0]
+    assert !source.parser_script_already_started(cloned_script)
+    let .Some(shallow) = source.clone_node(script, false) else { fail std.NotFound {} }
+    assert !source.parser_script_already_started(shallow)
+
+    let dest = dom.DomTree.new()
+    let .Some(imported) = dest.import_node_from(dest.document(), source, section) else { fail std.NotFound {} }
+    assert dest.parser_script_already_started(dest.children(imported)[0])
+    source.detach(script)
+    assert source.parser_script_already_started(script)
+
+    let text = source.children(script)[0]
+    assert source.node_allocation_generation(text) == .Some(0)
+    let retained = source.new_node(.Text(""))
+    source.remove(retained)
+    assert source.new_node(.Text("")) == retained
+    let retained_generation = source.node_allocation_generation(retained) ?? 0
+    assert retained_generation > 0
+    let .Some(old) = source.node(script) else { fail std.NotFound {} }
+    let data = old.data.clone()
+    source.remove(script)
+    assert !source.has_parser_started_scripts()
+    assert source.node_allocation_generation(retained) == .Some(retained_generation)
+    assert source.node_allocation_generation(script) is .None
+    let previous_generation = retained_generation
+    for _ in 0..2 {
+        let reused = source.new_node(data.clone())
+        assert reused == script || reused == text
+        assert !source.parser_script_already_started(reused)
+        let generation = source.node_allocation_generation(reused) ?? 0
+        assert generation > previous_generation
+        previous_generation = generation
+    }
+}
+
+priv fn max_div_nesting(t: dom.DomTree) -> u64 {
+    let stack: Vec<(dom.NodeId, u64)> = [(t.document(), 0)]
+    let maximum: u64 = 0
+    while stack.try_pop() is .Some(next) {
+        let depth = if is_named(t, next.0, "div") { next.1 + 1 } else { next.1 }
+        maximum = std.num.max(maximum, depth)
+        for child in t.children(next.0) { stack.push((child, depth)) }
+    }
+    maximum
+}
+
+priv fn nested_divs(count: u64) -> str { "${std.text.repeat("<div>", count)}content" }
+
+test "document_parser_caps_nesting_without_dropping_content" {
+    let cases: [(u64, u64); 3] = [(400, 400), (1000, 511), (100_000, 511)]
+    for c in cases {
+        let t = parse_html(nested_divs(c.0))
+        assert max_div_nesting(t) == c.1
+        assert all_named(t, t.document(), "div").len() == c.0
+        assert t.text_content(t.document()) == "content"
+    }
+}
+
+test "fragment_parser_caps_nesting_without_dropping_content" {
+    let cases: [(u64, u64); 3] = [(400, 400), (1000, 512), (100_000, 512)]
+    for c in cases {
+        let t = parse_fragment(nested_divs(c.0))
+        assert max_div_nesting(t) == c.1
+        assert all_named(t, t.document(), "div").len() == c.0
+        assert t.text_content(t.document()) == "content"
+    }
+}
+
+test "parser_depth_cap_does_not_restrict_dom_mutations" {
+    let t = parse_html("<main id='root'></main>")
+    let parent = by_id(t, "root")?
+    for _ in 0..600 {
+        let child = new_element(mut t, "div")
+        t.append_child(parent, child)
+        parent = child
+    }
+    assert max_div_nesting(t) == 600
+}
+
+test "parser_depth_cache_is_invalidated_by_reparenting" {
+    let t = parse_html("<main id='deep'></main><section id='shallow'></section>")
+    let deep = by_id(t, "deep")?
+    for _ in 0..600 {
+        let child = create_element(mut t, dom.QualName.html("div"), [])
+        t.append_child(deep, child)
+        deep = child
+    }
+    let shallow = by_id(t, "shallow")?
+    let leaf = create_element(mut t, dom.QualName.html("div"), [])
+    append_node(mut t, shallow, leaf)
+    assert parser_insertion_parent(t, leaf).0 == leaf
+    t.append_child(deep, shallow)
+    assert parser_insertion_parent(t, leaf).0 == shallow
+}
+
+test "parser_depth_cache_is_invalidated_when_nodes_leave_a_deep_parent" {
+    for mutation in ["append", "insert", "detach", "raw"] {
+        let t = parse_html(std.text.repeat("<div>", 1000))
+        let divs = all_named(t, t.document(), "div")
+        let leaf = divs[divs.len() - 1]
+        let .Some(parent) = parent_of(t, leaf) else { fail std.NotFound {} }
+        assert parser_insertion_parent(t, leaf).0 == parent
+        let document = t.document()
+        let html = t.children(document)[0]
+        match mutation {
+            "append" => t.append_child(document, leaf)
+            "insert" => t.insert_before(html, leaf)
+            "detach" => t.detach(leaf)
+            _ => { let _ = t.with_node_mut(leaf) { mut n => n.parent = .None } }
+        }
+        let expected_depth: u64 = if mutation == "append" || mutation == "insert" { 1 } else { 0 }
+        assert parser_insertion_parent(t, leaf) == (leaf, .Some(expected_depth))
+    }
+}
+
+test "test_parse_simple_html" {
+    let t = parse_html("<html><head></head><body><h1>Hello</h1></body></html>")
+    assert t.len() > 3
+    assert t.text_content(t.document()).contains("Hello")
+}
+
+test "test_parse_with_attributes" {
+    let t = parse_html(r#"<div id="main" class="container">Text</div>"#)
+    let main = by_id(t, "main")?
+    assert t.node(main) is .Some(n) && n.get_attribute("class") is .Some(v) && v == "container"
+}
+
+test "test_parse_nested_structure" {
+    let t = parse_html(r#"<html><body>
+                <div id="outer">
+                    <p id="para">Hello <strong>World</strong></p>
+                    <ul>
+                        <li>Item 1</li>
+                        <li>Item 2</li>
+                    </ul>
+                </div>
+            </body></html>"#)
+    let text = t.text_content(by_id(t, "outer")?)
+    assert text.contains("Hello")
+    assert text.contains("World")
+    assert text.contains("Item 1")
+    assert text.contains("Item 2")
+}
+
+test "test_parse_malformed_html" {
+    let t = parse_html("<div><p>Unclosed paragraph<p>Another<div>Nested wrong</div>")
+    assert t.len() > 3
+    let text = t.text_content(t.document())
+    assert text.contains("Unclosed paragraph")
+    assert text.contains("Another")
+}
+
+test "test_parse_doctype" {
+    let t = parse_html("<!DOCTYPE html><html><body>Hello</body></html>")
+    let first_child = t.children(t.document())[0]
+    assert t.node(first_child) is .Some(n) && n.data is .Doctype { .. }
+}
+
+test "test_parse_fragment" {
+    let t = parse_fragment("<p>Hello</p><p>World</p>")
+    let text = t.text_content(t.document())
+    assert text.contains("Hello")
+    assert text.contains("World")
+}
+
+test "test_parse_fragment_uses_table_context" {
+    let t = parse_fragment_with_context("<tr><td>cell</td></tr>", dom.QualName.html("template"))
+    assert t.text_content(first_named(t, "tr")?) == "cell"
+}
+
+priv fn root_mode(t: dom.DomTree, root: dom.NodeId) -> Option<dom.ShadowRootMode> {
+    match t.shadow_root_info(root) { .Some(info) => .Some(info.mode), .None => .None }
+}
+
+test "full_document_consumes_open_and_closed_declarative_shadow_templates" {
+    let t = parse_html(r#"<x-open id="open-host">
+                 <template id="open-template" shadowrootmode="open">
+                   <span id="open-content">open shadow</span>
+                 </template>
+                 <b id="open-light">open light</b>
+               </x-open>
+               <x-closed id="closed-host">
+                 <template id="closed-template" shadowrootmode="closed">
+                   <span id="closed-content">closed shadow</span>
+                 </template>
+                 <b id="closed-light">closed light</b>
+               </x-closed>"#)
+    let open_host = by_id(t, "open-host")?
+    let closed_host = by_id(t, "closed-host")?
+    let open_light = by_id(t, "open-light")?
+    let closed_light = by_id(t, "closed-light")?
+    let .Some(open_root) = t.shadow_root(open_host) else { fail std.NotFound {} }
+    let .Some(closed_root) = t.shadow_root(closed_host) else { fail std.NotFound {} }
+
+    assert root_mode(t, open_root) == .Some(.Open)
+    assert root_mode(t, closed_root) == .Some(.Closed)
+    assert element_children(t, open_host) == [open_light]
+    assert element_children(t, closed_host) == [closed_light]
+    assert t.get_element_by_id("open-template") is .None
+    assert t.get_element_by_id("closed-template") is .None
+    assert has_id_below(t, open_root, "open-content")
+    assert has_id_below(t, closed_root, "closed-content")
+    // Looking an id up in the document must not reach into either kind of shadow tree.
+    assert t.get_element_by_id("open-content") is .None && t.get_element_by_id("closed-content") is .None
+}
+
+test "invalid_declarative_shadow_mode_remains_an_ordinary_template" {
+    let t = parse_html(r#"<x-card id="host"><template id="invalid" shadowrootmode="Open"><span id="inside"></span></template></x-card>
+               <button id="invalid-host"><template id="invalid-host-template" shadowrootmode="open"><i id="invalid-host-content"></i></template></button>"#)
+    let host = by_id(t, "host")?
+    let template = by_id(t, "invalid")?
+    let .Some(contents) = t.template_contents(template) else { fail std.NotFound {} }
+    let inside = by_id(t, "inside")?
+    assert t.shadow_root(host) is .None
+    assert element_children(t, host) == [template]
+    assert element_children(t, contents) == [inside]
+
+    // An element that may not host a shadow root keeps its template inert.
+    let invalid_host = by_id(t, "invalid-host")?
+    let invalid_host_template = by_id(t, "invalid-host-template")?
+    assert t.shadow_root(invalid_host) is .None
+    assert element_children(t, invalid_host) == [invalid_host_template]
+}
+
+test "duplicate_declarative_shadow_root_falls_back_to_an_inert_template" {
+    let t = parse_html(r#"<x-card id="host">
+                 <template shadowrootmode="open"><span id="first"></span></template>
+                 <template id="duplicate" shadowrootmode="closed"><span id="second"></span></template>
+                 <b id="light"></b>
+               </x-card>"#)
+    let host = by_id(t, "host")?
+    let light = by_id(t, "light")?
+    let duplicate = by_id(t, "duplicate")?
+    let .Some(duplicate_contents) = t.template_contents(duplicate) else { fail std.NotFound {} }
+    let second = by_id(t, "second")?
+    let .Some(root) = t.shadow_root(host) else { fail std.NotFound {} }
+
+    assert root_mode(t, root) == .Some(.Open)
+    assert has_id_below(t, root, "first")
+    assert element_children(t, host) == [duplicate, light]
+    assert element_children(t, duplicate_contents) == [second]
+}
+
+test "nested_declarative_shadow_roots_keep_distinct_tree_scopes" {
+    let t = parse_html(r#"<x-outer id="outer-host">
+                 <template shadowrootmode="open">
+                   <x-inner id="inner-host">
+                     <template shadowrootmode="closed"><i id="inner-shadow"></i></template>
+                     <b id="inner-light"></b>
+                   </x-inner>
+                 </template>
+               </x-outer>"#)
+    let outer_host = by_id(t, "outer-host")?
+    let .Some(outer_root) = t.shadow_root(outer_host) else { fail std.NotFound {} }
+    let inner_host = all_named(t, outer_root, "x-inner").get(0)?
+    let .Some(inner_root) = t.shadow_root(inner_host) else { fail std.NotFound {} }
+
+    assert t.containing_shadow_root(inner_host) == .Some(outer_root)
+    assert root_mode(t, inner_root) == .Some(.Closed)
+    assert !has_id_below(t, outer_root, "inner-shadow")
+    assert has_id_below(t, inner_root, "inner-shadow")
+    assert has_id_below(t, outer_root, "inner-light")
+}
+
+test "fragment_parsing_keeps_declarative_shadow_templates_inert" {
+    let t = parse_fragment_with_context(
+        r#"<template id="shadow" shadowrootmode="open"><span id="inside"></span></template>"#,
+        dom.QualName.html("x-card"))
+    let template = by_id(t, "shadow")?
+    let .Some(contents) = t.template_contents(template) else { fail std.NotFound {} }
+    let inside = by_id(t, "inside")?
+    assert !t.allows_declarative_shadow_roots()
+    assert element_children(t, contents) == [inside]
+    assert t.containing_shadow_root(inside) is .None
+}
+
+test "ordinary_template_parsing_is_unchanged" {
+    let t = parse_html(r#"<div id="host">
+                 <template id="ordinary"><span id="inside">content</span></template>
+                 <span id="outside">light</span>
+               </div>"#)
+    let host = by_id(t, "host")?
+    let template = by_id(t, "ordinary")?
+    let .Some(contents) = t.template_contents(template) else { fail std.NotFound {} }
+    let inside = by_id(t, "inside")?
+    let outside = by_id(t, "outside")?
+    assert element_children(t, host) == [template, outside]
+    assert t.children(template).is_empty()
+    assert element_children(t, contents) == [inside]
+    assert parent_of(t, inside) == .Some(contents)
+}
+
+test "dormant_tree_sink_hook_reuses_the_template_contents_identity" {
+    let t = dom.DomTree.new()
+    let host = new_element(mut t, "x-card")
+    t.append_child(t.document(), host)
+    let contents = t.new_node(.Document)
+    let template = t.new_node(.Element(dom.ElementData {
+        name: dom.QualName.html("template"),
+        template_contents: .Some(contents),
+    }))
+    t.append_child(host, template)
+    let attrs: Vec<dom.Attribute> = [dom.Attribute { name: dom.QualName.attr("shadowrootmode"), value: "closed" }]
+
+    assert !allows_declarative_shadow_root(t, host)
+    assert attach_declarative_shadow(mut t, host, template, shadow_root_mode(attrs))
+    assert t.shadow_root(host) == .Some(contents)
+    assert t.children(host).is_empty()
+    assert parent_of(t, template) is .None
+    assert root_mode(t, contents) == .Some(.Closed)
+}
+
+test "foreign_xmlns_attribute_has_no_prefix" {
+    let t = parse_html(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"></svg><math xmlns="http://www.w3.org/1998/Math/MathML"></math>"#)
+    for tag in ["svg", "math"] {
+        let .Some(n) = t.node(first_named(t, tag)?) else { fail std.NotFound {} }
+        let .Some(attrs) = n.attrs() else { fail std.NotFound {} }
+        assert attrs[0].name.prefix is .None
+        assert attrs[0].name.ns is .Xmlns
+        assert attrs[0].qualified_name() == "xmlns"
+    }
+    let .Some(svg) = t.node(first_named(t, "svg")?) else { fail std.NotFound {} }
+    let .Some(attrs) = svg.attrs() else { fail std.NotFound {} }
+    assert attrs[1].qualified_name() == "xmlns:xlink"
+}

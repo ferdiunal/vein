@@ -1,0 +1,113 @@
+/// Header fields in the order they go on the wire, with names spelled as they were given. Lookups ignore
+/// the case of a name.
+namespace wire
+
+pub struct Headers { priv fields: Vec<Field> }
+
+priv struct Field {
+    name: str
+    value: Vec<u8>
+}
+
+/// Which half cannot be sent. The text may hold a line break or a secret, so it is not repeated.
+@derive(Copy, Eq, Show)
+pub enum InvalidHeader { Name, Value }
+
+pub fn Headers.new() -> Headers { Headers { fields: [] } }
+
+/// Adds a field at the end, next to others of the same name.
+pub fn Headers.append(mut h: Headers, name: str, value: str) fails { InvalidHeader } {
+    check_field(name, value)?
+    push_field(mut h, name, std.bytes.of_str(value))
+}
+
+/// Replaces the first field with this name and drops the others, or adds one at the end.
+pub fn Headers.insert(mut h: Headers, name: str, value: str) fails { InvalidHeader } {
+    check_field(name, value)?
+    let at = h.fields.find_index({ f => std.text.eq_ignore_ascii_case(f.name, name) })
+    let .Some(i) = at else { return push_field(mut h, name, std.bytes.of_str(value)) }
+    h.fields[i] = Field { name: name.clone(), value: std.bytes.of_str(value) }
+    let seen = false
+    h.fields.retain { f =>
+        let same = std.text.eq_ignore_ascii_case(f.name, name)
+        let keep = !same || !seen
+        seen = seen || same
+        keep
+    }
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) {
+    h.fields.retain { f => !std.text.eq_ignore_ascii_case(f.name, name) }
+}
+
+pub fn Headers.contains(h: Headers, name: str) -> bool {
+    h.fields.find_index({ f => std.text.eq_ignore_ascii_case(f.name, name) }) is .Some(_)
+}
+
+/// The first value of `name`. `None` also when it is not plain text.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    for f in h.fields {
+        if std.text.eq_ignore_ascii_case(f.name, name) { return value_text(f.value) }
+    }
+    .None
+}
+
+/// Every value of `name`, in order, as bytes. [[value_text]] turns one into text.
+pub fn Headers.values(h: Headers, name: str) -> Vec<[u8]> {
+    let all: Vec<[u8]> = []
+    for f in h.fields {
+        if std.text.eq_ignore_ascii_case(f.name, name) { all.push(f.value.view_of()) }
+    }
+    all
+}
+
+/// Visits every field in order.
+pub fn Headers.for_each(h: Headers, visit: (str, [u8]) -> () fails E) fails E {
+    for f in h.fields { visit(f.name, f.value)? }
+}
+
+pub fn Headers.len(h: Headers) -> u64 { h.fields.len() }
+
+/// A value as text, or `None` when it holds anything but tabs and visible ASCII.
+pub fn value_text(value: [u8]) -> Option<str> {
+    for b in value {
+        if !is_visible(b) { return .None }
+    }
+    match try std.text.from_utf8_slice(value) { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// [[Headers.append]] for a field that is already checked.
+priv fn push_field(mut h: Headers, name: str, move value: Vec<u8>) { h.fields.push(Field { name: name.clone(), value }) }
+
+priv fn check_field(name: str, value: str) fails { InvalidHeader } {
+    if !is_token_text(name) { fail .Name }
+    for b in std.bytes.of_str(value) {
+        if !is_visible(b) { fail .Value }
+    }
+}
+
+priv fn is_visible(b: u8) -> bool { b == '\t' || (b >= ' ' && b < 127) }
+
+/// Whether `s` can be a method or a header name.
+priv fn is_token_text(s: [u8]) -> bool {
+    for b in s {
+        if !is_token(b) { return false }
+    }
+    s.len() > 0
+}
+
+priv fn is_token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+        _ => false
+    }
+}
+
+/// Whether a comma-separated value has `word` in it.
+priv fn has_word(value: [u8], word: str) -> bool {
+    let .Some(text) = value_text(value) else { return false }
+    for part in text.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), word) { return true }
+    }
+    false
+}

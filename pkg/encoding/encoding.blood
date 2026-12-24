@@ -1,0 +1,150 @@
+/// The encodings of the WHATWG Encoding Standard, their names and labels, and their byte order marks.
+///
+/// - [[Decoder]] turns bytes into text, all at once or chunk by chunk.
+/// - [[decode_response]] and its neighbours decide which encoding a response has.
+/// - [[url_encode_query]] goes the other way, for the query of a URL.
+namespace encoding
+
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    Utf8
+    Ibm866
+    Iso8859_2
+    Iso8859_3
+    Iso8859_4
+    Iso8859_5
+    Iso8859_6
+    Iso8859_7
+    Iso8859_8
+    /// Has the characters of `Iso8859_8`. The difference is the direction of the text.
+    Iso8859_8I
+    Iso8859_10
+    Iso8859_13
+    Iso8859_14
+    Iso8859_15
+    Iso8859_16
+    Koi8R
+    Koi8U
+    Macintosh
+    Windows874
+    Windows1250
+    Windows1251
+    Windows1252
+    Windows1253
+    Windows1254
+    Windows1255
+    Windows1256
+    Windows1257
+    Windows1258
+    XMacCyrillic
+    Gbk
+    Gb18030
+    Big5
+    EucJp
+    Iso2022Jp
+    ShiftJis
+    EucKr
+    /// Stands for encodings that are unsafe to decode. It turns any input into one error.
+    Replacement
+    Utf16Be
+    Utf16Le
+    XUserDefined
+}
+
+/// The name as the standard writes it. `document.characterSet` shows this one, and `TextDecoder`
+/// shows it in lower case.
+pub fn Encoding.name(e: Encoding) -> str {
+    match e {
+        .Utf8 => "UTF-8"
+        .Ibm866 => "IBM866"
+        .Iso8859_2 => "ISO-8859-2"
+        .Iso8859_3 => "ISO-8859-3"
+        .Iso8859_4 => "ISO-8859-4"
+        .Iso8859_5 => "ISO-8859-5"
+        .Iso8859_6 => "ISO-8859-6"
+        .Iso8859_7 => "ISO-8859-7"
+        .Iso8859_8 => "ISO-8859-8"
+        .Iso8859_8I => "ISO-8859-8-I"
+        .Iso8859_10 => "ISO-8859-10"
+        .Iso8859_13 => "ISO-8859-13"
+        .Iso8859_14 => "ISO-8859-14"
+        .Iso8859_15 => "ISO-8859-15"
+        .Iso8859_16 => "ISO-8859-16"
+        .Koi8R => "KOI8-R"
+        .Koi8U => "KOI8-U"
+        .Macintosh => "macintosh"
+        .Windows874 => "windows-874"
+        .Windows1250 => "windows-1250"
+        .Windows1251 => "windows-1251"
+        .Windows1252 => "windows-1252"
+        .Windows1253 => "windows-1253"
+        .Windows1254 => "windows-1254"
+        .Windows1255 => "windows-1255"
+        .Windows1256 => "windows-1256"
+        .Windows1257 => "windows-1257"
+        .Windows1258 => "windows-1258"
+        .XMacCyrillic => "x-mac-cyrillic"
+        .Gbk => "GBK"
+        .Gb18030 => "gb18030"
+        .Big5 => "Big5"
+        .EucJp => "EUC-JP"
+        .Iso2022Jp => "ISO-2022-JP"
+        .ShiftJis => "Shift_JIS"
+        .EucKr => "EUC-KR"
+        .Replacement => "replacement"
+        .Utf16Be => "UTF-16BE"
+        .Utf16Le => "UTF-16LE"
+        .XUserDefined => "x-user-defined"
+    }
+}
+
+/// "Get an encoding": the encoding `label` names, in any case and with ASCII white space around it.
+pub fn Encoding.for_label(label: str) -> Option<Encoding> {
+    let trimmed = label.trim_bytes(std.text.is_ascii_space)
+    encoding_labelled(std.text.ascii_lower_str(trimmed))
+}
+
+/// The encoding whose byte order mark `bytes` begins with.
+pub fn Encoding.for_bom(bytes: [u8]) -> Option<Encoding> {
+    if bytes.starts_with(b"\xef\xbb\xbf") { return .Some(.Utf8) }
+    if bytes.starts_with(b"\xfe\xff") { return .Some(.Utf16Be) }
+    if bytes.starts_with(b"\xff\xfe") { return .Some(.Utf16Le) }
+    .None
+}
+
+/// Whether a byte order mark can be a mark of this encoding, and not only text in it.
+priv fn has_bom(e: Encoding) -> bool { e is .Utf8 | .Utf16Be | .Utf16Le }
+
+/// The row of index [[SINGLE_BYTE]] that holds the upper 128 characters.
+priv fn single_byte_row(e: Encoding) -> Option<u64> {
+    match e {
+        .Ibm866 => .Some(0)
+        .Iso8859_2 => .Some(1)
+        .Iso8859_3 => .Some(2)
+        .Iso8859_4 => .Some(3)
+        .Iso8859_5 => .Some(4)
+        .Iso8859_6 => .Some(5)
+        .Iso8859_7 => .Some(6)
+        .Iso8859_8 | .Iso8859_8I => .Some(7)
+        .Iso8859_10 => .Some(8)
+        .Iso8859_13 => .Some(9)
+        .Iso8859_14 => .Some(10)
+        .Iso8859_15 => .Some(11)
+        .Iso8859_16 => .Some(12)
+        .Koi8R => .Some(13)
+        .Koi8U => .Some(14)
+        .Macintosh => .Some(15)
+        .Windows874 => .Some(16)
+        .Windows1250 => .Some(17)
+        .Windows1251 => .Some(18)
+        .Windows1252 => .Some(19)
+        .Windows1253 => .Some(20)
+        .Windows1254 => .Some(21)
+        .Windows1255 => .Some(22)
+        .Windows1256 => .Some(23)
+        .Windows1257 => .Some(24)
+        .Windows1258 => .Some(25)
+        .XMacCyrillic => .Some(26)
+        _ => .None
+    }
+}

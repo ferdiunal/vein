@@ -1,0 +1,113 @@
+/// Tests of the serializer that build their tree by hand. The ones that parse HTML first are in
+/// `pkg/html`.
+namespace dom
+
+priv fn escaped(s: str, attribute: bool) -> str {
+    let out: str = ""
+    escape(s, attribute, mut out)
+    out
+}
+
+test "escaping_keeps_every_other_character_including_multibyte_ones" {
+    let nbsp = std.text.from_scalar(0xa0)
+    let emoji = std.text.from_scalar(0x1f600)
+    assert escaped("${nbsp}é&¡<ع>Â$emoji\"$nbsp", false) == "&nbsp;é&amp;¡&lt;ع&gt;Â$emoji\"&nbsp;"
+    assert escaped("\"a$nbsp<b>&\"", true) == "&quot;a&nbsp;&lt;b&gt;&amp;&quot;"
+    assert escaped("", false) == ""
+}
+
+test "elements_that_serialize_as_void_write_no_children_and_no_end_tag" {
+    let t = DomTree.new()
+    let host = el(mut t, "span")
+    for tag in ["br", "img", "basefont", "bgsound", "frame", "keygen", "param"] {
+        let v = el(mut t, tag)
+        let child = el(mut t, "b")
+        t.append_child(v, child)
+        t.append_child(host, v)
+        assert t.inner_html(v) == ""
+        assert t.outer_html(v) == "<$tag>"
+    }
+    assert t.inner_html(host) == "<br><img><basefont><bgsound><frame><keygen><param>"
+}
+
+test "a_void_name_in_another_namespace_is_an_ordinary_element" {
+    let t = DomTree.new()
+    let svg = "http://www.w3.org/2000/svg"
+    let br = el_ns(mut t, svg, "br")
+    let child = el_ns(mut t, svg, "g")
+    t.append_child(br, child)
+    assert t.outer_html(br) == "<br><g></g></br>"
+    assert t.inner_html(br) == "<g></g>"
+}
+
+priv fn attr_in(ns: str, prefix: str, local: str) -> Attribute {
+    let p: Option<str> = if prefix == "" { .None } else { .Some(prefix.clone()) }
+    Attribute { name: QualName { prefix: move p, ns: Namespace.from_str(ns), local: local.clone() }, value: "v" }
+}
+
+test "namespaced_attributes_are_written_with_their_fixed_prefix" {
+    let t = DomTree.new()
+    let xmlns = "http://www.w3.org/2000/xmlns/"
+    let attrs: Vec<Attribute> = [
+        attr_in("http://www.w3.org/XML/1998/namespace", "abc", "lang"),
+        attr_in("http://www.w3.org/1999/xlink", "", "href"),
+        attr_in(xmlns, "", "xmlns"),
+        attr_in(xmlns, "x", "foo"),
+        attr_in("", "", "plain"),
+        attr_in("urn:other", "o", "k"),
+    ]
+    let svg = t.new_node(.Element(ElementData { name: QualName { ns: .Svg, local: "svg" }, attrs: move attrs }))
+    assert t.outer_html(svg) == r#"<svg xml:lang="v" xlink:href="v" xmlns="v" xmlns:foo="v" plain="v" o:k="v"></svg>"#
+}
+
+test "host_serialization_excludes_its_native_shadow_tree" {
+    let t = DomTree.new()
+    let host = el_with_id(mut t, "x-card", "host")
+    let light = el_with_id(mut t, "span", "light")
+    t.append_text(light, "light")
+    t.append_child(host, light)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow = el(mut t, "strong")
+    t.append_text(shadow, "shadow")
+    t.append_child(root, shadow)
+    assert t.inner_html(host) == r#"<span id="light">light</span>"#
+    assert t.outer_html(host) == r#"<x-card id="host"><span id="light">light</span></x-card>"#
+    assert t.inner_html(root) == "<strong>shadow</strong>"
+}
+
+test "test_outer_html_deeply_nested_does_not_overflow" {
+    let t = DomTree.new()
+    let ends = deep_chain(mut t, 100_000)
+    t.append_text(ends.1, "leaf")
+    let html = t.outer_html(ends.0)
+    assert html.starts_with("<div>") && html.contains("leaf") && html.ends_with("</div>")
+    assert html.len() == 100_000 * 11 + 4
+}
+
+test "text is literal in raw-text elements and escaped everywhere else" {
+    let t = DomTree.new()
+    for tag in ["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"] {
+        let raw = el(mut t, tag)
+        t.append_text(raw, "a < b && c")
+        assert t.outer_html(raw) == "<$tag>a < b && c</$tag>"
+    }
+    let area = el(mut t, "textarea")
+    t.append_text(area, "</textarea>")
+    assert t.inner_html(area) == "&lt;/textarea&gt;"
+    let style = el_ns(mut t, "http://www.w3.org/2000/svg", "style")
+    t.append_text(style, "<img>")
+    assert t.inner_html(style) == "&lt;img&gt;"
+}
+
+test "comments, doctypes, processing instructions and templates are written" {
+    let t = DomTree.new()
+    let doctype = t.new_node(.Doctype { name: "html", public_id: "", system_id: "" })
+    let comment = t.new_node(.Comment("a--><img>"))
+    let pi = t.new_node(.ProcessingInstruction { target: "xml", data: "v" })
+    let template = el(mut t, "template")
+    let contents = t.template_contents(template) ?? template
+    t.append_text(contents, "inert")
+    for id in [doctype, comment, pi, template] { t.append_child(t.document(), id) }
+    assert t.inner_html(t.document()) == "<!DOCTYPE html><!--a--&gt;<img&gt;--><?xml v><template>inert</template>"
+    assert t.inner_html(template) == "inert"
+}

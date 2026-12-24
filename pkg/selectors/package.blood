@@ -1,0 +1,6 @@
+/// CSS selectors, written from the CSS specifications.
+Package {
+    name: "selectors"
+    caps: []
+    deps: [Dep { name: "dom" }]
+}

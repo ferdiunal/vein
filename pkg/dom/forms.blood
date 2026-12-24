@@ -1,0 +1,260 @@
+/// Live control state, form ownership, and the options of a select.
+namespace dom
+
+/// Live state, separate from content attributes and never serialized.
+@derive(Eq, Show, Default)
+pub struct FormControlState {
+    pub value: Option<str>
+    pub checked: Option<bool>
+    pub indeterminate: bool
+}
+
+pub fn DomTree.form_control_state(t: DomTree, id: NodeId) -> Option<view FormControlState> { t.form_states.get_view(id) }
+
+pub fn DomTree.form_control_value_matches(t: DomTree, id: NodeId, value: str) -> bool {
+    let .Some(state) = t.form_states.get_view(id) else { return false }
+    match state.value { .Some(v) => v == value, .None => false }
+}
+
+pub fn DomTree.form_control_checked(t: DomTree, id: NodeId) -> Option<bool> {
+    match t.form_states.get_view(id) { .Some(state) => state.checked, .None => .None }
+}
+
+pub fn DomTree.form_control_indeterminate(t: DomTree, id: NodeId) -> bool {
+    match t.form_states.get_view(id) { .Some(state) => state.indeterminate, .None => false }
+}
+
+/// Edits an element's control state, starting from the default. Does nothing for other nodes.
+pub fn DomTree.update_form_control_state(mut t: DomTree, id: NodeId, update: (mut FormControlState) -> ()) {
+    touch(mut t)
+    let is_element = match t.node(id) { .Some(n) => n.is_element(), .None => false }
+    if !is_element { return }
+    let at = t.form_states.ensure_default(id)
+    t.form_states.with_value_mut(at, update)
+}
+
+/// Returns whether the hovered node changed.
+pub fn DomTree.set_hovered(mut t: DomTree, id: Option<NodeId>) -> bool {
+    touch(mut t)
+    if t.hovered == id { return false }
+    t.hovered = id
+    true
+}
+
+/// `:hover`: the hovered node and everything above it.
+pub fn DomTree.is_hovered(t: DomTree, id: NodeId) -> bool {
+    match t.hovered { .Some(h) => t.is_inclusive_ancestor(id, h), .None => false }
+}
+
+/// Returns whether focus changed. A disconnected node cannot take focus, so asking for one clears it.
+pub fn DomTree.set_focused(mut t: DomTree, id: Option<NodeId>) -> bool {
+    touch(mut t)
+    let target: Option<NodeId> = match id { .Some(n) => if t.is_connected(n) { id } else { .None }, .None => .None }
+    if t.focused == target { return false }
+    t.focused = target
+    true
+}
+
+pub fn DomTree.is_focused(t: DomTree, id: NodeId) -> bool { t.focused_node() == .Some(id) }
+
+pub fn DomTree.focused_node(t: DomTree) -> Option<NodeId> {
+    match t.focused { .Some(n) => if t.is_connected(n) { t.focused } else { .None }, .None => .None }
+}
+
+/// Changes whenever form ownership may have. The JavaScript layer calls
+/// [[DomTree.watch_form_cache]] once, then reads this number after each edit.
+pub fn DomTree.form_cache_generation(t: DomTree) -> u64 { t.form_generation }
+
+/// Keeps [[DomTree.form_cache_generation]] moving even while this tree has nothing cached itself.
+pub fn DomTree.watch_form_cache(mut t: DomTree) -> u64 {
+    t.form_watched = true
+    t.form_generation
+}
+
+priv fn invalidate_form_caches(mut t: DomTree) {
+    t.form_generation = t.form_generation.wrapping_add(1)
+    if !t.form_ids.is_empty() { t.form_ids.clear() }
+    if !t.form_lists.is_empty() { t.form_lists.clear() }
+}
+
+/// Records that the parser associated `control` with `form`, which `parent` is outside of.
+pub fn DomTree.set_parser_form_owner(mut t: DomTree, control: NodeId, form: NodeId, parent: NodeId) {
+    if t.is_inclusive_ancestor(form, parent) { return }
+    invalidate_form_caches(mut t)
+    touch(mut t)
+    t.parser_form_owners.insert(control, form)
+}
+
+priv fn is_listed_control(n: Node) -> bool {
+    let .Some(name) = n.as_element() else { return false }
+    if !(name.ns is .Html) { return false }
+    for tag in ["button", "fieldset", "input", "object", "output", "select", "textarea"] {
+        if name.local == tag { return true }
+    }
+    false
+}
+
+priv fn is_html_form(t: DomTree, id: NodeId) -> bool {
+    match t.node(id) { .Some(n) => n.is_html("form"), .None => false }
+}
+
+/// The form a control belongs to: its `form` attribute, then the parser's association, then the
+/// nearest form above it.
+pub fn DomTree.form_owner(mut t: DomTree, control: NodeId) -> Option<NodeId> {
+    if !t.contains(control) { return .None }
+    if is_listed_control(t.nodes[control.index()]) {
+        let explicit = owned_attribute(t.nodes[control.index()], "form")
+        if explicit is .Some(id) && t.nodes[control.index()].connected {
+            if id == "" { return .None }
+            let .Some(root) = t.tree_scope_root(control) else { return .None }
+            if !t.form_ids.contains(root) {
+                let .Some(ids) = ids_in_tree(t, root) else { return .None }
+                t.form_ids.insert(root, move ids)
+            }
+            let .Some(ids) = t.form_ids.get_view(root) else { return .None }
+            let .Some(found) = ids.get_cloned_str(id) else { return .None }
+            return if is_html_form(t, found) { .Some(found) } else { .None }
+        }
+        if t.parser_form_owners.lookup(control) is .Some(owner)
+            && t.tree_scope_root(owner) is .Some(root) && t.tree_scope_root(control) == .Some(root) {
+            return .Some(owner)
+        }
+    }
+    let up = parent_of(t, control)
+    for _ in 0..=t.nodes.len() {
+        let .Some(id) = up else { return .None }
+        if !t.contains(id) { return .None }
+        if is_html_form(t, id) { return .Some(id) }
+        up = parent_of(t, id)
+    }
+    .None
+}
+
+/// The first element with each id in one tree, or `None` when the tree has a cycle.
+priv fn ids_in_tree(t: DomTree, root: NodeId) -> Option<std.SecureMap<str, NodeId>> {
+    let ids: std.SecureMap<str, NodeId> = std.SecureMap.with_key(t.hash_key)
+    let ok = visit_form_tree(t, root) { id, n, _ =>
+        if n.get_attribute("id") is .Some(v) && !ids.contains_str(v) { ids.insert(v.to_owned(), id) }
+    }
+    if ok { .Some(move ids) } else { .None }
+}
+
+/// Visits a subtree in document order with the nearest form above each node. Returns `false` when
+/// the tree has a cycle.
+priv fn visit_form_tree(t: DomTree, root: NodeId, visit: (NodeId, Node, Option<NodeId>) -> ()) -> bool {
+    let upcoming: Option<(NodeId, Option<NodeId>)> = .Some((root, .None))
+    let siblings: Vec<(NodeId, Option<NodeId>)> = []
+    let remaining = t.nodes.len()
+    while upcoming is .Some(step) {
+        if remaining == 0 { return false }
+        remaining -= 1
+        let id = step.0
+        let owner = step.1
+        let .Some(n) = t.node(id) else { return false }
+        visit(id, n, owner)
+        let sibling: Option<NodeId> = if id == root { .None } else { n.next_sibling }
+        if n.first_child is .Some(child) {
+            if sibling is .Some(s) { siblings.push((s, owner)) }
+            let inner: Option<NodeId> = if n.is_html("form") { .Some(id) } else { owner }
+            upcoming = .Some((child, inner))
+        } else if sibling is .Some(s) {
+            upcoming = .Some((s, owner))
+        } else {
+            upcoming = siblings.try_pop()
+        }
+    }
+    true
+}
+
+/// The listed controls a form owns, in tree order. `None` when `form` is not an HTML form.
+pub fn DomTree.form_controls(mut t: DomTree, form: NodeId) -> Option<Vec<NodeId>> {
+    if !is_html_form(t, form) { return .None }
+    if t.form_lists.lookup(form) is .Some(cached) { return .Some(cached) }
+    let form_id = match owned_attribute(t.nodes[form.index()], "id") {
+        .Some(id) => id
+        .None => ""
+    }
+    let has_parser_controls = false
+    for owner in t.parser_form_owners.values_view() {
+        if owner == form { has_parser_controls = true }
+    }
+    let root = form
+    if (t.nodes[form.index()].connected && form_id != "") || has_parser_controls {
+        let .Some(top) = t.tree_scope_root(form) else { return .None }
+        root = top
+    }
+    // A `form` attribute names the first element with that id, which may not be this form.
+    let first_with_id: Option<NodeId> = .None
+    let candidates: Vec<(NodeId, bool)> = []
+    let ok = visit_form_tree(t, root) { id, n, above =>
+        if form_id != "" && first_with_id is .None && has_id(t, id, form_id) { first_with_id = .Some(id) }
+        if is_listed_control(n) {
+            let explicit = n.connected && n.get_attribute("form") is .Some(_)
+            if explicit {
+                if form_id != "" && attribute_is(n, "form", form_id) { candidates.push((id, true)) }
+            } else {
+                let owner: Option<NodeId> = match t.parser_form_owners.lookup(id) { .Some(o) => .Some(o), .None => above }
+                if owner == .Some(form) { candidates.push((id, false)) }
+            }
+        }
+    }
+    if !ok { return .None }
+    let controls: Vec<NodeId> = []
+    for c in candidates {
+        if !c.1 || first_with_id == .Some(form) { controls.push(c.0) }
+    }
+    t.form_lists.insert(form, controls.clone())
+    .Some(controls)
+}
+
+/// The local name of an HTML element, or `None` for anything else.
+priv fn html_name(t: DomTree, id: NodeId) -> Option<view str> {
+    let .Some(n) = t.node(id) else { return .None }
+    let .Some(name) = n.as_element() else { return .None }
+    if name.ns is .Html { .Some(name.local) } else { .None }
+}
+
+priv fn is_one_of(t: DomTree, id: NodeId, tags: [str]) -> bool {
+    let .Some(name) = html_name(t, id) else { return false }
+    for tag in tags { if name == tag { return true } }
+    false
+}
+
+/// A select's options, without those inside a nested select, datalist or option.
+pub fn DomTree.select_options(t: DomTree, select: NodeId) -> Option<Vec<NodeId>> {
+    if !is_one_of(t, select, ["select"]) { return .None }
+    let options: Vec<NodeId> = []
+    let pending = t.children(select)
+    pending.reverse()
+    let remaining = t.nodes.len()
+    while pending.try_pop() is .Some(id) {
+        if remaining == 0 { return .None }
+        remaining -= 1
+        if is_one_of(t, id, ["option"]) {
+            options.push(id)
+        } else if !is_one_of(t, id, ["select", "datalist"]) {
+            let kids = t.children(id)
+            kids.reverse()
+            pending.append_copy(kids)
+        }
+    }
+    .Some(options)
+}
+
+/// An option's position in its select, or 0 when no select owns it.
+pub fn DomTree.option_index(t: DomTree, option: NodeId) -> Option<u64> {
+    if !is_one_of(t, option, ["option"]) { return .None }
+    let up = parent_of(t, option)
+    let remaining = t.nodes.len()
+    while up is .Some(id) {
+        if remaining == 0 { return .None }
+        remaining -= 1
+        if is_one_of(t, id, ["select"]) {
+            let .Some(options) = t.select_options(id) else { return .None }
+            return .Some(options.find_index({ o => o == option }) ?? 0)
+        }
+        if is_one_of(t, id, ["datalist", "option"]) { return .Some(0) }
+        up = parent_of(t, id)
+    }
+    .Some(0)
+}

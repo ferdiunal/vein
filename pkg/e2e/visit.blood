@@ -1,0 +1,138 @@
+/// Visiting the local test site over one HTTP/2 connection and checking every page. The address is
+/// fixed to this machine, so a load run can never reach anybody else's server.
+namespace e2e
+
+priv const PAGES: u64 = 240
+priv const LONG_PARAGRAPHS: u64 = 1500
+
+priv struct Flight { id: u32, page: u64, asked: u64, response: Response }
+
+pub struct Tally {
+    pub visited: u64 = 0
+    pub wire_bytes: u64 = 0
+    /// Nanoseconds from sending a request to a checked page.
+    pub times: Vec<u64> = []
+    /// What was wrong, for the first few faults, and how many there were.
+    pub faults: u64 = 0
+    pub notes: Vec<str> = []
+}
+
+priv fn Tally.fault(mut t: Tally, move note: str) {
+    t.faults += 1
+    if t.notes.len() < 10 { t.notes.push(move note) }
+}
+
+/// What is wrong with the answer for page `n`, or "".
+priv fn check_page(n: u64, r: Response) -> str {
+    if r.status != "200" { return "page $n: status ${r.status}" }
+    let .Some(t) = open_page(r) else { return "page $n: the body does not decode" }
+    let items = n % 60 + 5
+    let heading = text_of(t, "h1#baslik")
+    if heading != "Şehir ışıkları, çığ, ağ ve İstanbul & $n" { return "page $n: heading is $heading" }
+    if text_of(t, "title") != "Sayfa $n" { return "page $n: wrong title" }
+    if count_of(t, "ul > li.item") != items { return "page $n: ${count_of(t, "ul > li.item")} items, not $items" }
+    if count_of(t, "li.item:nth-child(odd) > a[href*='a|b=%zz']") != (items + 1) / 2 { return "page $n: wrong odd items" }
+    if attribute_of(t, "li.item:last-child > a", "href") != "/page/${(n + items - 1) % PAGES}?a|b=%zz" { return "page $n: wrong last link" }
+    if count_of(t, "table > tbody > tr") != 2 || count_of(t, "table td") != 3 { return "page $n: wrong table" }
+    let paragraphs = if n % 6 == 0 { LONG_PARAGRAPHS } else { 0 }
+    if count_of(t, "div.long > p > em") != paragraphs { return "page $n: wrong long text" }
+    ""
+}
+
+priv fn ask(mut c: h2.H2Conn, path: str, cookie: str, mut out: std.bytes.Bytes) -> u32 fails { h2.H2Error } {
+    let fields: Vec<h2.H2Field> = [
+        h2.H2Field.new(":method", "GET"), h2.H2Field.new(":authority", "127.0.0.1"), h2.H2Field.new(":scheme", "http")
+        h2.H2Field.new(":path", path), h2.H2Field.new("user-agent", AGENT), h2.H2Field.new("accept-encoding", "gzip, br")
+    ]
+    if cookie != "" { fields.push(h2.H2Field.new("cookie", cookie)) }
+    c.open_stream(move fields, true, mut out)?
+}
+
+/// Visits pages for `run_ns`, or `max_pages` of them, with `width` requests at a time.
+pub fn visit(port: u16, first: u64, width: u64, max_pages: u64, run_ns: u64) -> Tally
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.NotFound, h2.H2Error } {
+    let tally = Tally {}
+    let jar = net.CookieJar.new()?
+    let here = std.url.parse("http://127.0.0.1:$port/page/0")?
+    let root = std.url.parse("http://127.0.0.1:$port/cookies")?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let input = std.bytes.Bytes.new()
+    let c = h2.H2Conn.open_with_key(.Client, h2.H2Config.streaming(), std.crypto.SipKey.random()?, mut out)
+    let flights: Vec<Flight> = []
+    let next = first
+    let sent: u64 = 0
+    let ends = std.sys.Clock.now() + run_ns
+    loop {
+        while flights.len() < width && sent < max_pages && std.sys.Clock.now() < ends {
+            let page = next % PAGES
+            let id = ask(mut c, "/page/$page?a|b=%zz", jar.get_cookie_header(here), mut out)?
+            flights.push(Flight { id, page, asked: std.sys.Clock.now(), response: Response {} })
+            next += 1
+            sent += 1
+        }
+        if flights.len() == 0 { break }
+        if out.len() > 0 { std.sys.Net.send(fd, out.view_of())?; out.clear() }
+        input.clear()
+        let count = std.sys.Net.recv(fd, mut input)?
+        if count == 0 { tally.fault("the server closed the connection with ${flights.len()} pages open"); break }
+        tally.wire_bytes += count
+        let at: u64 = 0
+        loop {
+            let .Some(event) = c.receive_stream(input.view_of(), mut at, mut out)? else { break }
+            let ended: u32 = 0
+            match move event {
+                .Headers { stream, headers, end_stream } => {
+                    if find(flights, stream) is .Some(i) {
+                        for h in headers {
+                            let value = std.text.from_utf8_lossy(h.value.view_of())
+                            if h.named(":status") { flights[i].response.status = value }
+                            else if h.named("content-type") { flights[i].response.content_type = value }
+                            else if h.named("content-encoding") { flights[i].response.coding = value }
+                            else if h.named("set-cookie") { flights[i].response.cookies.push(value) }
+                        }
+                    }
+                    if end_stream { ended = stream }
+                }
+                .Data { stream, bytes, end_stream } => {
+                    c.release_stream_capacity(stream, bytes.len(), mut out)?
+                    if find(flights, stream) is .Some(i) { flights[i].response.body.push_bytes(bytes) }
+                    if end_stream { ended = stream }
+                }
+                .Reset { stream, code } => {
+                    tally.fault("stream $stream was reset with $code")
+                    if find(flights, stream) is .Some(i) { let _ = flights.swap_remove(i)? }
+                }
+                .GoAway { code, .. } => tally.fault("the server said goodbye with $code")
+                _ => ()
+            }
+            if ended != 0 && find(flights, ended) is .Some(i) {
+                let f = flights.swap_remove(i)?
+                for text in f.response.cookies { jar.set_cookie(text, here) }
+                let fault = check_page(f.page, f.response)
+                if fault != "" { tally.fault(fault) }
+                tally.visited += 1
+                tally.times.push(std.sys.Clock.now() - f.asked)
+            }
+        }
+    }
+    let inside = jar.get_cookie_header(here)
+    let outside = jar.get_cookie_header(root)
+    if !inside.contains("last=") || !inside.contains("seen") { tally.fault("cookies for a page: $inside") }
+    if !outside.contains("last=") || outside.contains("seen") || inside.contains("evil") { tally.fault("cookies for the root: $outside") }
+    tally
+}
+
+priv fn find(flights: Vec<Flight>, id: u32) -> Option<u64> {
+    for i in 0..flights.len() { if flights[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The time below which `share` percent of the visits finished, in microseconds.
+pub fn Tally.percentile(t: Tally, share: u64) -> u64 {
+    let sorted = t.times.clone()
+    sorted.sort()
+    if sorted.len() == 0 { 0 } else { sorted[(sorted.len() - 1) * share / 100] / 1000 }
+}

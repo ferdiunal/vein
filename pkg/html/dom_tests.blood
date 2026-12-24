@@ -1,0 +1,327 @@
+/// Tests of the tree and its serializer that parse HTML first. They find elements by name or id, because
+/// CSS selectors are a package above this one.
+namespace html
+
+test "test_outer_html" {
+    let t = parse_html(r#"<div id="test"><p>Hello</p></div>"#)
+    let html = t.outer_html(by_id(t, "test")?)
+    assert html.contains(r#"<div id="test">"#)
+    assert html.contains("<p>Hello</p>")
+    assert html.contains("</div>")
+}
+
+test "test_inner_html" {
+    let t = parse_html(r#"<div id="test"><p>Hello</p><p>World</p></div>"#)
+    let html = t.inner_html(by_id(t, "test")?)
+    assert html.contains("<p>Hello</p>")
+    assert html.contains("<p>World</p>")
+    assert !html.contains("<div")
+}
+
+test "test_serialize_attributes" {
+    let t = parse_html(r#"<a href="https://example.com" class="link">Click</a>"#)
+    let html = t.outer_html(first_named(t, "a")?)
+    assert html.contains("href=\"https://example.com\"")
+    assert html.contains("class=\"link\"")
+}
+
+test "test_serialize_special_chars" {
+    let t = parse_html("<p>Hello &amp; World &lt;3</p>")
+    let html = t.outer_html(first_named(t, "p")?)
+    assert html.contains("&amp;")
+    assert html.contains("&lt;")
+}
+
+/// Parses `html` and writes it out again.
+priv fn rewritten(html: str) -> str {
+    let t = parse_html(html)
+    t.inner_html(t.document())
+}
+
+test "textarea_and_title_text_is_escaped_so_it_cannot_close_its_element" {
+    let out = rewritten("<title>a &lt;/title&gt;&lt;script&gt;x&lt;/script&gt;</title><textarea>b &lt;/textarea&gt;&lt;script&gt;y&lt;/script&gt; &amp;amp;</textarea>")
+    let again = parse_html(out)
+    assert out.contains("<title>a &lt;/title&gt;&lt;script&gt;x&lt;/script&gt;</title>")
+    assert out.contains("<textarea>b &lt;/textarea&gt;&lt;script&gt;y&lt;/script&gt; &amp;amp;</textarea>")
+    assert all_named(again, again.document(), "script").is_empty()
+}
+
+test "raw_text_elements_keep_their_text_literal" {
+    for tag in ["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript"] {
+        let source = "<$tag>a < b && c > d</$tag>"
+        let t = parse_html(source)
+        assert t.outer_html(first_named(t, tag)?) == source
+    }
+    let t = parse_html("<plaintext>a < b & c")
+    assert t.inner_html(first_named(t, "plaintext")?) == "a < b & c"
+}
+
+test "style_and_script_text_in_foreign_content_is_escaped" {
+    let wrappers: [(str, str); 3] = [
+        ("<svg><style>", "</style></svg>"), ("<svg><script>", "</script></svg>"), ("<math><style>", "</style></math>"),
+    ]
+    for w in wrappers {
+        let out = rewritten("${w.0}&lt;img src=x onerror=1&gt;${w.1}")
+        let again = parse_html(out)
+        assert out.contains("&lt;img src=x onerror=1&gt;")
+        assert all_named(again, again.document(), "img").is_empty()
+    }
+}
+
+test "attribute_values_and_text_are_escaped_as_the_standard_says" {
+    let out = rewritten("<a title='&quot;&gt;&lt;img src=x&gt; a&nbsp;b &amp;amp;'>c&nbsp;d</a>")
+    let link = "<a title=\"&quot;&gt;&lt;img src=x&gt; a&nbsp;b &amp;amp;\">c&nbsp;d</a>"
+    let again = parse_html(out)
+    assert out.contains(link)
+    assert again.outer_html(first_named(again, "a")?) == link
+}
+
+test "an_attribute_value_cannot_end_a_raw_text_parent" {
+    // What a script can build with appendChild: an element inside a <noscript>, whose text the parser
+    // reads as raw text next time.
+    let t = parse_html("<noscript id=host></noscript>")
+    let host = by_id(t, "host")?
+    let attrs: Vec<dom.Attribute> = [dom.Attribute { name: dom.QualName.attr("title"), value: "</noscript><img src=x onerror=1>" }]
+    let child = t.new_node(.Element(dom.ElementData { name: dom.QualName.html("p"), attrs: move attrs }))
+    t.append_child(host, child)
+
+    let out = t.outer_html(host)
+    assert out == "<noscript id=\"host\"><p title=\"&lt;/noscript&gt;&lt;img src=x onerror=1&gt;\"></p></noscript>"
+    let again = parse_html(out)
+    assert all_named(again, again.document(), "img").is_empty()
+}
+
+test "elements_that_serialize_as_void_write_no_children_and_no_end_tag" {
+    let t = parse_html("<span id=host></span>")
+    let host = by_id(t, "host")?
+    for tag in ["br", "img", "basefont", "bgsound", "frame", "keygen", "param"] {
+        let void = new_element(mut t, tag)
+        let child = new_element(mut t, "b")
+        t.append_child(void, child)
+        t.append_child(host, void)
+        assert t.inner_html(void) == ""
+        assert t.outer_html(void) == "<$tag>"
+    }
+    assert t.inner_html(host) == "<br><img><basefont><bgsound><frame><keygen><param>"
+}
+
+priv fn new_svg_element(mut t: dom.DomTree, local: str, move attrs: Vec<dom.Attribute>) -> dom.NodeId {
+    t.new_node(.Element(dom.ElementData { name: dom.QualName { ns: .Svg, local: local.clone() }, attrs: move attrs }))
+}
+
+test "a_void_name_in_another_namespace_is_an_ordinary_element" {
+    let t = parse_html("<span id=host></span>")
+    let br = new_svg_element(mut t, "br", [])
+    let child = new_svg_element(mut t, "g", [])
+    t.append_child(br, child)
+    assert t.outer_html(br) == "<br><g></g></br>"
+    assert t.inner_html(br) == "<g></g>"
+}
+
+priv fn attribute_in(move ns: dom.Namespace, prefix: str, local: str) -> dom.Attribute {
+    let p: Option<str> = if prefix == "" { .None } else { .Some(prefix.clone()) }
+    dom.Attribute { name: dom.QualName { prefix: move p, ns: move ns, local: local.clone() }, value: "v" }
+}
+
+test "namespaced_attributes_are_written_with_their_fixed_prefix" {
+    let t = parse_html("<span id=host></span>")
+    let attrs: Vec<dom.Attribute> = [
+        attribute_in(.Xml, "abc", "lang"),
+        attribute_in(.XLink, "", "href"),
+        attribute_in(.Xmlns, "", "xmlns"),
+        attribute_in(.Xmlns, "x", "foo"),
+        attribute_in(.None, "", "plain"),
+        attribute_in(dom.Namespace.from_str("urn:other"), "o", "k"),
+    ]
+    let svg = new_svg_element(mut t, "svg", move attrs)
+    assert t.outer_html(svg) == r#"<svg xml:lang="v" xlink:href="v" xmlns="v" xmlns:foo="v" plain="v" o:k="v"></svg>"#
+}
+
+test "test_void_elements" {
+    let t = parse_html(r#"<img src="test.png"><br>"#)
+    let html = t.outer_html(first_named(t, "img")?)
+    assert html.contains("<img")
+    assert !html.contains("</img>")
+}
+
+test "comment_serialization_neutralizes_all_terminator_forms" {
+    // A comment ends on any of "-->", "--!>", a leading ">" or a leading "->", and `createComment`
+    // takes any string. Written out carelessly, the <img> would become live markup.
+    let payloads = [
+        "><img src=x onerror=alert(1)>",
+        "-><img src=x>",
+        "a--!><img src=x>",
+        "a--><img src=x>",
+    ]
+    for payload in payloads {
+        let t = parse_html(r#"<div id="host"></div>"#)
+        let host = by_id(t, "host")?
+        let comment = t.new_node(.Comment(payload.clone()))
+        t.append_child(host, comment)
+        let serialized = t.outer_html(host)
+        let reparsed = parse_html(serialized)
+        assert all_named(reparsed, reparsed.document(), "img").is_empty()
+        let start = std.text.find(serialized, "<!--")? + 4
+        let end = std.text.find_from(serialized, "-->", start)?
+        assert !serialized[start..end].contains(">")
+    }
+}
+
+test "host_serialization_excludes_its_native_shadow_tree" {
+    let t = parse_html(r#"<x-card id="host"><span id="light">light</span></x-card>"#)
+    let host = by_id(t, "host")?
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow = new_element(mut t, "strong")
+    let shadow_text = t.new_node(.Text("shadow"))
+    t.append_child(root, shadow)
+    t.append_child(shadow, shadow_text)
+
+    assert t.inner_html(host) == r#"<span id="light">light</span>"#
+    assert t.outer_html(host) == r#"<x-card id="host"><span id="light">light</span></x-card>"#
+    assert t.inner_html(root) == "<strong>shadow</strong>"
+}
+
+test "is_descendant_agrees_with_the_collected_subtree" {
+    let t = parse_html("<!doctype html><html><head><title>t</title></head><body><div id=a><p>one<b>two</b></p><template><i>inert</i></template></div><section><div id=host><span>light</span></div></section></body></html>")
+    let host = by_id(t, "host")?
+    let root = t.attach_shadow_root(host, .Open)?
+    let inside = t.new_node(.Text("shadow"))
+    t.append_child(root, inside)
+    let detached = t.new_node(.Text("detached"))
+    let removed = t.new_node(.Text("removed"))
+    t.remove(removed)
+    let all = [dom.NodeId.new(i.to_u32()) for i in 0..t.len() + 2]
+    all.append_copy([root, inside, detached, removed])
+    for ancestor in all {
+        let subtree = t.descendants(ancestor)
+        for node in all { assert t.is_descendant(ancestor, node) == subtree.contains(node) }
+    }
+}
+
+priv fn walked(t: dom.DomTree, root: dom.NodeId) -> Vec<dom.NodeId> {
+    let found: Vec<dom.NodeId> = []
+    let w = t.walk(root)
+    while w.next(t) is .Some(id) { found.push(id) }
+    found
+}
+
+test "streaming_descendants_match_snapshots_and_keep_shadow_roots_separate" {
+    let t = parse_html("<!doctype html><main id='root'>text<!--gap--><div><i></i><b></b></div><p></p></main><aside id='host'></aside>")
+    let host = by_id(t, "host")?
+    let shadow = t.attach_shadow_root(host, .Open)?
+    let child = new_element(mut t, "span")
+    t.append_child(shadow, child)
+    let roots = t.descendants(t.document())
+    roots.append_copy([t.document(), shadow, child])
+    for root in roots { assert walked(t, root) == t.descendants(root) }
+    assert !walked(t, t.document()).contains(child)
+    assert walked(t, shadow) == [child]
+    t.detach(child)
+    assert walked(t, shadow).is_empty()
+    assert walked(t, child).is_empty()
+}
+
+test "form_caches_ignore_unrelated_attributes_and_track_owner_identity" {
+    let t = parse_html("<form id=f><input id=inside></form><input id=outside form=f>")
+    let form = by_id(t, "f")?
+    let outside = by_id(t, "outside")?
+    let _ = t.watch_form_cache()
+    assert t.form_owner(outside) == .Some(form)
+    assert t.form_controls(form) is .Some(both) && both.len() == 2
+    let initial = t.form_cache_generation()
+    let edits: [(str, str); 4] = [("class", "changed"), ("style", "color:red"), ("value", "new"), ("name", "field")]
+    for edit in edits {
+        let _ = t.with_node_mut(outside) { mut n => n.set_attribute(edit.0, edit.1) }
+        assert t.form_cache_generation() == initial
+        assert t.form_owner(outside) == .Some(form)
+        assert t.form_controls(form) is .Some(both) && both.len() == 2
+    }
+    let _ = t.with_node_mut(form) { mut n => n.set_attribute("id", "changed") }
+    assert t.form_cache_generation() != initial
+    assert t.form_owner(outside) is .None
+    let _ = t.with_node_mut(form) { mut n =>
+        let _ = n.edit_element { mut e => e.name.ns = dom.Namespace.from_str("urn:foreign") }
+    }
+    assert t.form_controls(form) is .None
+}
+
+test "form_owner_parser_form_moves_do_not_restore_association" {
+    let t = parse_html("<table><form id=f><tr><td><input id=a></td></tr></form></table>")
+    let form = by_id(t, "f")?
+    let input = by_id(t, "a")?
+    assert t.form_owner(input) == .Some(form)
+    assert t.form_controls(form) == .Some([input])
+    t.append_child(t.document(), form)
+    assert t.form_owner(input) is .None
+    assert t.form_controls(form) == .Some([])
+    t.detach(form)
+    t.append_child(t.document(), form)
+    assert t.form_owner(input) is .None
+}
+
+/// The first light child of the host with this id, and the slot in its shadow tree.
+priv fn light_and_slot(t: dom.DomTree, id: str) -> (dom.NodeId, dom.NodeId) fails { std.NotFound } {
+    let host = by_id(t, id)?
+    let .Some(root) = t.shadow_root(host) else { fail std.NotFound {} }
+    (t.children(host)[0], t.children(root)[1])
+}
+
+test "identical_slot_names_stay_scoped_to_each_shadow_root" {
+    let t = parse_html("<x-a id=a><template shadowrootmode=open><i></i><slot></slot></template>one</x-a><x-b id=b><template shadowrootmode=open><i></i><slot></slot></template>two</x-b>")
+    let one = light_and_slot(t, "a")?
+    let two = light_and_slot(t, "b")?
+    for pair in [one, two, one] {
+        assert t.assigned_slot(pair.0) == .Some(pair.1)
+        assert t.assigned_nodes(pair.1) == .Some([pair.0])
+    }
+}
+
+// Slot queries must not copy a page. `pkg/selectors` has the same kind of test.
+
+test "slot_queries_do_not_copy_unrelated_attributes_or_text" {
+    let payload = std.text.repeat("x", 64 * 1024)
+    let t = parse_html("<x-card id=host><b id=light slot=title data-payload='$payload'></b>$payload</x-card><div id=outside data-payload='$payload'></div><div id=source><slot id=named name=title data-payload='$payload'></slot><slot id=default></slot></div>")
+    let host = by_id(t, "host")?
+    let light = by_id(t, "light")?
+    let text = t.children(host)[1]
+    let outside = by_id(t, "outside")?
+    let named = by_id(t, "named")?
+    let default_slot = by_id(t, "default")?
+    let root = t.attach_shadow_root(host, .Open)?
+    t.append_child(root, named)
+    t.append_child(root, default_slot)
+
+    let before = std.perf.heap_bytes()
+    let is_slot = t.is_html_slot_element(named)
+    let is_div_slot = t.is_html_slot_element(outside)
+    let outside_slot = t.assigned_slot(outside)
+    let light_slot = t.assigned_slot(light)
+    let text_slot = t.assigned_slot(text)
+    let to_named = t.assigned_nodes(named)
+    let to_default = t.assigned_nodes(default_slot)
+    let bytes = std.perf.heap_bytes() - before
+    assert is_slot && !is_div_slot && outside_slot is .None
+    assert light_slot == .Some(named) && text_slot == .Some(default_slot)
+    assert to_named == .Some([light]) && to_default == .Some([text])
+    // Small traversal vectors are allowed. Copying a 64 KiB payload is not.
+    assert bytes < 4096
+}
+
+test "first_slot_queries_do_not_snapshot_the_whole_shadow_tree" {
+    let filler = std.text.repeat("<i></i>", 4096)
+    let t = parse_html("<x-card id=host><b id=light slot=title></b></x-card><div id=source><slot id=first name=title></slot>$filler</div>")
+    let host = by_id(t, "host")?
+    let light = by_id(t, "light")?
+    let source = by_id(t, "source")?
+    let first = by_id(t, "first")?
+    let root = t.attach_shadow_root(host, .Open)?
+    for child in t.children(source) { t.append_child(root, child) }
+
+    let before = std.perf.heap_bytes()
+    let slot = t.assigned_slot(light)
+    let slot_bytes = std.perf.heap_bytes() - before
+    let nodes = t.assigned_nodes(first)
+    let nodes_bytes = std.perf.heap_bytes() - before - slot_bytes
+    assert slot == .Some(first) && nodes == .Some([light])
+    assert slot_bytes < 4096 && nodes_bytes < 4096
+}

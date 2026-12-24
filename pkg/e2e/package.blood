@@ -1,0 +1,19 @@
+/// End-to-end and load checks: whole pages from a local HTTP/2 server through every finished package.
+Package {
+    name: "e2e"
+    entry: "e2e.main"
+    caps: [.Net, .Stdio, .Env, .Clock, .Random, .Fs]
+    // It has no C code of its own, but one of its layers calls the C code of `wire`.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "h2" }
+        Dep { name: "ssrf", caps: [.Env] }
+        Dep { name: "wire", caps: [.Net, .Clock, .Fs], allow_ffi: true }
+        Dep { name: "brotli" }
+        Dep { name: "encoding" }
+        Dep { name: "dom" }
+        Dep { name: "html" }
+        Dep { name: "selectors" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Random] }
+    ]
+}

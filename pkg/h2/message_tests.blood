@@ -1,0 +1,28 @@
+/// What the tests need to write a request in one line. A browser builds its fields itself, in the order
+/// that it wants them.
+namespace h2
+
+@derive(Copy, Eq)
+priv enum Method { Get, Head, Post, Put, Delete, Options, Trace, Connect }
+
+@derive(Copy, Eq)
+priv enum Scheme { Http, Https }
+
+priv struct Url { scheme: Scheme, host: str, port: u16, target: str }
+
+@derive(Copy)
+priv struct BadUrl {}
+
+priv fn request_message(method: Method, url: Url) -> H2Message fails { BadUrl } {
+    let name = match method {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE"
+        .Options => "OPTIONS", .Trace => "TRACE"
+        .Connect => fail BadUrl {}
+    }
+    let is_default = url.port == (if url.scheme is .Https { 443 } else { 80 })
+    H2Message { headers: [
+        H2Field.new(":method", name), H2Field.new(":scheme", if url.scheme is .Https { "https" } else { "http" })
+        H2Field.new(":authority", if is_default { url.host.clone() } else { "${url.host}:${url.port}" })
+        H2Field.new(":path", url.target)
+    ] }
+}

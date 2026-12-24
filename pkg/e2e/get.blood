@@ -1,0 +1,39 @@
+/// One request to a real server, over the project's own connections and TLS.
+namespace e2e
+
+/// The machine's resolver, without the addresses that a public page must not reach.
+priv layer Guarded: wire.Resolver needs { wire.Native, std.sys.Poll, std.sys.Clock } {
+    fn resolve(host: str, mut waiter: wire.Waiter) -> Vec<std.sys.IpAddr> fails { wire.Unresolved } {
+        let found = wire.lookup(host, mut waiter)?
+        for ip in found {
+            if ssrf.is_forbidden_ip(ip) { fail wire.Unresolved { blocked: true, message: "$host is on a private network" } }
+        }
+        found
+    }
+}
+
+/// Gets `address` once and writes the decoded body to `file`. Redirects are not followed.
+priv fn show_get(address: str, file: str) -> bool
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, wire.InvalidHeader } {
+    let request = wire.Request.new("GET", std.url.parse(address)?)
+    request.headers.append("User-Agent", AGENT)?
+    request.headers.append("Accept", "text/html")?
+    let started = std.sys.Clock.now()
+    let body: Vec<u8> = []
+    let result = try {
+        let client = wire.Client.open(wire.Config {})?
+        defer wire.Client.close(move client)
+        let answer = client.send(request)?
+        defer wire.Response.close(move answer)
+        let headers_us = (std.sys.Clock.now() - started) / 1000
+        let kind = answer.headers.get("content-type") ?? "none"
+        let coding = answer.headers.get("content-encoding") ?? "none"
+        std.sys.Stdio.eprintln("status ${answer.status}, type $kind, coding $coding, tries ${answer.tries}, headers after $headers_us us")
+        answer.read_all(mut body)?
+    }
+    if result is .Err(e) { std.sys.Stdio.eprintln("${std.text.show(e.kind)}: ${e.message}") }
+    std.sys.Fs.write(file, body)?
+    std.sys.Stdio.eprintln("${body.len()} bytes in ${(std.sys.Clock.now() - started) / 1000} us")
+    result is .Ok(_)
+}

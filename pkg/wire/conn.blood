@@ -1,0 +1,188 @@
+/// A connection: a socket, and the TLS sessions on it. It moves bytes and knows no HTTP. Nothing here
+/// waits except [[wait]], so whoever owns the connection decides how reading and writing mix.
+namespace wire
+
+priv linear struct Conn {
+    fd: std.os.Fd
+    /// From the outside in: the session with an https proxy, then the one with the server.
+    sessions: Vec<u64>
+    /// Bytes for the socket, encrypted. The first `sent` are gone.
+    out: std.bytes.Bytes
+    sent: u64
+    /// What the other side said, decrypted. Whoever uses bytes removes them.
+    input: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+priv enum Pulled {
+    Data
+    /// Something arrived, but only for the TLS session. Look at the clock, then call again: a server could
+    /// send nothing else for as long as it likes.
+    Busy
+    Blocked
+    Closed
+}
+
+priv const READ_STEP: u64 = 65_536
+/// The most that one TLS record holds.
+priv const RECORD: u64 = 16_384
+
+priv fn new_conn(move fd: std.os.Fd) -> Conn {
+    Conn { fd, sessions: [], out: std.bytes.Bytes.new(), sent: 0, input: std.bytes.Bytes.new() }
+}
+
+/// Says goodbye if that takes no waiting, and frees everything.
+priv fn close_conn(move c: Conn) needs { std.sys.Net, Native } {
+    let depth = c.sessions.len()
+    if depth > 0 && c.out.is_empty() {
+        Native.tls_close(c.sessions[depth - 1])
+        // The other side may be long gone, and then nobody is there to tell.
+        if (try seal_and_flush(mut c)) is .Err(_) { c.out.clear() }
+    }
+    let Conn { fd, sessions, .. } = c
+    for s in sessions { Native.tls_free(s) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn seal_and_flush(mut c: Conn) -> bool needs { std.sys.Net, Native } fails { Error } {
+    seal(mut c)?
+    flush(mut c)?
+}
+
+/// Reads what has arrived onto the end of `input`. Before you wait, call it until it is `Blocked`, because
+/// a session can hold more than it gives at once.
+priv fn pull(mut c: Conn) -> Pulled needs { std.sys.Net, Native } fails { Error } {
+    let fresh = std.bytes.Bytes.new()
+    let result = pull_from(mut c, c.sessions.len(), mut fresh)?
+    c.input.push_bytes(fresh.view_of())
+    // Reading can make a session answer, to a new key for example.
+    if !c.sessions.is_empty() { seal(mut c)? }
+    result
+}
+
+/// Reads through the first `depth` sessions. With none, that is the socket itself.
+priv fn pull_from(mut c: Conn, depth: u64, mut into: std.bytes.Bytes) -> Pulled needs { std.sys.Net, Native } fails { Error } {
+    if depth == 0 {
+        return match try std.sys.Net.recv_upto(c.fd, mut into, READ_STEP) {
+            .Ok(0) => .Closed
+            .Ok(_) => .Data
+            .Err(e) => if e.kind is .WouldBlock { .Blocked } else { fail broken(e) }
+        }
+    }
+    let session = c.sessions[depth - 1]
+    let room = Vec.zeroed_u8(RECORD)
+    let fed = false
+    loop {
+        let n = Native.tls_read(session, mut room.view_of_mut())
+        if n > 0 {
+            into.push_bytes(room.view_of()[..n.to_u64()])
+            return .Data
+        }
+        if n == 0 { return .Closed }
+        if n == -2 { fail session_error(session) }
+        if fed { return .Busy }
+        let raw = std.bytes.Bytes.new()
+        match pull_from(mut c, depth - 1, mut raw)? {
+            .Data => if !Native.tls_feed(session, raw.view_of()) { fail session_error(session) }
+            .Busy => return .Busy
+            .Blocked => return .Blocked
+            // Someone on the way may have cut it, so this is not a proper end.
+            .Closed => fail error(.Reset, "the connection closed in the middle of the TLS session")
+        }
+        fed = true
+    }
+}
+
+/// Queues bytes for the other side. [[flush]] sends them.
+priv fn push(mut c: Conn, data: [u8]) needs { Native } fails { Error } {
+    let depth = c.sessions.len()
+    if depth == 0 { return c.out.push_bytes(data) }
+    if !Native.tls_write(c.sessions[depth - 1], data) { fail session_error(c.sessions[depth - 1]) }
+    seal(mut c)?
+}
+
+/// Moves what the sessions have for the other side outwards, into `out`.
+priv fn seal(mut c: Conn) needs { Native } fails { Error } {
+    let depth = c.sessions.len()
+    let room = Vec.zeroed_u8(RECORD)
+    while depth > 0 {
+        depth -= 1
+        loop {
+            let n = Native.tls_drain(c.sessions[depth], mut room.view_of_mut())
+            if n == 0 { break }
+            if depth == 0 {
+                c.out.push_bytes(room.view_of()[..n])
+            } else if !Native.tls_write(c.sessions[depth - 1], room.view_of()[..n]) {
+                fail session_error(c.sessions[depth - 1])
+            }
+        }
+    }
+}
+
+/// Sends as much as the socket takes. True when everything is gone.
+priv fn flush(mut c: Conn) -> bool needs { std.sys.Net } fails { Error } {
+    while c.sent < c.out.len() {
+        match try std.sys.Net.send_from(c.fd, c.out, c.sent) {
+            .Ok(n) => c.sent += n
+            .Err(e) => if e.kind is .WouldBlock { return false } else { fail broken(e) }
+        }
+    }
+    c.out.clear()
+    c.sent = 0
+    true
+}
+
+/// Waits until the socket has something to read, or takes more of what is queued.
+priv fn wait(c: Conn, mut w: Waiter) needs { Services } fails { Error } {
+    watch(mut w, raw_fd(c.fd), !c.out.is_empty())?
+    pause(mut w, .None)?
+}
+
+/// Sends everything that is queued, for a conversation in turns.
+priv fn flush_all(mut c: Conn, mut w: Waiter) needs { Services } fails { Error } {
+    while !flush(mut c)? { wait(c, mut w)? }
+}
+
+/// Starts TLS inside whatever the connection already has. `host` has no brackets.
+priv fn start_tls(mut c: Conn, context: u64, host: str, alpn: [u8], mut w: Waiter) needs { Services } fails { Error } {
+    let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    // `example.com.` is a full name too, but certificates never spell it that way.
+    let name = if host.ends_with(".") { host[..host.len() - 1] } else { host }
+    let session = Native.tls_new(context, std.bytes.of_str(name), address is .Some(_), alpn)
+    if session == 0 { fail error(.Tls, "TLS cannot start for this host") }
+    c.sessions.push(session)
+    let outer = c.sessions.len() - 1
+    loop {
+        check_time(w)?
+        let state = Native.tls_handshake(session)
+        if state < 0 {
+            let why = session_error(session)
+            // The other side hears why, if it still listens.
+            if (try seal_and_flush(mut c)) is .Err(_) { c.out.clear() }
+            fail why
+        }
+        seal(mut c)?
+        let sent = flush(mut c)?
+        if state == 1 {
+            if !sent { flush_all(mut c, mut w)? }
+            return
+        }
+        let raw = std.bytes.Bytes.new()
+        match pull_from(mut c, outer, mut raw)? {
+            .Data => if !Native.tls_feed(session, raw.view_of()) { fail session_error(session) }
+            .Busy => {}
+            .Blocked => wait(c, mut w)?
+            .Closed => fail error(.Reset, "the connection closed during the TLS handshake")
+        }
+    }
+}
+
+priv fn session_error(session: u64) -> Error needs { Native } {
+    let text = Vec.zeroed_u8(512)
+    text.truncate(Native.tls_error(session, mut text.view_of_mut()))
+    error(.Tls, std.text.from_utf8_lossy(text))
+}
+
+priv fn broken(e: std.sys.IoError) -> Error { error(.Reset, "the connection broke: ${io_text(e)}") }
+
+priv fn raw_fd(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }

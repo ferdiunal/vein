@@ -1,0 +1,97 @@
+/// Large and hostile input. A step budget stops a parse that takes quadratic time, on any machine.
+///
+/// The compiler counts steps in all of a test that uses a budget, which makes it several times slower.
+/// So the tests without one stay apart.
+namespace html
+
+/// About twice what the largest input here needs. Looking through the whole stack, or through all
+/// attributes, for each tag takes more than that.
+@budget(max_steps: 1_000_000_000)
+priv fn parse_in_budget(text: str) -> dom.DomTree { parse_html(text) }
+
+test "more than a megabyte of ordinary markup" {
+    let card = "<div class=\"card\"><h2 id=x>Title &amp; more</h2>\r\n<p>Some <b>bold</b> and <a href=\"/a?b=c&d=e\">a link</a>.<ul><li>One<li>Two</ul><img src=i></div>\n"
+    let count: u64 = 9_000
+    let page = "<!DOCTYPE html><title>t</title>${std.text.repeat(card, count)}"
+    assert page.len() > 1 << 20
+    let t = parse_in_budget(page)
+    let body = first_named(t, "body")?
+    assert element_children(t, body).len() == count
+    assert all_named(t, body, "li").len() == count * 2
+    assert t.text_content(body) == std.text.repeat("Title & more\nSome bold and a link.OneTwo\n", count)
+}
+
+test "a megabyte in one text, one comment and one attribute" {
+    let n: u64 = 1 << 20
+    let t = parse_html("<!--${std.text.repeat("-", n)}--><p title='${std.text.repeat("& ", n / 2)}'>${std.text.repeat("<\n", n / 2)}")
+    assert t.node(t.children(t.document())[0]) is .Some(c) && c.data is .Comment(text) && text.len() == n
+    let p = first_named(t, "p")?
+    assert t.text_content(p).len() == n
+    assert t.node(p) is .Some(e) && e.get_attribute("title") is .Some(title) && title.len() == n
+}
+
+test "a hundred thousand nested tags in linear time" {
+    assert parse_in_budget(std.text.repeat("<div>", 100_000)).len() == 100_004
+}
+
+test "a hundred thousand nested tags of other kinds, parsed and written out" {
+    let count: u64 = 100_000
+    // A template's contents are a node of their own.
+    let kinds: [(str, u64); 4] = [("<b>", 1), ("<x-y>", 1), ("<template>", 2), ("<svg><g>", 2)]
+    for kind in kinds {
+        let markup = std.text.repeat(kind.0, count)
+        let t = parse_html(markup)
+        assert t.len() == 4 + count * kind.1
+        assert t.inner_html(t.document()).len() > markup.len() * 2
+    }
+}
+
+test "no rule looks through the whole stack for each tag" {
+    let count: u64 = 8_000
+    let deep = std.text.repeat("<div>", count)
+    let pages: [str; 11] = [
+        "$deep${std.text.repeat("<li></li>", count)}",
+        "$deep${std.text.repeat("<table></table>", count)}",
+        "$deep${std.text.repeat("<form></form>", count)}",
+        "<b>$deep${std.text.repeat("<p><b>x", count)}",
+        "<p><button>$deep",
+        "${std.text.repeat("<foo>", count)}${std.text.repeat("</bar>", count)}",
+        "<svg>${std.text.repeat("<g>", count)}${std.text.repeat("</x>", count)}",
+        std.text.repeat("<b><p></b>", count),
+        std.text.repeat("<table><tr><td>", count),
+        "<table>${std.text.repeat("a<tr>", count)}",
+        std.text.repeat("<a href=x>y", count),
+    ]
+    for page in pages { assert parse_in_budget(page).len() >= count }
+}
+
+test "a tag with twenty thousand attributes, each written twice" {
+    let attrs: str = ""
+    for i in 0..20_000 { attrs.push(" a$i a$i=x") }
+    let t = parse_in_budget("<body$attrs><body b$attrs>")
+    assert t.node(first_named(t, "body")?) is .Some(n) && n.attrs() is .Some(found) && found.len() == 20_001
+}
+
+test "tags that keep adding attributes to the body and the root" {
+    let count: u64 = 20_000
+    let page: str = "<body>"
+    for i in 0..count { page.push("<body b$i=1 b0=2><html r$i=1>") }
+    let t = parse_in_budget(page)
+    let body = first_named(t, "body")?
+    let root = first_named(t, "html")?
+    let .Some(b) = t.node(body) else { fail std.NotFound {} }
+    let .Some(r) = t.node(root) else { fail std.NotFound {} }
+    assert b.data is .Element(e) && e.attrs.len() == count && e.attrs[0].value == "1"
+    assert r.data is .Element(h) && h.attrs.len() == count
+}
+
+test "one huge tag does not slow down the large tags after it" {
+    let page: str = "<p"
+    for i in 0..100_000 { page.push(" a$i") }
+    let large: str = "><p"
+    for i in 0..33 { large.push(" a$i") }
+    page.push(std.text.repeat(large, 5_000))
+    page.push(">")
+    let t = parse_in_budget(page)
+    assert all_named(t, t.document(), "p").len() == 5_001
+}

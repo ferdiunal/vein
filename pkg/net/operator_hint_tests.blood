@@ -1,0 +1,46 @@
+/// Tests of the advice about private networks.
+namespace net
+
+test "local_denials_offer_the_existing_operator_opt_in" {
+    for message in [
+        "Access to localhost domain 'localhost' is not allowed"
+        "Request blocked: Access to localhost domain 'localhost' is not allowed"
+        "Network error: Request blocked: Access to private/internal IP address 127.0.0.1 is not allowed"
+        "Network error: Network error: Access to localhost domain 'app.localhost' is not allowed"
+        "Access to private/internal IP address 127.0.0.1 is not allowed"
+        "Access to private/internal IP address 192.168.1.1 is not allowed"
+        "Access to private/internal IP address 10.0.0.1 is not allowed"
+        "Access to private/internal IPv6 address ::1 is not allowed"
+        "Access to private/internal IPv6 address fd12::1 is not allowed"
+        "Access to private/internal IPv6 address ::ffff:127.0.0.1 is not allowed"
+        "Request blocked: http://app.example.test/: error sending request: dns error: SSRF blocked: 'app.example.test' resolves to forbidden address 127.0.0.1"
+        "Request blocked: http://app.example.test/: SSRF blocked: 'app.example.test' resolves to forbidden address fd12::1"
+    ] {
+        let hint = private_network_error_hint(message) ?? ""
+        std.test.assert_msg(hint.contains("--allow-private-network"), message)
+        std.test.assert_msg(hint.contains("VEIN_ALLOW_PRIVATE_NETWORK=1"), message)
+    }
+}
+
+test "metadata_special_ranges_and_unrelated_errors_do_not_get_a_hint" {
+    for message in [
+        "Access to private/internal IP address 169.254.169.254 is not allowed"
+        "Network error: Request blocked: Access to private/internal IP address 169.254.169.254 is not allowed"
+        "Access to private/internal IP address 100.100.100.200 is not allowed"
+        "Access to private/internal IPv6 address fd00:ec2::254 is not allowed"
+        "Access to private/internal IPv6 address fe80::1 is not allowed"
+        "Access to private/internal IPv6 address ::ffff:169.254.169.254 is not allowed"
+        "Access to private/internal IP address 198.18.0.1 is not allowed"
+        "Access to private/internal IP address 0.0.0.0 is not allowed"
+        "Access to localhost domain 'example.com' is not allowed"
+        "Network error: certificate verify failed"
+        "Request blocked: http://app.example.test/: SSRF blocked: 'app.example.test' resolves to forbidden address 169.254.169.254"
+        "Request blocked: http://app.example.test/: SSRF blocked: 'app.example.test' resolves to forbidden address fd00:ec2::254"
+        "Request blocked: http://app.example.test/: SSRF blocked: 'app.example.test' resolves to forbidden address 100.100.100.200"
+        "Network error: SSRF blocked: 'app.example.test' resolves to forbidden address 127.0.0.1"
+        "Request blocked: unrelated error mentioning resolves to forbidden address 127.0.0.1"
+        "Access to private/internal IP address invalid is not allowed"
+    ] {
+        std.test.assert_msg(private_network_error_hint(message) is .None, message)
+    }
+}

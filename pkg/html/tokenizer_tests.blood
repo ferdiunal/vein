@@ -1,0 +1,227 @@
+/// The tokenizer: characters and references, tags and attributes, raw text, comments and doctypes, and
+/// what an input that ends in the middle of any of them leaves behind.
+namespace html
+
+test "character references in text take the longest name and need no semicolon" {
+    assert wrong_bodies([
+        ("&lt;&amp;&#65;&#x42;&#X43;", "&lt;&amp;ABC"),
+        ("&notin; &notit; &not", "\u{2209} \u{ac}it; \u{ac}"),
+        ("&copy2026 &ampx", "\u{a9}2026 &amp;x"),
+        ("&CounterClockwiseContourIntegral;", "\u{2233}"),
+        ("&NotEqualTilde;&fjlig;", "\u{2242}\u{338}fj"),
+        // Names that only exist with a semicolon, no names at all, and a lone ampersand.
+        ("&alpha &unknown; &; & &&", "&amp;alpha &amp;unknown; &amp;; &amp; &amp;&amp;"),
+    ]) == ""
+}
+
+test "every named reference decodes to the characters in the table" {
+    let count: u64 = 0
+    for line in std.text.lines(ENTITIES) {
+        let parts = std.text.split(line, " ")
+        let expected: str = ""
+        for hex in parts[1..] {
+            let one = parse_fragment("&#x$hex;")
+            expected.push(one.text_content(one.document()))
+        }
+        let t = parse_fragment("&${parts[0]}")
+        assert t.text_content(t.document()) == expected
+        count += 1
+    }
+    assert count == 2231
+}
+
+test "numeric references replace what no character has, and read C1 as windows-1252" {
+    assert wrong_bodies([
+        ("&#0;&#xD800;&#xDFFF;&#x110000;&#99999999999999999999;", "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"),
+        ("&#128;&#x9F;&#x81;", "\u{20ac}\u{178}\u{81}"),
+        ("&#65 &#x42z &#x1F600;", "A Bz \u{1f600}"),
+        ("&#; &#x; &#xg; &#", "&amp;#; &amp;#x; &amp;#xg; &amp;#"),
+        ("a&#13;b", "a\rb"),
+    ]) == ""
+}
+
+test "a query string in an attribute keeps names without a semicolon" {
+    assert wrong_bodies([
+        ("<a href='?a=b&copy=c&lt;d&amp;e&not'>", "<a href=\"?a=b&amp;copy=c&lt;d&amp;e\u{ac}\"></a>"),
+        ("<a href=?x&notit=1&copy;>", "<a href=\"?x&amp;notit=1\u{a9}\"></a>"),
+        ("<a href=\"&copy \">", "<a href=\"\u{a9} \"></a>"),
+    ]) == ""
+}
+
+test "line breaks become LF everywhere" {
+    assert wrong_bodies([
+        ("a\r\nb\rc\n\rd\r\r\ne", "a\nb\nc\n\nd\n\ne"),
+        ("<p\r\ntitle='x\r\ny\rz'\r>", "<p title=\"x\ny\nz\"></p>"),
+        ("<textarea>\r\n\r\na</textarea>", "<textarea>\na</textarea>"),
+        ("<xmp>a\r\nb\r</xmp>", "<xmp>a\nb\n</xmp>"),
+    ]) == ""
+    assert wrong_outlines([("<!--a\r\nb\rc-->", "| <!-- a\nb\nc -->\n")]) == ""
+}
+
+test "NUL is dropped from the body and replaced everywhere else" {
+    assert wrong_bodies([
+        ("a\0b", "ab"),
+        ("<x\0y a\0='b\0' c=\0>", "<x\u{fffd}y a\u{fffd}=\"b\u{fffd}\" c=\"\u{fffd}\"></x\u{fffd}y>"),
+        ("<p><style>\0</style><textarea>\0</textarea>", "<p><style>\u{fffd}</style><textarea>\u{fffd}</textarea></p>"),
+        ("<svg>\0a</svg>", "<svg>\u{fffd}a</svg>"),
+        ("<table>\0a\0</table>", "a<table></table>"),
+        ("<plaintext>\0", "<plaintext>\u{fffd}</plaintext>"),
+    ]) == ""
+    assert wrong_outlines([
+        ("<!--\0-\0--\0-->", "| <!-- \u{fffd}-\u{fffd}--\u{fffd} -->\n"),
+        ("<!DOCTYPE \0a\0 PUBLIC '\0' '\0'>", "| <!DOCTYPE \u{fffd}a\u{fffd} \"\u{fffd}\" \"\u{fffd}\">\n"),
+    ]) == ""
+}
+
+test "tag and attribute names are lowered, and a repeated attribute is dropped" {
+    assert wrong_bodies([
+        ("<DIV ID=A Class='B' class=c>x</dIv>", "<div id=\"A\" class=\"B\">x</div>"),
+        ("<p a b=1 c = 2 d='' e=\"x\"f=y / g/h>", "<p a=\"\" b=\"1\" c=\"2\" d=\"\" e=\"x\" f=\"y\" g=\"\" h=\"\"></p>"),
+        ("<p =x =y=z a==b \"'<=1>", "<p =x=\"y=z\" a=\"=b\" \"'<=\"1\"></p>"),
+        ("<p a=>x", "<p a=\"\">x</p>"),
+        ("<br/><p/>x", "<br><p>x</p>"),
+    ]) == ""
+}
+
+test "what looks like a tag and is not one is text or a comment" {
+    assert wrong_bodies([
+        ("a<b a< b<3 <>c", "a<b a<=\"\" b<3=\"\" <=\"\">c</b>"),
+        ("1 < 2 <3 <\u{e9}", "1 &lt; 2 &lt;3 &lt;\u{e9}"),
+        ("a</>b", "ab"),
+    ]) == ""
+    assert wrong_outlines([
+        ("</ a><?xml v?><!x>", "| <!--  a -->\n| <!-- ?xml v? -->\n| <!-- x -->\n"),
+        ("<![CDATA[x]]>", "| <!-- [CDATA[x]] -->\n"),
+    ]) == ""
+}
+
+test "raw text ends only at its own end tag" {
+    assert wrong_bodies([
+        ("<textarea></text></TextArea >&amp;", "<textarea>&lt;/text&gt;</textarea>&amp;"),
+        ("<p><style></b></styles></style x='>'>y", "<p><style></b></styles></style>y</p>"),
+        ("<xmp></ xmp></xmp/>z", "<xmp></ xmp></xmp>z"),
+        ("<iframe><!--</iframe>-->", "<iframe><!--</iframe>--&gt;"),
+    ]) == ""
+}
+
+test "an escaped script hides an inner script's end tag" {
+    assert wrong_bodies([
+        ("<p><script><!--<script></script>--></script>x", "<p><script><!--<script></script>--></script>x</p>"),
+        ("<p><script><!--<script>a</scripty></script>b</script>x", "<p><script><!--<script>a</scripty></script>b</script>x</p>"),
+        ("<p><script><!--a</script>x", "<p><script><!--a</script>x</p>"),
+        ("<p><script><!--><script></script>x", "<p><script><!--><script></script>x</p>"),
+        ("<p><script><!-<script></script>x", "<p><script><!-<script></script>x</p>"),
+        ("<p><script><!--<SCRIPT/--><script></script>x", "<p><script><!--<SCRIPT/--><script></script>x</p>"),
+        ("<p><script><!--<scrip></script>x", "<p><script><!--<scrip></script>x</p>"),
+        ("<p><script><!-- - -- < --\0-<b></script>x", "<p><script><!-- - -- < --\u{fffd}-<b></script>x</p>"),
+    ]) == ""
+}
+
+test "comments end where the standard says" {
+    assert wrong_outlines([
+        ("<!-->a", "| <!--  -->\n\n|     \"a\""),
+        ("<!--->a", "| <!--  -->\n\n|     \"a\""),
+        ("<!---->a", "| <!--  -->\n\n|     \"a\""),
+        ("<!--a--!>b", "| <!-- a -->\n\n|     \"b\""),
+        ("<!--a--!-->b", "| <!-- a--! -->\n\n|     \"b\""),
+        ("<!--a--->b", "| <!-- a- -->\n\n|     \"b\""),
+        ("<!--a-b--c-->d", "| <!-- a-b--c -->\n\n|     \"d\""),
+        ("<!--a<!--b-->c", "| <!-- a<!--b -->\n\n|     \"c\""),
+        ("<!--<!-->c", "| <!-- <! -->\n\n|     \"c\""),
+    ]) == ""
+}
+
+test "doctypes keep their identifiers" {
+    assert wrong_outlines([
+        ("<!doctype HTML>", "| <!DOCTYPE html>\n"),
+        ("<!DOCTYPE>", "| <!DOCTYPE >\n"),
+        ("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" 'http://www.w3.org/TR/html4/strict.dtd' x>",
+            "| <!DOCTYPE html \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n"),
+        ("<!DOCTYPE html SYSTEM'about:legacy-compat'>", "| <!DOCTYPE html \"\" \"about:legacy-compat\">\n"),
+        ("<!DOCTYPE html public\"a\"\"b\">", "| <!DOCTYPE html \"a\" \"b\">\n"),
+        ("<!DOCTYPE html PUBLIC \"a>", "| <!DOCTYPE html \"a\" \"\">\n"),
+        ("<!DOCTYPE html nonsense \"a\">", "| <!DOCTYPE html>\n"),
+    ]) == ""
+}
+
+test "CDATA is text in foreign content and a comment in HTML" {
+    assert wrong_bodies([
+        ("<svg><![CDATA[a<b>]]c]]]></svg>", "<svg>a&lt;b&gt;]]c]</svg>"),
+        ("<svg><![CDATA[a\0\r\n]]>", "<svg>a\u{fffd}\n</svg>"),
+        ("<svg><title><![CDATA[a]]></title></svg>", "<svg><title>a</title></svg>"),
+        ("<svg><![cdata[a]]></svg>", "<svg><!--[cdata[a]]--></svg>"),
+    ]) == ""
+}
+
+test "input that ends in the middle keeps text and drops an unfinished tag" {
+    assert wrong_bodies([
+        ("a<", "a&lt;"),
+        ("a</", "a&lt;/"),
+        ("a<b", "a"),
+        ("a<b c", "a"),
+        ("a<b c='d", "a"),
+        ("a&am", "a&amp;am"),
+        ("a&amp", "a&amp;"),
+        ("a&#x4", "a\u{4}"),
+        ("<svg>a<![CDATA[b]", "<svg>ab]</svg>"),
+        ("<svg>a<![CDATA[b]]", "<svg>ab]]</svg>"),
+        ("<textarea>a</texta", "<textarea>a&lt;/texta</textarea>"),
+        ("<p><script>a</", "<p><script>a</</script></p>"),
+        ("<p><script><!--a<", "<p><script><!--a<</script></p>"),
+        ("<p><script><!--<script>a<", "<p><script><!--<script>a<</script></p>"),
+        ("<p><style>a", "<p><style>a</style></p>"),
+    ]) == ""
+    assert wrong_outlines([
+        ("<!", "| <!--  -->\n"),
+        ("<!-", "| <!-- - -->\n"),
+        ("<!--a", "| <!-- a -->\n"),
+        ("<!--a-", "| <!-- a -->\n"),
+        ("<!--a--", "| <!-- a -->\n"),
+        ("<!--a--!", "| <!-- a -->\n"),
+        ("<!DOCTYPE html PUB", "| <!DOCTYPE html>\n"),
+        ("<!DOCTYPE html PUBLIC 'a", "| <!DOCTYPE html \"a\" \"\">\n"),
+        ("<?a", "| <!-- ?a -->\n"),
+    ]) == ""
+}
+
+test "a byte order mark is dropped at the start" {
+    let t = parse_html("\u{feff}<p>\u{feff}x")
+    assert t.inner_html(t.document()) == "<html><head></head><body><p>\u{feff}x</p></body></html>"
+}
+
+/// html5ever looks for a byte order mark whenever it starts its tokenizer again.
+test "a byte order mark is also dropped after a script and after an encoding" {
+    let cases: [(str, bool); 6] = [
+        ("<script></script>\u{feff}", true),
+        ("<meta charset=utf-8>\u{feff}", true),
+        ("<meta http-equiv=Content-Type content='text/html; CharSet = \"utf-8\"'>\u{feff}", true),
+        ("<meta http-equiv=content-type content='text/html; charset'>\u{feff}", false),
+        ("<meta name=x>\u{feff}", false),
+        ("<title></title>\u{feff}", false),
+    ]
+    for c in cases {
+        let t = parse_html(c.0)
+        assert (t.text_content(t.document()) == "") == c.1
+    }
+}
+
+test "the tokenizer can stop after any byte and go on" {
+    let page = "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" 'x'>\r\n<title>a&amp;b</title><script><!--<script></script>--></script>\r<p Class='x&copy;y\r\nz' id=q>\u{e9}\u{1f600}&notit;&#x41;&#65 <!--a--!><!-- - -- --><svg viewbox=0><![CDATA[a]]b]]></svg><textarea>\r\n</textare></textarea><?pi><b><i></b>\0</i>&amp"
+    let whole = parse_html(page)
+    let expected = outline(whole, whole.document())
+    for size in 1..7 {
+        let b = new_builder(fixed_key())
+        b.tree.set_allow_declarative_shadow_roots(true)
+        let tk = Tokenizer { attribute_index: std.SecureMap.with_key(b.key), key: b.key }
+        let from: u64 = 0
+        while from < page.len() {
+            let to = std.num.min(from + size, page.len())
+            while !page.is_char_boundary(to) { to += 1 }
+            feed(mut tk, page[from..to])
+            run(mut tk, mut b)
+            from = to
+        }
+        finish(mut tk, mut b)
+        assert outline(b.tree, b.tree.document()) == expected
+    }
+}

@@ -1,0 +1,556 @@
+/// The tokenizer: the HTML Standard's state machine from input text to tokens.
+///
+/// It hands each token to the tree builder as soon as it is complete, because the answer can change
+/// the state: `<title>` switches to text, and `<![CDATA[` means something only in foreign content.
+///
+/// Every byte the states look for is ASCII. Runs between them are taken whole, so a multi-byte
+/// character is never split, and most of a page is copied straight from the input.
+///
+/// [[run]] stops when it needs input that has not arrived, and goes on after the next [[feed]].
+namespace html
+
+/// The kinds of text that only their own end tag can end.
+@derive(Copy, Eq)
+priv enum Raw {
+    /// `<title>` and `<textarea>`: the only kind with character references.
+    Rcdata
+    Rawtext
+    Script
+    /// Script text after `<!--`.
+    Escaped
+    /// Script text after `<!--` and `<script`, where `</script>` does not end the script.
+    DoubleEscaped
+}
+
+@derive(Copy, Eq)
+priv enum Quote { Double, Single, Unquoted }
+
+@derive(Copy, Eq)
+priv enum IdKind { Public, System }
+
+/// The states of the standard. States that differ only in the state they return to share a variant,
+/// and a state that differs from its neighbour only in the parse error it reports is left out: the
+/// "less-than sign" states inside comments, and the ones between the parts of a doctype.
+@derive(Copy, Eq)
+priv enum State {
+    Data
+    Text(Raw)
+    Plaintext
+    TagOpen
+    EndTagOpen
+    TagName
+    TextLessThan(Raw)
+    TextEndTagOpen(Raw)
+    TextEndTagName(Raw)
+    ScriptEscapeStart
+    ScriptEscapeStartDash
+    ScriptDoubleEscapeStart
+    ScriptDoubleEscapeEnd
+    EscapedDash(Raw)
+    EscapedDashDash(Raw)
+    BeforeAttributeName
+    AttributeName
+    AfterAttributeName
+    BeforeAttributeValue
+    AttributeValue(Quote)
+    AfterQuotedValue
+    SelfClosingStartTag
+    BogusComment
+    MarkupDeclaration
+    CommentStart
+    CommentStartDash
+    Comment
+    CommentEndDash
+    CommentEnd
+    CommentEndBang
+    BeforeDoctypeName
+    DoctypeName
+    AfterDoctypeName
+    BeforeDoctypeId(IdKind)
+    DoctypeId { id: IdKind, quote: Quote }
+    AfterDoctypeId(IdKind)
+    BogusDoctype
+    Cdata
+    CdataBracket
+    CdataEnd
+}
+
+/// A start or end tag. Its name is in lower case, and `key` is the name's number once the tree
+/// builder has seen it.
+priv struct Tag {
+    start: bool = true
+    name: str = ""
+    key: u32 = 0
+    attrs: Vec<dom.Attribute> = []
+    self_closing: bool = false
+}
+
+priv struct Doctype {
+    name: str = ""
+    public_id: str = ""
+    system_id: str = ""
+    /// An empty system identifier and none at all pick different quirks modes.
+    has_system_id: bool = false
+    force_quirks: bool = false
+}
+
+priv struct Tokenizer {
+    state: State = .Data
+    input: str = ""
+    at: u64 = 0
+    /// No more input will come, so a lookahead that runs out has failed.
+    at_eof: bool = false
+    /// The last byte was a CR at the end of the input, already read as LF. An LF next belongs to it.
+    after_cr: bool = false
+    /// Drop a byte order mark at the next byte. html5ever does this wherever its tokenizer is started
+    /// again: at the start, after `</script>`, and after a `<meta>` that names an encoding.
+    skip_bom: bool = true
+    tag: Tag = Tag {}
+    /// The names of the current tag's attributes, once there are many.
+    attribute_index: std.SecureMap<str, ()>
+    key: std.crypto.SipKey
+    attribute_name: str = ""
+    attribute_value: str = ""
+    /// The name an end tag needs to end raw text.
+    last_start_tag: str = ""
+    /// The standard's "temporary buffer": letters that may turn out to be text.
+    letters: str = ""
+    comment: str = ""
+    doctype: Doctype = Doctype {}
+}
+
+/// Adds input. What is left of the old input stays in front of it.
+priv fn feed(mut tk: Tokenizer, text: str) {
+    let rest: view str = tk.input[tk.at..]
+    let joined = std.text.with_capacity(rest.len() + text.len())
+    joined.push(rest)
+    joined.push(text)
+    tk.input = joined
+    tk.at = 0
+}
+
+/// Tokenizes as far as the input goes.
+priv fn run(mut tk: Tokenizer, mut b: Builder) {
+    loop {
+        if tk.skip_bom {
+            if tk.at >= tk.input.len() { return }
+            if std.text.matches_at(tk.input, tk.at, "\u{feff}") { tk.at += 3 }
+            tk.skip_bom = false
+        }
+        if !step(mut tk, mut b) { return }
+    }
+}
+
+/// Ends the input: whatever is unfinished becomes text or a last token, or is dropped.
+priv fn finish(mut tk: Tokenizer, mut b: Builder) {
+    tk.at_eof = true
+    run(mut tk, mut b)
+    match tk.state {
+        // Its `<` has been sent.
+        .TextLessThan(.DoubleEscaped) => {}
+        .TagOpen | .TextLessThan(_) => on_text(mut b, "<")
+        .EndTagOpen | .TextEndTagOpen(_) => on_text(mut b, "</")
+        .TextEndTagName(_) => {
+            on_text(mut b, "</")
+            on_text(mut b, tk.letters)
+        }
+        .BogusComment | .CommentStart | .CommentStartDash | .Comment | .CommentEndDash | .CommentEnd
+            | .CommentEndBang => emit_comment(mut tk, mut b)
+        .BeforeDoctypeName | .DoctypeName | .AfterDoctypeName | .BeforeDoctypeId(_) | .DoctypeId { .. }
+            | .AfterDoctypeId(_) => {
+            tk.doctype.force_quirks = true
+            emit_doctype(mut tk, mut b)
+        }
+        .BogusDoctype => emit_doctype(mut tk, mut b)
+        .CdataBracket => on_text(mut b, "]")
+        .CdataEnd => on_text(mut b, "]]")
+        // Text has all been sent, and an unfinished tag is dropped.
+        _ => {}
+    }
+    on_eof(mut b)
+}
+
+/// Runs one state until it leaves for another. Returns `false` when it needs more input.
+priv fn step(mut tk: Tokenizer, mut b: Builder) -> bool {
+    match tk.state {
+        .Data => data(mut tk, mut b)
+        .Text(kind) => raw_text(mut tk, mut b, kind)
+        .Plaintext => plaintext(mut tk, mut b)
+        .TagOpen => tag_open(mut tk, mut b)
+        .EndTagOpen => end_tag_open(mut tk, mut b)
+        .TagName => tag_name(mut tk, mut b)
+        .TextLessThan(kind) => text_less_than(mut tk, mut b, kind)
+        .TextEndTagOpen(kind) => text_end_tag_open(mut tk, mut b, kind)
+        .TextEndTagName(kind) => text_end_tag_name(mut tk, mut b, kind)
+        .ScriptEscapeStart => script_escape_start(mut tk, mut b, .ScriptEscapeStartDash)
+        .ScriptEscapeStartDash => script_escape_start(mut tk, mut b, .EscapedDashDash(.Escaped))
+        .ScriptDoubleEscapeStart => script_double_escape(mut tk, mut b, .Escaped, .DoubleEscaped)
+        .ScriptDoubleEscapeEnd => script_double_escape(mut tk, mut b, .DoubleEscaped, .Escaped)
+        .EscapedDash(kind) => escaped_dash(mut tk, mut b, kind, false)
+        .EscapedDashDash(kind) => escaped_dash(mut tk, mut b, kind, true)
+        .BeforeAttributeName => before_attribute_name(mut tk, mut b)
+        .AttributeName => attribute_name(mut tk, mut b)
+        .AfterAttributeName => after_attribute_name(mut tk, mut b)
+        .BeforeAttributeValue => before_attribute_value(mut tk, mut b)
+        .AttributeValue(quote) => attribute_value(mut tk, mut b, quote)
+        .AfterQuotedValue => after_quoted_value(mut tk, mut b)
+        .SelfClosingStartTag => self_closing_start_tag(mut tk, mut b)
+        .BogusComment => bogus_comment(mut tk, mut b)
+        .MarkupDeclaration => markup_declaration(mut tk, b)
+        .CommentStart => comment_start(mut tk, mut b)
+        .CommentStartDash => comment_start_dash(mut tk, mut b)
+        .Comment => comment(mut tk)
+        .CommentEndDash => comment_end_dash(mut tk)
+        .CommentEnd => comment_end(mut tk, mut b)
+        .CommentEndBang => comment_end_bang(mut tk, mut b)
+        .BeforeDoctypeName => before_doctype_name(mut tk, mut b)
+        .DoctypeName => doctype_name(mut tk, mut b)
+        .AfterDoctypeName => after_doctype_name(mut tk, mut b)
+        .BeforeDoctypeId(id) => before_doctype_id(mut tk, mut b, id)
+        .DoctypeId { id, quote } => doctype_id(mut tk, mut b, id, quote)
+        .AfterDoctypeId(id) => after_doctype_id(mut tk, mut b, id)
+        .BogusDoctype => bogus_doctype(mut tk, mut b)
+        .Cdata => cdata(mut tk, mut b)
+        .CdataBracket => cdata_bracket(mut tk, mut b)
+        .CdataEnd => cdata_end(mut tk, mut b)
+    }
+}
+
+priv fn go(mut tk: Tokenizer, state: State) -> bool {
+    tk.state = state
+    true
+}
+
+/// Goes to `state` with the last byte still to read.
+priv fn reconsume(mut tk: Tokenizer, state: State) -> bool {
+    tk.at -= 1
+    go(mut tk, state)
+}
+
+// Bytes that end a run of ordinary ones, one bit for each kind of run. CR ends every run, because it
+// has to become LF, and NUL ends every run, because it has to be replaced or dropped.
+priv const IN_DATA: u16 = 1
+priv const IN_TEXT: u16 = 1 << 1
+priv const IN_ESCAPED: u16 = 1 << 2
+priv const IN_PLAINTEXT: u16 = 1 << 3
+priv const IN_TAG_NAME: u16 = 1 << 4
+priv const IN_ATTRIBUTE_NAME: u16 = 1 << 5
+priv const IN_DOUBLE_QUOTED: u16 = 1 << 6
+priv const IN_SINGLE_QUOTED: u16 = 1 << 7
+priv const IN_UNQUOTED: u16 = 1 << 8
+priv const IN_COMMENT: u16 = 1 << 9
+priv const IN_BOGUS: u16 = 1 << 10
+priv const IN_DOCTYPE_NAME: u16 = 1 << 11
+priv const IN_DOUBLE_QUOTED_ID: u16 = 1 << 12
+priv const IN_SINGLE_QUOTED_ID: u16 = 1 << 13
+priv const IN_CDATA: u16 = 1 << 14
+
+priv const STOPS: [u16; 256] = stops()
+
+priv fn stops() -> [u16; 256] {
+    let out: [u16; 256] = [0; 256]
+    let space = IN_TAG_NAME | IN_ATTRIBUTE_NAME | IN_UNQUOTED | IN_DOCTYPE_NAME
+    out['\0'] = std.u16.MAX
+    out['\r'] = std.u16.MAX
+    for c in b"\t\n\x0c " { out[c] = space }
+    for c in 'A'..='Z' { out[c] = IN_TAG_NAME | IN_ATTRIBUTE_NAME | IN_DOCTYPE_NAME }
+    out['&'] = IN_DATA | IN_DOUBLE_QUOTED | IN_SINGLE_QUOTED | IN_UNQUOTED
+    out['<'] = IN_DATA | IN_TEXT | IN_ESCAPED
+    out['>'] = space | IN_BOGUS | IN_DOUBLE_QUOTED_ID | IN_SINGLE_QUOTED_ID
+    out['-'] = IN_ESCAPED | IN_COMMENT
+    out['/'] = IN_TAG_NAME | IN_ATTRIBUTE_NAME
+    out['='] = IN_ATTRIBUTE_NAME
+    out['"'] = IN_DOUBLE_QUOTED | IN_DOUBLE_QUOTED_ID
+    out['\''] = IN_SINGLE_QUOTED | IN_SINGLE_QUOTED_ID
+    out[']'] = IN_CDATA
+    out
+}
+
+/// Takes the longest run of bytes that are ordinary in this place, as a range of the input.
+priv fn take_run(mut tk: Tokenizer, stop: u16) -> (u64, u64) {
+    skip_lf_after_cr(mut tk)
+    let d: [u8] = tk.input
+    let from = tk.at
+    // The LF of a CRLF stands for both, so the run starts there.
+    if from + 1 < d.len() && d[from] == '\r' && d[from + 1] == '\n' { from += 1 }
+    let to = from
+    while to < d.len() && STOPS[d[to]] & stop == 0 { to += 1 }
+    tk.at = to
+    (from, to)
+}
+
+/// Takes the next byte. CR and CRLF arrive as one LF. `None` means the input ran out.
+priv fn take(mut tk: Tokenizer) -> Option<u8> {
+    skip_lf_after_cr(mut tk)
+    let d: [u8] = tk.input
+    let i = tk.at
+    if i >= d.len() { return .None }
+    let c = d[i]
+    tk.at = i + 1
+    if c != '\r' { return .Some(c) }
+    if i + 1 == d.len() { tk.after_cr = true } else if d[i + 1] == '\n' { tk.at = i + 2 }
+    .Some('\n')
+}
+
+priv fn skip_lf_after_cr(mut tk: Tokenizer) {
+    if !tk.after_cr || tk.at >= tk.input.len() { return }
+    if tk.input.byte(tk.at) == '\n' { tk.at += 1 }
+    tk.after_cr = false
+}
+
+/// Whether the input goes on with `word`, in any case. `None` means only more input can tell.
+priv fn goes_on_with(tk: Tokenizer, word: str) -> Option<bool> {
+    let d: [u8] = tk.input
+    let w: [u8] = word
+    for i in 0..w.len() {
+        let j = tk.at + i
+        if j >= d.len() { return if tk.at_eof { .Some(false) } else { .None } }
+        if std.text.ascii_lower(d[j]) != std.text.ascii_lower(w[i]) { return .Some(false) }
+    }
+    .Some(true)
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0x0c }
+
+/// Appends an ASCII letter. The mask changes nothing, and shows the compiler that it is one.
+priv fn push_letter(mut s: str, letter: u8) { s.push_byte(letter & 127) }
+
+/// U+FFFD, which stands for a NUL.
+priv const REPLACEMENT: str = "\u{fffd}"
+
+priv fn data(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        send_run(mut tk, mut b, IN_DATA)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '&' => if !send_reference(mut tk, mut b) { return false }
+            '<' => return go(mut tk, .TagOpen)
+            '\0' => on_null(mut b)
+            _ => on_text(mut b, "\n")
+        }
+    }
+}
+
+/// Sends the text up to the next byte that needs a closer look.
+priv fn send_run(mut tk: Tokenizer, mut b: Builder, stop: u16) {
+    let run = take_run(mut tk, stop)
+    if run.0 == run.1 { return }
+    let text: view str = tk.input[run.0..run.1]
+    on_text(mut b, text)
+}
+
+/// Sends the character a reference stands for, after its `&`. Returns `false` when the reference may
+/// go on in the next input; the `&` is read again then.
+priv fn send_reference(mut tk: Tokenizer, mut b: Builder) -> bool {
+    match reference(mut tk, false) {
+        .Unfinished => {
+            tk.at -= 1
+            return false
+        }
+        .NotOne => on_text(mut b, "&")
+        .Characters { text, has_semicolon } => {
+            if !has_semicolon { on_parse_error(mut b) }
+            on_text(mut b, text)
+        }
+    }
+    true
+}
+
+priv fn plaintext(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        send_run(mut tk, mut b, IN_PLAINTEXT)
+        let .Some(c) = take(mut tk) else { return false }
+        on_text(mut b, if c == '\0' { REPLACEMENT } else { "\n" })
+    }
+}
+
+priv fn tag_open(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if std.text.is_ascii_alpha(c) {
+        start_tag(mut tk, true)
+        return reconsume(mut tk, .TagName)
+    }
+    match c {
+        '!' => go(mut tk, .MarkupDeclaration)
+        '/' => go(mut tk, .EndTagOpen)
+        '?' => reconsume(mut tk, .BogusComment)
+        _ => {
+            on_text(mut b, "<")
+            reconsume(mut tk, .Data)
+        }
+    }
+}
+
+priv fn end_tag_open(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if std.text.is_ascii_alpha(c) {
+        start_tag(mut tk, false)
+        return reconsume(mut tk, .TagName)
+    }
+    if c != '>' { return reconsume(mut tk, .BogusComment) }
+    on_parse_error(mut b)
+    go(mut tk, .Data)
+}
+
+/// Starts a new current tag.
+priv fn start_tag(mut tk: Tokenizer, start: bool) {
+    tk.tag = Tag { start }
+    // Clearing takes as long as the map ever was, so one huge tag would slow down every tag after it.
+    if !tk.attribute_index.is_empty() { tk.attribute_index = std.SecureMap.with_key(tk.key) }
+}
+
+priv fn tag_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let run = take_run(mut tk, IN_TAG_NAME)
+        let name: view str = tk.input[run.0..run.1]
+        tk.tag.name.push(name)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => tk.tag.name.push(REPLACEMENT)
+            '/' => return go(mut tk, .SelfClosingStartTag)
+            '>' => return emit_tag(mut tk, mut b)
+            _ => {
+                if is_space(c) { return go(mut tk, .BeforeAttributeName) }
+                push_letter(mut tk.tag.name, std.text.ascii_lower(c))
+            }
+        }
+    }
+}
+
+/// Sends the current tag, and switches to the state its element needs.
+priv fn emit_tag(mut tk: Tokenizer, mut b: Builder) -> bool {
+    finish_attribute(mut tk)
+    if tk.tag.start { tk.last_start_tag = tk.tag.name.clone() }
+    tk.state = match on_tag(mut b, mut tk.tag) {
+        .Continue => .Data
+        .Text(kind) => .Text(kind)
+        .Plaintext => .Plaintext
+        .Restart => {
+            tk.skip_bom = true
+            .Data
+        }
+    }
+    true
+}
+
+priv fn before_attribute_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        if is_space(c) { continue }
+        match c {
+            '/' => return go(mut tk, .SelfClosingStartTag)
+            '>' => return emit_tag(mut tk, mut b)
+            '=' => {
+                // Only here is `=` part of a name.
+                finish_attribute(mut tk)
+                tk.attribute_name.push("=")
+                return go(mut tk, .AttributeName)
+            }
+            _ => {
+                finish_attribute(mut tk)
+                return reconsume(mut tk, .AttributeName)
+            }
+        }
+    }
+}
+
+priv fn attribute_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let run = take_run(mut tk, IN_ATTRIBUTE_NAME)
+        let name: view str = tk.input[run.0..run.1]
+        tk.attribute_name.push(name)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => tk.attribute_name.push(REPLACEMENT)
+            '/' => return go(mut tk, .SelfClosingStartTag)
+            '=' => return go(mut tk, .BeforeAttributeValue)
+            '>' => return emit_tag(mut tk, mut b)
+            _ => {
+                if is_space(c) { return go(mut tk, .AfterAttributeName) }
+                push_letter(mut tk.attribute_name, std.text.ascii_lower(c))
+            }
+        }
+    }
+}
+
+priv fn after_attribute_name(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        if is_space(c) { continue }
+        match c {
+            '/' => return go(mut tk, .SelfClosingStartTag)
+            '=' => return go(mut tk, .BeforeAttributeValue)
+            '>' => return emit_tag(mut tk, mut b)
+            _ => {
+                finish_attribute(mut tk)
+                return reconsume(mut tk, .AttributeName)
+            }
+        }
+    }
+}
+
+priv fn before_attribute_value(mut tk: Tokenizer, mut b: Builder) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        if is_space(c) { continue }
+        match c {
+            '"' => return go(mut tk, .AttributeValue(.Double))
+            '\'' => return go(mut tk, .AttributeValue(.Single))
+            '>' => return emit_tag(mut tk, mut b)
+            _ => return reconsume(mut tk, .AttributeValue(.Unquoted))
+        }
+    }
+}
+
+priv fn attribute_value(mut tk: Tokenizer, mut b: Builder, quote: Quote) -> bool {
+    let stop = match quote { .Double => IN_DOUBLE_QUOTED, .Single => IN_SINGLE_QUOTED, .Unquoted => IN_UNQUOTED }
+    loop {
+        let run = take_run(mut tk, stop)
+        let value: view str = tk.input[run.0..run.1]
+        tk.attribute_value.push(value)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => tk.attribute_value.push(REPLACEMENT)
+            '&' => match reference(mut tk, true) {
+                .Unfinished => {
+                    tk.at -= 1
+                    return false
+                }
+                .NotOne => tk.attribute_value.push("&")
+                .Characters { text, .. } => tk.attribute_value.push(text)
+            }
+            '"' | '\'' => return go(mut tk, .AfterQuotedValue)
+            '>' => return emit_tag(mut tk, mut b)
+            _ => {
+                if quote is .Unquoted { return go(mut tk, .BeforeAttributeName) }
+                tk.attribute_value.push("\n")
+            }
+        }
+    }
+}
+
+priv fn after_quoted_value(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if is_space(c) { return go(mut tk, .BeforeAttributeName) }
+    match c {
+        '/' => go(mut tk, .SelfClosingStartTag)
+        '>' => emit_tag(mut tk, mut b)
+        _ => reconsume(mut tk, .BeforeAttributeName)
+    }
+}
+
+priv fn self_closing_start_tag(mut tk: Tokenizer, mut b: Builder) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if c != '>' { return reconsume(mut tk, .BeforeAttributeName) }
+    tk.tag.self_closing = true
+    emit_tag(mut tk, mut b)
+}
+
+/// Adds the finished attribute to the tag, unless the tag already has one with its name.
+priv fn finish_attribute(mut tk: Tokenizer) {
+    if tk.attribute_name == "" { return }
+    let name = std.mem.take(mut tk.attribute_name)
+    let value = std.mem.take(mut tk.attribute_value)
+    if !is_new_name(mut tk.attribute_index, tk.tag.attrs, name) { return }
+    tk.tag.attrs.push(dom.Attribute { name: dom.QualName { ns: .None, local: move name }, value: move value })
+}

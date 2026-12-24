@@ -1,0 +1,47 @@
+/// When to try again.
+namespace wire
+
+/// Longer waits are left to the caller, who can see `Retry-After` in the answer.
+priv const MAX_PAUSE: u64 = 10_000_000_000
+
+/// The pause after the first try, and twice that after the second. The odd nanoseconds of the clock spread it
+/// between one half and the whole, so that clients which failed together do not come back together.
+priv fn first_pause(tries: u32) -> u64 needs { std.sys.Clock } {
+    let whole: u64 = 250_000_000 * tries.to_u64()
+    whole / 2 + std.sys.Clock.now() % (whole / 2)
+}
+
+/// Whether there is time for a pause and something after it.
+priv fn fits_deadline(w: Waiter, pause_ns: u64) -> bool needs { std.sys.Clock } {
+    if pause_ns > MAX_PAUSE { return false }
+    match w.deadline { .Some(d) => std.sys.Clock.now() + pause_ns < d, .None => true }
+}
+
+/// Waits, but not past the deadline or a cancellation.
+priv fn rest(mut w: Waiter, pause_ns: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + pause_ns
+    while std.sys.Clock.now() < end { pause(mut w, .Some(end))? }
+}
+
+/// What `Retry-After` asks for, in nanoseconds: a number of seconds, or a date.
+priv fn retry_after(headers: Headers) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(text) = headers.get("retry-after") else { return .None }
+    if digits(text) is .Some(seconds) { return .Some(std.num.min(seconds, 1_000_000) * 1_000_000_000) }
+    let .Some(when) = http_date(text) else { return .None }
+    let now = std.sys.Clock.wall()
+    // Only then can the difference not overflow, whatever year the server names.
+    .Some(if when.ns > now.ns { (when.ns - now.ns).to_u64() } else { 0 })
+}
+
+/// Reads `Sun, 06 Nov 1994 08:49:37 GMT`, the one form that servers may still write.
+priv fn http_date(text: str) -> Option<std.time.Timestamp> {
+    if text.len() != 29 || !text.ends_with(" GMT") { return .None }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    for i in 0u64..12 {
+        if text[8..11] != months[i * 3..i * 3 + 3] { continue }
+        let month = if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+        let when: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${text[12..16]}-$month-${text[5..7]}T${text[17..25]}Z")
+        return when
+    }
+    .None
+}

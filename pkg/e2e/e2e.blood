@@ -1,0 +1,87 @@
+/// The `e2e` program:
+///
+/// ```text
+/// e2e robots FILE PATH...              which paths a robots.txt allows Vein
+/// e2e page FILE CONTENT_TYPE SELECTOR  what a saved page holds
+/// e2e text FILE CONTENT_TYPE SELECTOR  the text of every element that matches, one a line
+/// e2e get URL FILE                     one request, its decoded body saved
+/// e2e visit PORT FIRST WIDTH PAGES     that many pages of the local test site, each one checked
+/// e2e load PORT FIRST WIDTH SECONDS    as many pages as fit in that time, each one checked
+/// ```
+namespace e2e
+
+priv const AGENT: str = "Vein/0.1"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let done: Option<bool> = try {
+            match args[0] {
+                "robots" => show_robots(args[1], args[2..].to_vec())?
+                "page" => show_page(args[1], args[2], args[3])?
+                "text" => show_text(args[1], args[2], args[3])?
+                "get" => provide { wire.Services, Guarded, std.sys.TlsRoots.Live } { show_get(args[1], args[2])? }
+                "visit" => run(args[1], args[2], args[3], std.num.parse_u64(args[4])?, 600_000_000_000)?
+                "load" => run(args[1], args[2], args[3], 0xffff_ffff, std.num.parse_u64(args[4])? * 1_000_000_000)?
+                _ => { std.sys.Stdio.eprintln("unknown command"); false }
+            }
+        }
+        if done ?? false { 0 } else { 1 }
+    }
+}
+
+priv fn show_robots(file: str, paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let cache = net.RobotsCache.new()?
+    cache.parse_and_store("site", std.sys.Fs.read_text(file)?, AGENT)
+    for path in paths {
+        let answer: str = if cache.is_allowed("site", path) { "allowed" } else { "NOT allowed" }
+        std.sys.Stdio.eprintln("$answer  $path")
+    }
+    true
+}
+
+priv fn show_page(file: str, content_type: str, selector: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let r = Response { status: "200", content_type: content_type.clone(), body: std.sys.Fs.read(file)? }
+    let from = std.sys.Clock.now()
+    let .Some(t) = open_page(r) else { return false }
+    let parsed = std.sys.Clock.now()
+    let matches = count_of(t, selector)
+    let asked = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("bytes ${r.body.len()}, nodes ${t.len()}, parsed in ${(parsed - from) / 1000} us, \"$selector\" matches $matches in ${(asked - parsed) / 1000} us")
+    std.sys.Stdio.eprintln("title: ${text_of(t, "title")}")
+    std.sys.Stdio.eprintln("h1: ${text_of(t, "h1")}")
+    std.sys.Stdio.eprintln("links ${count_of(t, "a[href]")}, images ${count_of(t, "img")}, scripts ${count_of(t, "script")}, headings ${count_of(t, "h1, h2, h3")}")
+    true
+}
+
+priv fn run(port: str, first: str, width: str, pages: u64, run_ns: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, std.NotFound, h2.H2Error } {
+    let from = std.sys.Clock.now()
+    let t = visit(std.num.parse_u64(port)?.to_u16(), std.num.parse_u64(first)?, std.num.parse_u64(width)?, pages, run_ns)?
+    let ms = std.num.max((std.sys.Clock.now() - from) / 1_000_000, 1)
+    std.sys.Stdio.eprintln("pages ${t.visited} faults ${t.faults} ms $ms wire ${t.wire_bytes} p50us ${t.percentile(50)} p99us ${t.percentile(99)} maxus ${t.percentile(100)} peak_kb ${peak_memory()?}")
+    for note in t.notes { std.sys.Stdio.eprintln("  $note") }
+    t.faults == 0
+}
+
+priv fn show_text(file: str, content_type: str, selector: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, selectors.SelectorError } {
+    let .Some(t) = open_page(Response { content_type: content_type.clone(), body: std.sys.Fs.read(file)? }) else { return false }
+    for id in selectors.query_selector_all(t, selector)? {
+        let line: str = ""
+        for word in t.text_content(id).split_whitespace() {
+            if !line.is_empty() { line.push(" ") }
+            line.push(word)
+        }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    true
+}
+
+/// The most memory that this process ever held, in KiB.
+priv fn peak_memory() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.split("\n") {
+        if line.starts_with("VmHWM:") { return line.replace("VmHWM:", "").replace("kB", "").trim() }
+    }
+    "?"
+}

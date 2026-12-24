@@ -1,0 +1,179 @@
+/// Finding elements by selector: `querySelector`, `querySelectorAll` and `matches`.
+///
+/// These are free functions that take the tree first, because `dom` cannot know about selectors.
+namespace selectors
+
+/// The first element of the document that matches.
+pub fn query_selector(t: dom.DomTree, selector: str) -> Option<dom.NodeId> fails { SelectorError } {
+    query_selector_from(t, t.document(), selector)?
+}
+
+/// Every element of the document that matches, in document order.
+pub fn query_selector_all(t: dom.DomTree, selector: str) -> Vec<dom.NodeId> fails { SelectorError } {
+    query_selector_all_from(t, t.document(), selector)?
+}
+
+/// The first element below `root` that matches. `:scope` is `root` when that is an element.
+pub fn query_selector_from(t: dom.DomTree, root: dom.NodeId, selector: str) -> Option<dom.NodeId> fails { SelectorError } {
+    if indexed_id(t, root, selector) is .Some(id) { return .Some(id) }
+    first_match(t, root, parse_selector(selector)?)
+}
+
+/// Every element below `root` that matches, in document order.
+pub fn query_selector_all_from(t: dom.DomTree, root: dom.NodeId, selector: str) -> Vec<dom.NodeId> fails { SelectorError } {
+    all_matches(t, root, parse_selector(selector)?)
+}
+
+/// Whether one element matches. It can be detached or in a shadow tree, and `:scope` is the element
+/// itself. For any other node the answer is false, even when `selector` does not parse.
+pub fn matches_selector(t: dom.DomTree, id: dom.NodeId, selector: str) -> bool fails { SelectorError } {
+    if !is_element(t, id) { return false }
+    matches_list(t, id, parse_selector(selector)?)
+}
+
+/// Selectors already parsed, for a caller that runs the same ones again and again.
+///
+/// Blood has no globals, so whoever owns the page owns the cache.
+/// Its methods answer exactly what the free functions of the same name do.
+pub struct SelectorCache {
+    /// Keyed with a secret, because the page chooses the selectors.
+    priv slots: std.SecureMap<str, u64>
+    priv lists: Vec<SelectorList> = []
+}
+
+/// Enough for the distinct selectors of a typical page. A full cache is emptied, which is cruder
+/// than dropping the oldest entry and needs no bookkeeping.
+priv const CACHE_CAPACITY: u64 = 256
+
+/// A cache with a fixed key. Use [[SelectorCache.with_key]] for a page from the network.
+pub fn SelectorCache.new() -> SelectorCache { SelectorCache.with_key(std.crypto.SipKey.from_bytes([0; 16])) }
+
+pub fn SelectorCache.with_key(key: std.crypto.SipKey) -> SelectorCache {
+    SelectorCache { slots: std.SecureMap.with_key(key) }
+}
+
+/// The parsed form of `selector`. A selector that does not parse is not remembered.
+pub fn SelectorCache.parse(mut c: SelectorCache, selector: str) -> view SelectorList fails { SelectorError } {
+    let slot = c.slots.get_cloned_str(selector) ?? c.lists.len()
+    if slot < c.lists.len() { return c.lists[slot] }
+    let list = parse_selector(selector)?
+    if c.lists.len() >= CACHE_CAPACITY {
+        c.slots.clear()
+        c.lists.clear()
+    }
+    c.slots.insert(selector.clone(), c.lists.len())
+    c.lists.push(move list)
+    c.lists[c.lists.len() - 1]
+}
+
+pub fn SelectorCache.query_selector(
+    mut c: SelectorCache, t: dom.DomTree, selector: str,
+) -> Option<dom.NodeId> fails { SelectorError } {
+    c.query_selector_from(t, t.document(), selector)?
+}
+
+pub fn SelectorCache.query_selector_all(
+    mut c: SelectorCache, t: dom.DomTree, selector: str,
+) -> Vec<dom.NodeId> fails { SelectorError } {
+    c.query_selector_all_from(t, t.document(), selector)?
+}
+
+pub fn SelectorCache.query_selector_from(
+    mut c: SelectorCache, t: dom.DomTree, root: dom.NodeId, selector: str,
+) -> Option<dom.NodeId> fails { SelectorError } {
+    if indexed_id(t, root, selector) is .Some(id) { return .Some(id) }
+    first_match(t, root, c.parse(selector)?)
+}
+
+pub fn SelectorCache.query_selector_all_from(
+    mut c: SelectorCache, t: dom.DomTree, root: dom.NodeId, selector: str,
+) -> Vec<dom.NodeId> fails { SelectorError } {
+    all_matches(t, root, c.parse(selector)?)
+}
+
+pub fn SelectorCache.matches_selector(
+    mut c: SelectorCache, t: dom.DomTree, id: dom.NodeId, selector: str,
+) -> bool fails { SelectorError } {
+    if !is_element(t, id) { return false }
+    matches_list(t, id, c.parse(selector)?)
+}
+
+/// Answers a bare `#id` from the tree's id index instead of a walk.
+///
+/// `None` only means the index cannot tell. It holds one node for each id, and after nodes move that
+/// one can be detached or outside `root`, so the caller must still walk. Quirks mode compares ids
+/// without case, which the index cannot do.
+priv fn indexed_id(t: dom.DomTree, root: dom.NodeId, selector: str) -> Option<dom.NodeId> {
+    if t.is_quirks() { return .None }
+    let .Some(id) = simple_id(selector) else { return .None }
+    let .Some(found) = t.get_element_by_id(id) else { return .None }
+    if t.is_descendant(root, found) { .Some(found) } else { .None }
+}
+
+/// The id in a selector that is only `#id`, with white space around it at most. Anything less plain,
+/// such as an escape, a comma or an id that begins with a digit, is left to the parser.
+priv fn simple_id(selector: str) -> Option<view str> {
+    let from = skip_unicode_space(selector, 0)
+    if from >= selector.len() || selector.byte(from) != '#' { return .None }
+    let start = from + 1
+    let end = std.text.skip_bytes(selector, start, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+    if end == start || !(std.text.is_ascii_alpha(selector.byte(start)) || selector.byte(start) == '_') { return .None }
+    if skip_unicode_space(selector, end) < selector.len() { return .None }
+    .Some(selector[start..end])
+}
+
+priv fn skip_unicode_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && space_len(text, at, true) > 0 { at += space_len(text, at, true) }
+    at
+}
+
+/// A quick refusal before a walk. When every selector names the tag of its subject and the tree never
+/// held an element with one of those tags, nothing can match.
+priv fn may_match_some_element(t: dom.DomTree, list: SelectorList) -> bool {
+    list.items.any { selector =>
+        let named = false
+        let known = false
+        for part in selector.compounds[0].parts {
+            if part is .Type { name, lower } {
+                named = true
+                known = t.may_contain_element_named(name) || t.may_contain_element_named(lower)
+            }
+        }
+        known || !named
+    }
+}
+
+/// The context of a query from `root`. Leaving `:scope` unset there would make it the document
+/// element, and `root.querySelector(':scope .a .b')` could then take `root` itself for `.a`.
+priv fn query_context(t: dom.DomTree, root: dom.NodeId) -> Context {
+    let cx = context(t)
+    if is_element(t, root) { cx.scope = .Some(root) }
+    cx
+}
+
+priv fn first_match(t: dom.DomTree, root: dom.NodeId, list: SelectorList) -> Option<dom.NodeId> {
+    if !may_match_some_element(t, list) { return .None }
+    let cx = query_context(t, root)
+    let walk = t.walk(root)
+    while walk.next(t) is .Some(id) {
+        if is_element(t, id) && matches_any(t, mut cx, list.items, Place { node: id }) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn all_matches(t: dom.DomTree, root: dom.NodeId, list: SelectorList) -> Vec<dom.NodeId> {
+    let found: Vec<dom.NodeId> = []
+    if !may_match_some_element(t, list) { return found }
+    let cx = query_context(t, root)
+    let walk = t.walk(root)
+    while walk.next(t) is .Some(id) {
+        if is_element(t, id) && matches_any(t, mut cx, list.items, Place { node: id }) { found.push(id) }
+    }
+    found
+}
+
+priv fn matches_list(t: dom.DomTree, id: dom.NodeId, list: SelectorList) -> bool {
+    let cx = query_context(t, id)
+    matches_any(t, mut cx, list.items, Place { node: id })
+}

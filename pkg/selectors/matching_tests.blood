@@ -1,0 +1,675 @@
+/// What each selector matches, one feature at a time.
+namespace selectors
+
+/// The ids of the elements a selector matches, in document order and with a space between.
+priv fn ids_of(t: dom.DomTree, found: Vec<dom.NodeId>) -> str {
+    let names: Vec<str> = [attribute_of(t, id, "id") for id in found]
+    std.text.join(names, " ")
+}
+
+priv fn check_ids(t: dom.DomTree, cases: Vec<(str, str)>) needs { std.test.Asserts } fails { SelectorError } {
+    for case in cases { std.test.assert_eq(case.0, ids_of(t, query_selector_all(t, case.0)?), case.1) }
+}
+
+test "combinators reach exactly the elements they name" {
+    let t = page("<!doctype html><div id=a class=x><p id=b><i id=c></i><b id=d></b>t<b id=e></b></p></div><p id=f></p><p id=g class=x></p>")?
+    check_ids(t, [
+        ("div b", "d e"), ("div > b", ""), ("p > b", "d e"), ("div > p > i", "c"), ("i + b", "d"), ("b + b", "e"), ("i ~ b", "d e"),
+        ("b ~ i", ""), ("div + p", "f"), ("div ~ p", "f g"), (".x ~ .x", "g"), ("div i + b ~ b", "e"), ("p + p", "g"), ("body > *", "a f g"),
+        ("i, g, b, div", "a c d e"), ("div div", ""), ("html p", "b f g"),
+    ])?
+}
+
+test "a match backtracks past candidates that lead nowhere" {
+    let t = page("<!doctype html><div class=a id=1><div class=b id=2><div class=x id=3><div class=b id=4><i id=5></i></div></div></div></div><div class=a id=6><b id=7></b><b class=c id=8></b><b id=9></b><b class=c id=10></b><i id=11></i></div>")?
+    check_ids(t, [
+        // The nearest .b is not a child of .a, and the farther one is.
+        (".a > .b i", "5"),
+        // The nearest .c does not follow a plain b that follows .c, and stepping back finds one.
+        (".c + b ~ i", "11"), (".c + b + .c ~ i", "11"), ("b:first-child ~ .c ~ i", "11"),
+        (".b > .c ~ i", ""), (".a > .c ~ .c + i", "11"), (".x > .b i", "5"), (".x > .b > .b i", ""), (".a > .b > .x > .b > i", "5"),
+    ])?
+}
+
+test "attribute operators compare whole values, words and parts" {
+    let t = page("<!doctype html><i id=a data-v='one two'></i><i id=b data-v='en-US'></i><i id=c data-v='en'></i><i id=d data-v=''></i><i id=e data-v='two\tthree'></i><i id=f></i>")?
+    check_ids(t, [
+        ("[data-v]", "a b c d e"), ("[data-v=en]", "c"), ("[data-v='']", "d"), ("[data-v~=two]", "a e"), ("[data-v~='one two']", ""),
+        ("[data-v~=tw]", ""), ("[data-v|=en]", "b c"), ("[data-v|='']", "d"), ("[data-v|=e]", ""), ("[data-v^=en]", "b c"), ("[data-v^='one ']", "a"),
+        ("[data-v$=two]", "a"), ("[data-v$='US']", "b"), ("[data-v*='e t']", "a"), ("[data-v*=n]", "a b c"), ("[data-v='one two three four']", ""),
+        // An empty value matches no word and no part.
+        ("[data-v~='']", ""), ("[data-v^='']", ""), ("[data-v$='']", ""), ("[data-v*='']", ""),
+        ("[data-v=EN]", ""), ("i:not([data-v])", "f"),
+    ])?
+}
+
+test "attribute flags settle how values compare" {
+    let t = page("<!doctype html><i id=a data-v=One type=Text></i><i id=b data-v=one-Two type=text></i>")?
+    check_ids(t, [
+        ("[data-v=one]", ""), ("[data-v=one i]", "a"), ("[data-v=ONE i]", "a"), ("[data-v=One s]", "a"), ("[data-v|=ONE i]", "a b"),
+        ("[data-v^=ONE i]", "a b"), ("[data-v$=two i]", "b"), ("[data-v*=E-T i]", "b"), ("[data-v~=ONE i]", "a"),
+        // The HTML standard lists `type`, so its value ignores case unless `s` says otherwise.
+        ("[type=text]", "a b"), ("[type=TEXT]", "a b"), ("[type=text s]", "b"), ("[|type=TEXT]", "a b"), ("[*|type=text]", "b"),
+        ("[TYPE=text]", "a b"), ("[DATA-V=One]", "a"),
+    ])?
+}
+
+test "every attribute the HTML standard lists ignores the case of its value" {
+    let listed = "accept accept-charset align alink axis bgcolor charset checked clear codetype color compact declare defer dir direction disabled enctype face frame hreflang http-equiv lang language link media method multiple nohref noresize noshade nowrap readonly rel rev rules scope scrolling selected shape target text type valign valuetype vlink"
+    assert listed.split(" ").len() == 46
+    for name in listed.split(" ") {
+        let t = page("<!doctype html><i $name=Ab></i>")?
+        std.test.assert_eq("$name ignores case", query_selector(t, "[$name=aB]")? is .Some(_), true)
+    }
+    for name in ["class", "id", "name", "value", "href", "title", "data-type", "style"] {
+        let t = page("<!doctype html><i $name=Ab></i>")?
+        std.test.assert_eq("$name compares case", query_selector(t, "[$name=aB]")? is .None, true)
+    }
+}
+
+test "names in other namespaces compare exactly" {
+    let t = page("<!doctype html><div id=a></div>")?
+    let gradient = new_foreign_element(mut t, .Svg, "linearGradient")
+    let plain = new_foreign_element(mut t, .None, "Item")
+    for id in [gradient, plain] { t.append_child(by_id(t, "a")?, id) }
+    let _ = t.with_node_mut(gradient) { mut n =>
+        n.set_attribute_ns(.None, "type", "Text")
+        n.set_attribute_ns(.XLink, "xlink:href", "#x")
+        n.set_attribute_ns(.None, "viewBox", "0")
+    }
+    let all: Vec<dom.NodeId> = query_selector_all(t, "#a > *")?
+    assert all == [gradient, plain]
+    let cases = [
+        ("linearGradient", true, false), ("lineargradient", false, false), ("*|linearGradient", true, false), ("|linearGradient", false, false),
+        ("Item", false, true), ("item", false, true), ("|Item", false, true), ("|*", false, true), ("*|*", true, true),
+        // Attribute names keep their case too, and the list of HTML attributes does not apply.
+        ("[viewBox]", true, false), ("[viewbox]", false, false), ("[type=text]", false, false), ("[type=text i]", true, false),
+        // Only `*|` reaches an attribute in a namespace.
+        ("[href]", false, false), ("[|href]", false, false), ("[*|href]", true, false), ("[*|href='#x']", true, false),
+    ]
+    for case in cases {
+        std.test.assert_eq("${case.0} on svg", matches_selector(t, gradient, case.0)?, case.1)
+        if case.0 != "item" { std.test.assert_eq("${case.0} on no namespace", matches_selector(t, plain, case.0)?, case.2) }
+    }
+    assert !matches_selector(t, plain, "item")?
+    // HTML elements compare with the lowercase name, however the selector spells it.
+    assert query_selector_all(t, "DIV")?.len() == 1 && query_selector_all(t, "|div")?.is_empty()
+}
+
+test "classes split at Unicode white space and ids do not split" {
+    let t = page("<!doctype html><i id='a b' class='x\u{a0}y\u{3000}z\u{b}w\u{85}v\u{2028}u\u{200b}'></i>")?
+    for selector in [".x", ".y", ".z", ".w", ".v", ".u\u{200b}", ".x.w", "#a\\ b"] { std.test.assert_eq(selector, query_selector_all(t, selector)?.len(), 1) }
+    for selector in [".x\u{a0}y", "#a", "#b", "[class~=y]"] { std.test.assert_eq(selector, query_selector_all(t, selector)?.len(), 0) }
+}
+
+test "quirks mode loosens classes and ids and nothing else" {
+    let t = page("<i id=Foo class='Bar \u{c9}a' data-v=Baz></i>")?
+    for selector in ["#fOO", ".bAR", ".\u{c9}A", "#FOO.BAR", ":is(#foo)"] { std.test.assert_eq(selector, query_selector_all(t, selector)?.len(), 1) }
+    for selector in [".\u{e9}a", "[data-v=baz]", "[class~=bar]"] { std.test.assert_eq(selector, query_selector_all(t, selector)?.len(), 0) }
+}
+
+test "a bare hover matches only links in quirks mode" {
+    let markup = "<html id=r><head></head><body id=y><div id=d><a id=e href=x></a><a id=f></a><i id=g></i></div></body></html>"
+    let t = page(markup)?
+    let _ = t.set_hovered(.Some(by_id(t, "e")?))
+    check_ids(t, [
+        (":hover", "e"), (":hover:hover", "e"), (":hover:active", ""), ("div > :hover", "e"), ("i, :hover", "e g"), (":hover > a", ""),
+        // Anything else in the compound turns the quirk off, and so does being an argument.
+        ("*:hover", "r y d e"), ("*|*:hover", "r y d e"), ("*:hover > a", "e f"), ("div:hover", "d"), ("#d:hover", "d"), (":hover[id]", "r y d e"),
+        (":hover:not(.x)", "r y d e"), (":is(:hover)", "r y d e"), ("div:has(:hover)", "d"), (":not(:hover)", " f g"),
+    ])?
+    let d = by_id(t, "d")?
+    let m = matcher(t)
+    assert !matches_selector(t, d, ":hover")? && !m.matches(t, d, compiled(t, ":hover")?) && m.matches(t, d, compiled(t, "div:hover")?)
+    let _ = t.set_hovered(.Some(by_id(t, "f")?))
+    // An `a` without `href` is no link.
+    check_ids(t, [(":hover", ""), ("*:hover", "r y d f")])?
+    let standard = page("<!doctype html>$markup")?
+    let _ = standard.set_hovered(.Some(by_id(standard, "e")?))
+    check_ids(standard, [(":hover", "r y d e"), (":hover > a", "e f")])?
+}
+
+test "a hovered slot keeps its meaning in quirks mode" {
+    let t = hosted()?
+    t.set_quirks(true)
+    let _ = t.set_hovered(.Some(shadow_id(t, "s")?))
+    let m = matcher(t)
+    // The pseudo-element is part of that compound, so it holds more than `:hover`.
+    assert m.matches_in_shadow_scope(t, by_id(t, "l")?, compiled(t, ":hover::slotted(i)")?, by_id(t, "h")?)
+    assert !m.matches_in_shadow_scope(t, by_id(t, "l")?, compiled(t, ":hover > :hover::slotted(i)")?, by_id(t, "h")?)
+}
+
+/// The positions, from 1, that `:nth-*(formula)` picks out of nine list items.
+priv fn picked(t: dom.DomTree, pseudo: str) -> str fails { SelectorError } { ids_of(t, query_selector_all(t, "li$pseudo")?) }
+
+priv fn nine_items() -> dom.DomTree fails { BadMarkup } {
+    page("<!doctype html><ul><li id=1></li><li id=2></li><li id=3></li><li id=4></li>text<li id=5></li><!--c--><li id=6></li><li id=7></li><li id=8></li><li id=9></li></ul>")?
+}
+
+test "An+B formulas pick the positions they describe" {
+    let t = nine_items()?
+    let cases = [
+        ("1", "1"), ("9", "9"), ("0", ""), ("-1", ""), ("+3", "3"), ("10", ""), ("odd", "1 3 5 7 9"), ("EVEN", "2 4 6 8"),
+        ("n", "1 2 3 4 5 6 7 8 9"), ("N", "1 2 3 4 5 6 7 8 9"), ("+n", "1 2 3 4 5 6 7 8 9"), ("-n", ""), ("0n", ""), ("0n+4", "4"),
+        ("2n", "2 4 6 8"), ("2n+1", "1 3 5 7 9"), ("2N+1", "1 3 5 7 9"), ("2n-1", "1 3 5 7 9"), ("2n - 1", "1 3 5 7 9"), ("2n -1", "1 3 5 7 9"),
+        ("2n- 1", "1 3 5 7 9"), ("2n+ 1", "1 3 5 7 9"), ("2n +1", "1 3 5 7 9"), ("+2n+0", "2 4 6 8"), ("3n+2", "2 5 8"), ("3n-7", "2 5 8"),
+        ("-n+3", "1 2 3"), ("-n + 3", "1 2 3"), ("-N- -3", "refused"), ("-2n+5", "1 3 5"), ("-3n+10", "1 4 7"), ("n+7", "7 8 9"), ("n-3", "1 2 3 4 5 6 7 8 9"),
+        ("n- 3", "1 2 3 4 5 6 7 8 9"), ("+n-3", "1 2 3 4 5 6 7 8 9"), ("-n-3", ""), ("-n- 3", ""), ("+n+8", "8 9"), ("/**/2n/**/+/**/1", "1 3 5 7 9"),
+        // Values past 32 bits stop there instead of wrapping around.
+        ("n-99999999999999999999", "1 2 3 4 5 6 7 8 9"), ("99999999999999999999", ""), ("-n+99999999999", "1 2 3 4 5 6 7 8 9"),
+        ("-99999999999n+99999999999", ""), ("2n+00001", "1 3 5 7 9"),
+    ]
+    for case in cases {
+        let got = match try picked(t, ":nth-child(${case.0})") { .Ok(ids) => ids.clone(), .Err(_) => "refused" }
+        std.test.assert_eq(":nth-child(${case.0})", got, case.1)
+    }
+}
+
+test "positions count from the end and by type" {
+    let t = nine_items()?
+    for case in [(":nth-last-child(1)", "9"), (":nth-last-child(3n)", "1 4 7"), (":nth-last-child(-n+2)", "8 9"), (":first-child", "1"), (":last-child", "9"), (":only-child", "")] {
+        std.test.assert_eq(case.0, picked(t, case.0)?, case.1)
+    }
+    let mixed = page("<!doctype html><div><i id=a></i><b id=b></b>x<i id=c></i><b id=d></b><i id=e></i></div><p><em id=f></em></p>")?
+    check_ids(mixed, [
+        ("i:nth-of-type(2)", "c"), ("b:nth-of-type(2)", "d"), ("i:nth-last-of-type(1)", "e"), ("div > :nth-of-type(odd)", "a b e"),
+        ("div > :nth-last-of-type(2)", "b c"), ("div > :first-of-type", "a b"), ("div > :last-of-type", "d e"), (":only-of-type[id]", "f"),
+        ("div > :only-of-type", ""), ("em:only-child", "f"), ("i:nth-child(3)", "c"), ("i:nth-child(2)", ""),
+    ])?
+    // Types with one name in two namespaces are different.
+    let svg = new_foreign_element(mut mixed, .Svg, "em")
+    mixed.append_child(query_selector(mixed, "p")? ?? mixed.document(), svg)
+    assert matches_selector(mixed, svg, "em:only-of-type:last-child")?
+    // The root and a detached element count as an only child: a position needs no parent.
+    assert matches_selector(mixed, query_selector(mixed, "html")? ?? mixed.document(), ":root:only-child:nth-child(1)")?
+    let alone = new_element(mut mixed, "i", [])
+    assert matches_selector(mixed, alone, ":first-child:last-of-type:nth-last-child(1):not(:root)")?
+}
+
+test "nth-child of a list counts only what the list matches" {
+    let t = page("<!doctype html><ul><li id=1></li><li id=2 class=a></li><li id=3></li><li id=4 class=a></li><li id=5 class='a b'></li><li id=6></li></ul>")?
+    let on = ParseOptions { nth_of: true }
+    for case in [
+        (":nth-child(1 of .a)", "2"), (":nth-child(2 of .a)", "4"), (":nth-child(even of .a, #\\31 )", "2 5"), (":nth-last-child(1 of .a)", "5"),
+        (":nth-last-child(n+2 of .a)", "2 4"), ("li:nth-child(1 of .b)", "5"), (":nth-child(1 of li + .a)", "2"), (".b:nth-child(1 of .a)", ""),
+    ] {
+        std.test.assert_eq(case.0, ids_of(t, all_matches(t, t.document(), parse_selector_with(case.0, on)?)), case.1)
+    }
+}
+
+test "empty means no elements and no text, and comments do not count" {
+    let t = page("<!doctype html><i id=a></i><i id=b><!--c--></i><i id=c> </i><i id=d><b></b></i><i id=e>x</i>")?
+    check_ids(t, [("i:empty", "a b"), ("i:not(:empty)", "c d e")])?
+    let hollow = t.new_node(.Text(""))
+    t.append_child(by_id(t, "a")?, hollow)
+    check_ids(t, [("i:empty", "a b")])?
+}
+
+test "logical pseudo-classes combine their arguments" {
+    let t = page("<!doctype html><div id=a class=x><i id=b class='x y'></i><i id=c></i></div><i id=d class=y></i>")?
+    check_ids(t, [
+        ("i:is(.x, .y)", "b d"), ("i:where(.x, .y)", "b d"), (":is(div, body) > i", "b c d"), ("i:not(.x)", "c d"), ("i:not(.x, .y)", "c"),
+        ("i:not(div *)", "d"), ("i:not(:not(.x))", "b"), (":is(div > .y)", "b"), (":is(.x .y, body > .y)", "b d"), ("i:is()", ""), ("i:not(:is())", "b c d"),
+        ("i:is(:foo, #c)", "c"), ("i:is(:foo)", ""), (":is(.x):is(.y)", "b"), (":is(:is(#b), #c) ~ i", "c"),
+    ])?
+}
+
+test "has looks below the element and to the elements after it" {
+    let t = page("<!doctype html><section id=a class=o><div id=b><p id=c><i id=d class=k></i></p></div></section><section id=e><i id=f></i><b id=g></b><b id=h class=k><em id=j></em></b></section>")?
+    check_ids(t, [
+        ("[id]:has(.k)", "a b c e"), ("[id]:has(> .k)", "c e"), ("[id]:has(> p > .k)", "b"), ("[id]:has(p .k)", "a b"), ("[id]:has(+ b)", "f g"),
+        ("[id]:has(~ .k)", "f g"), ("[id]:has(+ .k)", "g"), ("[id]:has(+ b + b)", "f"), ("[id]:has(+ b + b > em)", "f"), ("[id]:has(~ b em)", "f g"),
+        ("[id]:has(+ section .k)", "a"), ("[id]:has(+ section > i ~ .k)", "a"), ("[id]:has(> i + b)", "e"), ("[id]:has(> i ~ .k)", "e"), ("[id]:has(em, p)", "a b e h"),
+        ("[id]:not(:has(*))", "d f g j"), ("section:has(.k):has(b)", "e"), ("section:has(.k) .k", "d h"),
+        // The leftmost part of a relative selector stays below the element, though a selector inside
+        // `:is()` can reach above it.
+        ("div:has(.o .k)", ""), ("div:has(:is(.o .k))", "b"), (":is(section, div):has(section .k)", ""),
+    ])?
+    assert query_selector_all_from(t, by_id(t, "a")?, ":scope:has(.k)")?.is_empty()
+    assert query_selector_all_from(t, by_id(t, "a")?, "div:has(:scope .k)")?.is_empty()
+    assert matches_selector(t, by_id(t, "b")?, ":scope:has(> p)")?
+}
+
+test "scope falls back to the root element" {
+    let t = page("<!doctype html><div id=a><i id=b></i></div>")?
+    assert query_selector(t, ":scope")? == query_selector(t, "html")?
+    assert query_selector_all(t, ":scope > body > div")?.len() == 1
+    let a = by_id(t, "a")?
+    assert query_selector_all_from(t, a, ":scope > i")? == [by_id(t, "b")?]
+    assert query_selector_all_from(t, a, "html :scope i, :not(:scope)")? == [by_id(t, "b")?]
+    let m = matcher(t)
+    assert !m.matches(t, a, compiled(t, ":scope")?)
+}
+
+test "states follow the tree's live state" {
+    let t = page("<!doctype html><div id=a><input id=b><input id=c checked><button id=d disabled></button></div><a id=e href=x></a><a id=f></a>")?
+    check_ids(t, [
+        (":enabled", "b c"), (":disabled", "d"), (":checked", "c"), (":link", "e"), (":any-link", "e"), (":visited", ""), (":hover", ""), (":focus", ""),
+        (":active", ""), (":focus-within", ""), (":focus-visible", ""), ("a:not(:link)", "f"), ("a:not(:visited)", "e f"),
+    ])?
+    let _ = t.set_hovered(.Some(by_id(t, "b")?))
+    let _ = t.set_focused(.Some(by_id(t, "b")?))
+    t.update_form_control_state(by_id(t, "b")?) { mut s => s.checked = .Some(true) }
+    t.update_form_control_state(by_id(t, "c")?) { mut s => s.checked = .Some(false) }
+    check_ids(t, [("[id]:hover", "a b"), ("html:hover #a:hover > #b:hover", "b"), (":focus", "b"), (":checked", "b"), (":focus-within", "")])?
+    let option = new_element(mut t, "option", [("selected", "")])
+    let area = new_element(mut t, "area", [("href", "")])
+    assert matches_selector(t, option, ":checked:enabled")? && matches_selector(t, area, ":link")?
+}
+
+/// A host `h` with light children `l` and `m`, whose shadow tree holds `w`, with `s` and `k` in it.
+priv fn hosted() -> dom.DomTree fails { BadMarkup, std.NotFound, dom.AttachShadowError } {
+    let t = page("<!doctype html><div class=out><x-card id=h class=card><i id=l class=item></i><b id=m slot=z></b></x-card></div>")?
+    let root = t.attach_shadow_root(by_id(t, "h")?, .Open)?
+    let wrapper = new_element(mut t, "div", [("id", "w"), ("class", "wrapper")])
+    let slot = new_element(mut t, "slot", [("id", "s")])
+    let kid = new_element(mut t, "em", [("id", "k")])
+    t.append_child(root, wrapper)
+    t.append_child(wrapper, slot)
+    t.append_child(slot, kid)
+    t
+}
+
+/// The id that an element was made with. The id index is no help with nodes in a shadow tree.
+priv fn shadow_id(t: dom.DomTree, id: str) -> dom.NodeId fails { std.NotFound } {
+    for node in t.shadow_descendants(by_id(t, "h")?) ?? [] {
+        if attribute_of(t, node, "id") == id { return node }
+    }
+    fail std.NotFound {}
+}
+
+test "the host stands above its shadow tree and only :host matches it there" {
+    let t = hosted()?
+    let host = by_id(t, "h")?
+    let wrapper = shadow_id(t, "w")?
+    let kid = shadow_id(t, "k")?
+    let m = matcher(t)
+    let cases = [
+        (":host > div", true), (":host div", true), (":host(.card) > .wrapper", true), (":is(:host) > div", true), (":is(:host, .no) > div", true),
+        (":host(:not(.no)) > div", true), (":host(:is(.card)) > div", true), (":host:not(:host(.no)) > div", true),
+        (":host(.no) > div", false), (".card > div", false), ("x-card div", false), ("* > div", false), (".out div", false), (":host.card > div", false),
+        (":host:hover > div", false), (":host:not(.no) > div", false), (":not(.no) > div", false), (".out :host > div", false), (":host + div", false),
+        (":host(:host) > div", false), (":root div", false),
+    ]
+    for case in cases {
+        std.test.assert_eq(case.0, m.matches_in_shadow_scope(t, wrapper, compiled(t, case.0)?, host), case.1)
+        // The document sees none of it.
+        std.test.assert_eq("${case.0} in the document", matches_selector(t, wrapper, case.0)?, false)
+    }
+    assert m.matches_in_shadow_scope(t, kid, compiled(t, ":host em")?, host)
+    assert !m.matches_in_shadow_scope(t, kid, compiled(t, ":host > em")?, host)
+    assert !m.matches_in_shadow_scope(t, by_id(t, "l")?, compiled(t, ":host > i")?, host)
+}
+
+test "host and slotted arguments never look at another element" {
+    let t = hosted()?
+    let host = by_id(t, "h")?
+    let wrapper = shadow_id(t, "w")?
+    let light = by_id(t, "l")?
+    let m = matcher(t)
+    // The host is `.out .card` and its child `l` is `.card .item`, seen from the document.
+    for case in [
+        (":host(:is(.out .card)) > div", false), (":host(:is(.out .card, .card)) > div", true), (":host(:where(.out > *)) > div", false),
+        (":host(:has(> .item)) > div", true), (":host(:has(> .no)) > div", false), (":host(:has(:is(.card .item))) > div", false),
+    ] { std.test.assert_eq(case.0, m.matches_in_shadow_scope(t, wrapper, compiled(t, case.0)?, host), case.1) }
+    for case in [
+        ("::slotted(:is(.card *))", false), ("::slotted(:is(.card > .item))", false), ("::slotted(:is(.card *, .item))", true), ("::slotted(:is(.item))", true),
+        ("::slotted(:not(:is(.card *)))", true), ("::slotted(:has(+ b))", true), (".wrapper ::slotted(.item)", true),
+    ] { std.test.assert_eq(case.0, m.matches_in_shadow_scope(t, light, compiled(t, case.0)?, host), case.1) }
+}
+
+test "a host matches from inside only through :host" {
+    let t = hosted()?
+    let host = by_id(t, "h")?
+    let m = matcher(t)
+    let cases = [
+        (":host", true), (":host(.card)", true), (":host(x-card#h)", true), (":is(:host, .no)", true), (":where(:host(.card))", true), (":host:host(.card)", true),
+        (".card", false), ("*", false), (":host.card", false), (":not(.no)", false), (":not(:host(.no))", false), (":host .no", false), (".out > :host", false),
+    ]
+    for case in cases {
+        let c = compiled(t, case.0)?
+        std.test.assert_eq(case.0, m.matches_shadow_host(t, host, c, host), case.1)
+        // Whatever can match the host says so, for the stylesheet to file it as a host rule.
+        if case.1 { std.test.assert_eq("${case.0} names the host", c.matches_featureless_host(), true) }
+    }
+    for selector in [".card", ":host .a", ":host.card", "*", ":not(:host)", "::slotted(a)"] {
+        std.test.assert_eq("$selector names the host", compiled(t, selector)?.matches_featureless_host(), false)
+    }
+}
+
+test "slotted elements match through nested hosts and never as slots" {
+    let t = hosted()?
+    let host = by_id(t, "h")?
+    let light = by_id(t, "l")?
+    // Inside the first shadow tree, put a second host around the slot. Its own slot then shows the
+    // first host's child as well.
+    let inner = new_element(mut t, "x-inner", [])
+    t.append_child(shadow_id(t, "w")?, inner)
+    let slot = shadow_id(t, "s")?
+    t.append_child(inner, slot)
+    let inner_root = t.attach_shadow_root(inner, .Open)?
+    let inner_slot = new_element(mut t, "slot", [("class", "deep")])
+    t.append_child(inner_root, inner_slot)
+    let m = matcher(t)
+    let plain = compiled(t, "::slotted(.item)")?
+    let any = compiled(t, "::slotted(*)")?
+    let deep = compiled(t, ":host > .deep::slotted(i)")?
+    assert m.matches_in_shadow_scope(t, light, plain, host) && m.matches_in_shadow_scope(t, light, plain, inner)
+    assert m.matches_in_shadow_scope(t, light, deep, inner) && !m.matches_in_shadow_scope(t, light, deep, host)
+    assert !m.matches_in_shadow_scope(t, slot, any, inner)
+    // `m` asks for a slot named `z`, which there is none of.
+    assert !m.matches_in_shadow_scope(t, by_id(t, "m")?, any, host)
+    assert compiled(t, "slot::slotted(i)")?.is_slotted() && !compiled(t, "slot")?.is_slotted()
+    assert m.matches_in_shadow_scope(t, light, compiled(t, "#s::slotted(:first-child)")?, host)
+}
+
+test "the ancestor filter rejects only what cannot match" {
+    let t = page("<!doctype html><div id=a class='x y'><p id=b><i id=c class=z></i></p></div>")?
+    let c = by_id(t, "c")?
+    let above = t.ancestors(c)
+    above.reverse()
+    let m = matcher(t)
+    for id in above { m.push_ancestor(t, id) }
+    for case in [
+        ("i", true), (".z", true), (".x .z", true), ("#a > p > i", true), (".x.y #b i", true), ("html body div p i", true), (":is(.x) i", true),
+        ("DIV i", true), (":is(.x, .no) i", true), (":not(.no) i", true), ("[class] i", true), (".no .z", false), ("#c i", false), ("section i", false),
+        (".x > i", false), (":is(.no) i", false),
+    ] { std.test.assert_eq(case.0, m.matches(t, c, compiled(t, case.0)?), case.1) }
+    // Popping takes the names away again, and popping once too often does nothing.
+    for _ in above { m.pop_ancestor() }
+    m.pop_ancestor()
+    assert !m.matches(t, c, compiled(t, ".x .z")?) && m.matches(t, c, compiled(t, "i.z")?)
+    // This is all that `element_matches` can know.
+    assert element_matches(t, c, compiled(t, "i.z")?) && !element_matches(t, c, compiled(t, ".x .z")?)
+    assert !m.matches(t, t.document(), compiled(t, "*")?)
+}
+
+test "a full filter counter stays full" {
+    let t = page("<!doctype html><i id=a class=k></i>")?
+    let a = by_id(t, "a")?
+    let m = matcher(t)
+    for _ in 0..300 { m.push_ancestor(t, a) }
+    for _ in 0..299 { m.pop_ancestor() }
+    assert may_contain(m.ancestors, name_hash("k"))
+}
+
+test "a matcher notices that the tree changed" {
+    let t = nine_items()?
+    let m = matcher(t)
+    let third = compiled(t, "li:nth-child(3)")?
+    let odd = compiled(t, "li:nth-last-of-type(odd)")?
+    assert m.matches(t, by_id(t, "3")?, third) && m.matches(t, by_id(t, "3")?, odd)
+    t.detach(by_id(t, "1")?)
+    assert !m.matches(t, by_id(t, "3")?, third) && m.matches(t, by_id(t, "4")?, third)
+    t.detach(by_id(t, "9")?)
+    assert !m.matches(t, by_id(t, "3")?, odd) && m.matches(t, by_id(t, "4")?, odd)
+}
+
+test "candidate indices past the count are always new" {
+    let t = page("<main></main>")?
+    let m = matcher(t)
+    assert m.mark_candidate(0) && m.mark_candidate(0)
+    m.begin_candidate_collection(5)
+    assert m.mark_candidate(4) && !m.mark_candidate(4) && m.mark_candidate(5) && m.mark_candidate(5)
+    m.begin_candidate_collection(2)
+    assert m.mark_candidate(1) && m.mark_candidate(4)
+}
+
+test "keys prefer the most selective part of the subject" {
+    let t = page("<main></main>")?
+    let cases: Vec<(str, Vec<SelectorKey>)> = [
+        ("*", [.Universal]), ("div", [.Local("div")]), ("DIV", [.Local("div")]), ("div[A]", [.Attribute("a")]), ("[*|href]", [.Attribute("href")]),
+        ("div.a[b]", [.Class("a")]), (".a.b", [.Class("b")]), ("#x.a", [.Id("x")]), ("#x:root", [.Root]), ("#x > .a", [.Class("a")]),
+        (":hover", [.Universal]), (":not(.a)", [.Universal]), (":has(.a)", [.Universal]), (":host(.a)", [.Universal]), ("::slotted(.a)", [.Universal]),
+        (".a::slotted(b)", [.Universal]), (":is()", [.Universal]), ("div:is(.a, .b)", [.Class("a"), .Class("b")]), (".c:is(.a, .b)", [.Class("c")]),
+        // The better of two sets wins, then the shorter one.
+        (":is(.a, .b):is(#a, #b)", [.Id("a"), .Id("b")]), (":is(#a, #b):is(.a, .b)", [.Id("a"), .Id("b")]), (":is(.a, .b, .c):is(.d, .e)", [.Class("d"), .Class("e")]),
+    ]
+    for case in cases { std.test.assert_eq(case.0, keys_of(t, case.0)?, case.1) }
+}
+
+test "the id index answers plain ids only, and misses go on to a walk" {
+    let t = page("<!doctype html><div id=a><i id=x-1></i></div><i id=late></i><i id=b></i>")?
+    let late = by_id(t, "late")?
+    for selector in ["#late", " #late\n", "\u{a0}#late\u{3000}"] { std.test.assert_eq(selector, simple_id(selector) is .Some(_), true) }
+    for selector in ["", "#", "late", "#1a", "#-a", "#a b", "#a,#b", "#a.b", "#\\61", "#\u{e9}", "# a", "##a"] {
+        std.test.assert_eq(selector, simple_id(selector) is .None, true)
+    }
+    assert query_selector(t, "\u{a0}#late")? == .Some(late)
+    assert query_selector_from(t, by_id(t, "a")?, "#late")? is .None
+    assert query_selector_from(t, by_id(t, "a")?, "#x-1")? is .Some(_)
+    assert query_selector_from(t, late, "#late")? is .None
+    // The index keeps the id an element was made with, so a rename finds nothing there and the walk
+    // still finds the new one.
+    let _ = t.with_node_mut(late) { mut n => n.set_attribute("id", "new") }
+    assert query_selector(t, "#new")? == .Some(late)
+    // The query trusts the index without looking again, so the old id still answers until the owner of
+    // the attribute calls `update_id_index`.
+    assert query_selector(t, "#late")? == .Some(late) && query_selector_all(t, "#late")?.is_empty()
+    t.update_id_index(late, .Some("late"), .Some("new"))
+    assert query_selector(t, "#late")? is .None
+}
+
+test "matching other nodes is false before the selector is even parsed" {
+    let t = page("<!doctype html><i id=a>x</i>")?
+    let text = t.children(by_id(t, "a")?)[0]
+    for id in [t.document(), text, dom.NodeId.new(9999)] { assert !matches_selector(t, id, ":foo")? }
+    assert (try matches_selector(t, by_id(t, "a")?, ":foo")).is_err()
+    assert query_selector_all_from(t, dom.NodeId.new(9999), "*")?.is_empty() && query_selector_all_from(t, text, "*")?.is_empty()
+    // A bad selector fails even where nothing could match.
+    assert (try query_selector_all_from(t, text, "[")).is_err() && (try query_selector_all(t, "a, video:foo")).is_err()
+}
+
+test "a cache answers as the free functions do" {
+    let t = page("<!doctype html><div id=a class=x><i id=b></i></div>")?
+    let cache = SelectorCache.new()
+    let a = by_id(t, "a")?
+    for _ in 0..2 {
+        for selector in ["i", "#b", ".x > i", "div, i", "video"] {
+            std.test.assert_eq(selector, cache.query_selector(t, selector)?, query_selector(t, selector)?)
+            std.test.assert_eq(selector, cache.query_selector_all(t, selector)?, query_selector_all(t, selector)?)
+            std.test.assert_eq(selector, cache.query_selector_from(t, a, selector)?, query_selector_from(t, a, selector)?)
+            std.test.assert_eq(selector, cache.query_selector_all_from(t, a, selector)?, query_selector_all_from(t, a, selector)?)
+            std.test.assert_eq(selector, cache.matches_selector(t, a, selector)?, matches_selector(t, a, selector)?)
+        }
+    }
+    assert cache.lists.len() == 5
+    assert (try cache.query_selector(t, ":foo")).is_err() && cache.lists.len() == 5
+    assert !cache.matches_selector(t, t.document(), ":foo")?
+    // A full cache starts over instead of growing.
+    for i in 0..CACHE_CAPACITY { let _ = cache.parse(".c$i")? }
+    assert cache.lists.len() == 5 && cache.slots.len() == 5
+    assert cache.query_selector(t, ".x")? == .Some(a)
+}
+
+test "a deep tree takes no stack" {
+    let t = dom.DomTree.new()
+    let depth: u64 = 50000
+    let above = t.document()
+    for i in 0..depth {
+        let id = new_element(mut t, if i == 0 { "main" } else { "div" }, [])
+        t.append_child(above, id)
+        above = id
+    }
+    let leaf = new_element(mut t, "i", [])
+    t.append_child(above, leaf)
+    assert matches_selector(t, leaf, "main div > i")? && !matches_selector(t, leaf, "section div i")?
+    assert matches_selector(t, leaf, ":is(main > div *)")?
+    assert query_selector(t, "main:has(i)")? is .Some(_)
+    assert query_selector(t, "i")? == .Some(leaf)
+}
+
+test "long lists and long selectors stay fast" {
+    let t = dom.DomTree.new()
+    let list = new_element(mut t, "ul", [])
+    t.append_child(t.document(), list)
+    for _ in 0..20000 {
+        let item = new_element(mut t, "li", [])
+        t.append_child(list, item)
+    }
+    assert query_selector_all(t, "li:nth-child(2n)")?.len() == 10000
+    assert query_selector_all(t, "li:nth-last-of-type(5n)")?.len() == 4000
+    assert query_selector_all(t, "li:has(+ li)")?.len() == 19999
+    let last = query_selector(t, "li:last-child")? ?? list
+    assert matches_selector(t, last, "${std.text.repeat("li + ", 10000)}li")?
+    assert !matches_selector(t, last, "p ${std.text.repeat("li ~ ", 5000)}li")?
+}
+
+/// Traps after a fixed number of steps, which both tests below exceeded when each candidate climbed
+/// to the top of the tree.
+@budget(max_steps: 100_000_000)
+priv fn count_within_budget(t: dom.DomTree, root: dom.NodeId, selector: str) -> u64 fails { SelectorError } {
+    query_selector_all_from(t, root, selector)?.len()
+}
+
+/// Appends `count` elements to `parent`, each inside the one before, and returns the last.
+priv fn append_chain(mut t: dom.DomTree, parent: dom.NodeId, name: str, count: u64) -> dom.NodeId {
+    let above = parent
+    for _ in 0..count {
+        let id = new_element(mut t, name, [])
+        t.append_child(above, id)
+        above = id
+    }
+    above
+}
+
+test "has does not repeat a climb for each element below its anchor" {
+    let t = dom.DomTree.new()
+    let bottom = append_chain(mut t, t.document(), "div", 200)
+    for selector in ["div:has(p div)", "div:has(div p div)", "div:has(p div div)", "div:has(> p div)"] {
+        std.test.assert_eq(selector, count_within_budget(t, t.document(), selector)?, 0)
+    }
+    // The same shape with an answer in it. Every `div` above the `p` has it, and none below does.
+    let p = append_chain(mut t, bottom, "p", 1)
+    let _ = append_chain(mut t, p, "div", 100)
+    assert count_within_budget(t, t.document(), "div:has(p div)")? == 200
+    assert count_within_budget(t, t.document(), ":has(p div)")? == 200
+}
+
+test "has does not climb above its anchor" {
+    let t = dom.DomTree.new()
+    let deep = append_chain(mut t, t.document(), "p", 5000)
+    for _ in 0..200 {
+        let anchor = append_chain(mut t, deep, "div", 1)
+        let _ = append_chain(mut t, anchor, "b", 1)
+    }
+    // Only the ancestors of the anchor are `p`, and they do not count.
+    assert count_within_budget(t, deep, "div:has(p b)")? == 0
+    assert count_within_budget(t, deep, "div:has(~ p b)")? == 0 && count_within_budget(t, deep, "div:has(~ div p b)")? == 0
+    assert count_within_budget(t, deep, "div:has(+ div b)")? == 199
+    // A selector inside `:is()` is not tied to the anchor and does reach them.
+    assert query_selector_all_from(t, deep, "div:nth-child(-n+3):has(:is(p b))")?.len() == 3
+}
+
+test "the deepest nesting the parser allows also matches" {
+    let t = page("<!doctype html><div><i id=a></i></div>")?
+    let a = by_id(t, "a")?
+    assert matches_selector(t, a, "${std.text.repeat(":is(", MAX_NESTING)}i${std.text.repeat(")", MAX_NESTING)}")?
+    assert matches_selector(t, a, "${std.text.repeat(":not(", MAX_NESTING)}i${std.text.repeat(")", MAX_NESTING)}")?
+    assert matches_selector(t, a, "${std.text.repeat(":is(div > ", MAX_NESTING)}i${std.text.repeat(")", MAX_NESTING)}")?
+    assert !matches_selector(t, a, "${std.text.repeat(":is(div > ", MAX_NESTING)}b${std.text.repeat(")", MAX_NESTING)}")?
+}
+
+// Random trees and selectors, against a matcher too simple to be wrong.
+
+/// The next number below `n`.
+priv fn roll(mut state: u64, n: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % n
+}
+
+priv fn random_tree(mut state: u64, size: u64) -> dom.DomTree {
+    let t = dom.DomTree.new()
+    let nodes: Vec<dom.NodeId> = [t.document()]
+    for i in 0..size {
+        let tag: str = match roll(mut state, 3) { 0 => "a", 1 => "b", _ => "c" }
+        let class: str = match roll(mut state, 4) { 0 => "x", 1 => "y", 2 => "x y", _ => "" }
+        let id = new_element(mut t, tag, [("class", class)])
+        // Favour recent nodes, so that some trees grow deep and others wide.
+        let parent = if i == 0 { 0 } else { 1 + (nodes.len() - 2) - std.num.min(roll(mut state, 3), nodes.len() - 2) }
+        t.append_child(nodes[parent], id)
+        if roll(mut state, 3) > 0 { nodes.push(id) } else if i == 0 { nodes.push(id) }
+    }
+    t
+}
+
+priv fn random_compound(mut state: u64) -> str {
+    match roll(mut state, 9) {
+        0 => "a"
+        1 => "b"
+        2 => ".x"
+        3 => ".y"
+        4 => "c.x"
+        5 => "*"
+        6 => ":not(.x)"
+        7 => ":is(b .x)"
+        _ => "a:is(.x, .y)"
+    }
+}
+
+priv fn random_chain(mut state: u64, most: u64) -> str {
+    let text = random_compound(mut state)
+    for _ in 0..roll(mut state, most) {
+        text.push(match roll(mut state, 5) { 0 => " > ", 1 => " + ", 2 => " ~ ", _ => " " })
+        text.push(random_compound(mut state))
+    }
+    text
+}
+
+/// Tries every candidate of every combinator.
+priv fn matches_plainly(t: dom.DomTree, mut cx: Context, selector: Complex, at: u64, id: dom.NodeId) -> bool {
+    if !matches_compound(t, mut cx, selector.compounds[at], Place { node: id }) { return false }
+    if at == selector.combinators.len() { return true }
+    let combinator = selector.combinators[at]
+    let up = combinator is .Child | .Descendant
+    let next = if up { parent_element(t, id) } else { prev_sibling_element(t, id) }
+    while next is .Some(candidate) {
+        if matches_plainly(t, mut cx, selector, at + 1, candidate) { return true }
+        if combinator is .Child | .NextSibling { return false }
+        next = if up { parent_element(t, candidate) } else { prev_sibling_element(t, candidate) }
+    }
+    false
+}
+
+test "combinators agree with trying everything" {
+    let matched: u64 = 0
+    let state: u64 = 1
+    for round in 0..150 {
+        let t = random_tree(mut state, 8 + roll(mut state, 20))
+        for _ in 0..12 {
+            let text = random_chain(mut state, 6)
+            let list = parse_selector(text)?
+            let cx = context(t)
+            for id in t.descendants(t.document()) {
+                let plain = matches_plainly(t, mut cx, list.items[0], 0, id)
+                if plain { matched += 1 }
+                if matches_complex(t, mut cx, list.items[0], Place { node: id }, .None) != plain { std.test.fail_msg("$text in tree $round") }
+            }
+        }
+    }
+    assert matched > 1000
+}
+
+test "has agrees with trying every element" {
+    let matched: u64 = 0
+    let state: u64 = 2
+    for round in 0..300 {
+        let t = random_tree(mut state, 8 + roll(mut state, 20))
+        let all = t.descendants(t.document())
+        for _ in 0..12 {
+            let leading: str = match roll(mut state, 4) { 0 => "> ", 1 => "+ ", 2 => "~ ", _ => "" }
+            let text = "$leading${random_chain(mut state, 5)}"
+            let list = parse_selector(":has($text)")?
+            let cx = context(t)
+            let .Has(relatives) = list.items[0].compounds[0].parts[0] else { fail std.NotFound {} }
+            for anchor in all {
+                cx.anchor = .Some(anchor)
+                let plain = false
+                for id in all { plain = plain || matches_plainly(t, mut cx, relatives[0].selector, 0, id) }
+                if plain { matched += 1 }
+                if matches_has(t, mut cx, relatives, anchor) != plain { std.test.fail_msg("$text in tree $round") }
+            }
+        }
+    }
+    assert matched > 1000
+}

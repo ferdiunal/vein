@@ -1,0 +1,114 @@
+/// The SSRF policy every transport shares: which IP addresses an outbound request may
+/// never reach, and the process-wide environment opt-in that lifts the restriction for local
+/// testing.
+///
+/// This package has no dependencies on purpose. `net` and `render` both enforce the same deny-set
+/// from here, so the checks can never disagree.
+namespace ssrf
+
+/// Process-wide opt-in through `VEIN_ALLOW_PRIVATE_NETWORK`. The `--allow-private-network` flag
+/// sets a per-client field that is OR'd with this, so scripts that pin the variable keep working.
+pub fn env_allows_private_network() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("VEIN_ALLOW_PRIVATE_NETWORK") {
+        .Some(value) => is_opt_in(value)
+        .None => false
+    }
+}
+
+priv fn is_opt_in(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim())
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+/// True when `ip` must never be the target of an outbound request from the engine: loopback,
+/// RFC 1918 private, link-local (including the 169.254.169.254 cloud-metadata endpoint), broadcast,
+/// documentation, the unspecified address (which the OS routes to localhost), IPv6 unique-local,
+/// and any IPv6 form that embeds one of those IPv4 addresses.
+///
+/// The literal-host check and the DNS-resolution check both come here so they can never disagree.
+pub fn is_forbidden_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_forbidden_v4(v4.octets())
+        .V6(v6) => is_forbidden_v6(v6.octets())
+    }
+}
+
+/// The first 16 bits decide most ranges, so each rule is written on octets.
+priv fn is_forbidden_v4(o: [u8; 4]) -> bool {
+    let a = o[0]
+    let b = o[1]
+    let c = o[2]
+    let d = o[3]
+    // 0.0.0.0/8 "this network", 127.0.0.0/8 loopback, and 10.0.0.0/8 private.
+    a == 0 || a == 127 || a == 10
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        // Documentation: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        // 100.64.0.0/10 is carrier-grade NAT (RFC 6598). Cloud metadata such as Alibaba's
+        // 100.100.100.200 lives here.
+        || (a == 100 && b >= 64 && b <= 127)
+        // 198.18.0.0/15 is benchmarking (RFC 2544).
+        || (a == 198 && (b == 18 || b == 19))
+        // 192.88.99.0/24 is the 6to4 relay anycast range (RFC 7526).
+        || (a == 192 && b == 88 && c == 99)
+        // Most of 192.0.0.0/24 is not globally reachable. Its two globally reachable PCP anycast
+        // assignments, .9 and .10, stay usable.
+        || (a == 192 && b == 0 && c == 0 && d != 9 && d != 10)
+        // Multicast 224.0.0.0/4, reserved 240.0.0.0/4 and broadcast.
+        || a >= 224
+}
+
+priv fn segment(o: [u8; 16], i: u64) -> u16 {
+    (o[i * 2].to_u16() << 8) | o[i * 2 + 1].to_u16()
+}
+
+/// Whether every octet in `from..to` is zero.
+priv fn zeros(o: [u8; 16], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if o[i] != 0 { return false }
+    }
+    true
+}
+
+priv fn embedded_v4(o: [u8; 16], at: u64) -> [u8; 4] {
+    [o[at], o[at + 1], o[at + 2], o[at + 3]]
+}
+
+priv fn is_forbidden_v6(o: [u8; 16]) -> bool {
+    let s0 = segment(o, 0)
+    let s1 = segment(o, 1)
+    let s2 = segment(o, 2)
+    // `::` and `::1`.
+    if zeros(o, 0, 15) && o[15] <= 1 { return true }
+    // Unique-local fc00::/7, link-local fe80::/10 and multicast ff00::/8.
+    if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xff00) == 0xff00 { return true }
+
+    // Unwrap the IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) forms, so
+    // [::ffff:127.0.0.1] cannot slip past the IPv6 rules.
+    let s5 = segment(o, 5)
+    if zeros(o, 0, 10) && (s5 == 0 || s5 == 0xffff) { return is_forbidden_v4(embedded_v4(o, 12)) }
+
+    // The IPv4/IPv6 translation prefix 64:ff9b::/96 (RFC 6052). Only /96 has a fixed
+    // embedded-address position; the local-use /48 is blocked outright below.
+    if s0 == 0x64 && s1 == 0xff9b && zeros(o, 4, 12) { return is_forbidden_v4(embedded_v4(o, 12)) }
+
+    // 6to4 carries its IPv4 endpoint in bits 16..48.
+    if s0 == 0x2002 { return is_forbidden_v4(embedded_v4(o, 2)) }
+
+    // Teredo (RFC 4380, 2001:0::/32) carries the server's IPv4 in bits 32..64 and the client's
+    // public IPv4, bit-inverted, in the last 32 bits. Either one can embed a forbidden address.
+    if s0 == 0x2001 && s1 == 0 {
+        let client: [u8; 4] = [~o[12], ~o[13], ~o[14], ~o[15]]
+        return is_forbidden_v4(embedded_v4(o, 4)) || is_forbidden_v4(client)
+    }
+
+    // Discard-only 100::/64, local-use NAT64 64:ff9b:1::/48, and documentation prefixes.
+    (s0 == 0x100 && zeros(o, 2, 8))
+        || (s0 == 0x64 && s1 == 0xff9b && s2 == 1)
+        || (s0 == 0x2001 && s1 == 0x0db8)
+        || (s0 == 0x3fff && (s1 & 0xf000) == 0)
+}

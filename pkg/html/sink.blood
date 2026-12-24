@@ -1,0 +1,204 @@
+/// How the parser edits the tree.
+///
+/// It caps how deep the parser nests, takes declarative shadow roots only on hosts the DOM allows, and
+/// remembers which scripts the end of the file left already started.
+namespace html
+
+priv const MAX_PARSER_DEPTH: u64 = 512
+
+/// Where the parser puts a child of `parent`, and how deep that place is when it is known.
+///
+/// At the depth cap the child becomes a sibling of `parent` instead, as in Chromium. The stack of
+/// open elements does not change, so the content is all kept.
+priv fn parser_insertion_parent(t: dom.DomTree, parent: dom.NodeId) -> (dom.NodeId, Option<u64>) {
+    if t.parser_depth_cache() is .Some(pair) {
+        let known: Option<u64> = if parent == pair.parent { .Some(pair.parent_depth) }
+            else if parent == pair.child { .Some(pair.child_depth) }
+            else { .None }
+        if known is .Some(depth) {
+            if depth <= MAX_PARSER_DEPTH { return (parent, .Some(depth)) }
+            return (parent_of(t, parent) ?? parent, .Some(depth - 1))
+        }
+    }
+    let depth: u64 = 0
+    let current = parent
+    while parent_of(t, current) is .Some(up) {
+        depth += 1
+        if depth > MAX_PARSER_DEPTH {
+            let known: Option<u64> = if parent_of(t, up) is .None { .Some(depth - 1) } else { .None }
+            return (parent_of(t, parent) ?? parent, known)
+        }
+        current = up
+    }
+    (parent, .Some(depth))
+}
+
+priv fn parent_of(t: dom.DomTree, id: dom.NodeId) -> Option<dom.NodeId> {
+    match t.node(id) { .Some(n) => n.parent, .None => .None }
+}
+
+/// Appends a node below `parent`, or as near to it as the depth cap allows.
+priv fn append_node(mut t: dom.DomTree, parent: dom.NodeId, child: dom.NodeId) {
+    let place = parser_insertion_parent(t, parent)
+    t.append_child(place.0, child)
+    if place.1 is .Some(depth) && parent_of(t, child) == .Some(place.0) {
+        let pair = dom.DepthPair { parent: place.0, parent_depth: depth, child, child_depth: depth + 1 }
+        t.set_parser_depth_cache(.Some(pair))
+    }
+}
+
+/// Appends text. A new text node does not change the depth of anything else, so the cache stays.
+priv fn append_text(mut t: dom.DomTree, parent: dom.NodeId, text: str) {
+    let cache = t.parser_depth_cache()
+    t.append_text(parent, text)
+    t.set_parser_depth_cache(cache)
+}
+
+/// Inserts text before `sibling`, extending the text node that is already there.
+priv fn insert_text_before(mut t: dom.DomTree, sibling: dom.NodeId, text: str) {
+    let prev: Option<dom.NodeId> = match t.node(sibling) { .Some(n) => n.prev_sibling, .None => .None }
+    // The checker takes a view that this closure sees, or a clone of one, for text the tree keeps
+    // without owning. A string built here is plainly its own.
+    let owned: str = ""
+    owned.push(text)
+    if prev is .Some(p) && is_text(t, p) {
+        let _ = t.with_node_mut(p) { mut n => let _ = n.push_text(owned) }
+        return
+    }
+    let id = t.new_node(.Text(move owned))
+    t.insert_before(sibling, id)
+}
+
+priv fn is_text(t: dom.DomTree, id: dom.NodeId) -> bool {
+    match t.node(id) { .Some(n) => n.is_text(), .None => false }
+}
+
+/// Creates an element, and a `<template>`'s contents with it.
+priv fn create_element(mut t: dom.DomTree, move name: dom.QualName, move attrs: Vec<dom.Attribute>) -> dom.NodeId {
+    let is_template = name.is_html("template")
+    let is_html_annotation = name.ns is .MathMl && name.local == "annotation-xml" && has_html_encoding(attrs)
+    let id = t.new_node(.Element(dom.ElementData {
+        name: move name,
+        attrs: move attrs,
+        mathml_annotation_xml_integration_point: is_html_annotation,
+    }))
+    if is_template { let _ = t.template_contents(id) }
+    id
+}
+
+/// Whether an `annotation-xml` holds HTML, going by its `encoding` attribute.
+priv fn has_html_encoding(attrs: Vec<dom.Attribute>) -> bool {
+    attrs.any { a =>
+        a.name.ns is .None && a.name.local == "encoding"
+            && (std.text.eq_ignore_ascii_case(a.value, "text/html")
+                || std.text.eq_ignore_ascii_case(a.value, "application/xhtml+xml"))
+    }
+}
+
+/// Adds the attributes of a second `<html>` or `<body>` tag that the element does not have yet. `index`
+/// belongs to that element for the whole parse, because a page can repeat the tag many times.
+priv fn add_missing_attributes(mut t: dom.DomTree, target: dom.NodeId, attrs: Vec<dom.Attribute>, mut index: std.SecureMap<str, ()>) {
+    let _ = t.with_node_mut(target) { mut n =>
+        let _ = n.edit_element { mut e =>
+            for a in attrs {
+                if is_new_name(mut index, e.attrs, a.name.local) { e.attrs.push(a.clone()) }
+            }
+        }
+    }
+}
+
+/// Whether no attribute in `attrs` is called `name` yet.
+///
+/// A short list is searched as it is. A long one gets an index, so a tag with a hundred thousand
+/// attributes does not take quadratic time. The index belongs to one list: start a new one for the next.
+priv fn is_new_name(mut index: std.SecureMap<str, ()>, attrs: Vec<dom.Attribute>, name: str) -> bool {
+    if attrs.len() < 32 {
+        for a in attrs { if a.name.local == name { return false } }
+        return true
+    }
+    if index.is_empty() {
+        for a in attrs { index.insert(a.name.local.clone(), ()) }
+    }
+    if index.contains_str(name) { return false }
+    index.insert(name.clone(), ())
+    true
+}
+
+priv fn move_children(mut t: dom.DomTree, from: dom.NodeId, to: dom.NodeId) {
+    for child in t.children(from) { t.append_child(to, child) }
+}
+
+/// Records that the end of the file came inside this script's text.
+///
+/// html5ever also reports every script of a fragment here, before attaching it. The caller of the
+/// fragment API decides whether those run, so a script with no parent is left alone.
+priv fn mark_script_started(mut t: dom.DomTree, id: dom.NodeId) {
+    if parent_of(t, id) is .Some(_) { t.mark_parser_script_started(id) }
+}
+
+priv fn allows_declarative_shadow_root(t: dom.DomTree, parent: dom.NodeId) -> bool {
+    t.allows_declarative_shadow_roots() && is_valid_shadow_host(t, parent) && t.shadow_root(parent) is .None
+}
+
+/// Turns a template's contents into the shadow root of `host`. Returns `false` when the template has
+/// to stay an ordinary one.
+priv fn attach_declarative_shadow(mut t: dom.DomTree, host: dom.NodeId, template: dom.NodeId, mode: Option<dom.ShadowRootMode>) -> bool {
+    let .Some(shadow_mode) = mode else { return false }
+    let contents: Option<dom.NodeId> = match t.node(template) {
+        .Some(n) => match n.data { .Element(e) => e.template_contents, _ => .None }
+        .None => .None
+    }
+    let .Some(root) = contents else { return false }
+    if (try t.attach_shadow_root_node(host, root, shadow_mode)) is .Err(_) { return false }
+    // The template never enters the tree, but creating it registered its `id`. Removing it takes the
+    // id out again, so `getElementById` cannot find it. Its contents live on as the root.
+    t.remove_child(template)
+    true
+}
+
+/// The first usable `shadowrootmode`. Its values are case-sensitive.
+priv fn shadow_root_mode(attrs: Vec<dom.Attribute>) -> Option<dom.ShadowRootMode> {
+    for a in attrs {
+        if a.name.local != "shadowrootmode" { continue }
+        if a.value == "open" { return .Some(.Open) }
+        if a.value == "closed" { return .Some(.Closed) }
+    }
+    .None
+}
+
+priv const SHADOW_HOSTS: [str; 18] = [
+    "article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "main", "nav", "p", "section", "span",
+]
+
+/// Names with a hyphen that SVG and MathML took before custom elements existed.
+priv const RESERVED_NAMES: [str; 8] = [
+    "annotation-xml", "color-profile", "font-face", "font-face-format", "font-face-name",
+    "font-face-src", "font-face-uri", "missing-glyph",
+]
+
+/// The DOM's "valid shadow host name": a fixed list of HTML elements, and every custom element name.
+/// Any other host keeps its declarative template as an ordinary, inert one.
+priv fn is_valid_shadow_host(t: dom.DomTree, id: dom.NodeId) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    let .Some(name) = n.as_element() else { return false }
+    if !(name.ns is .Html) { return false }
+    is_one_of(name.local, SHADOW_HOSTS)
+        || (is_custom_element_name(name.local) && !is_one_of(name.local, RESERVED_NAMES))
+}
+
+priv fn is_custom_element_name(name: str) -> bool {
+    if name == "" || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    let has_hyphen = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_upper(c) || c == '\0' || c == '/' || c == '>' || is_space(c) { return false }
+        if c == '-' { has_hyphen = true }
+    }
+    has_hyphen
+}
+
+priv fn is_one_of(name: str, names: [str]) -> bool {
+    for n in names { if name == n { return true } }
+    false
+}

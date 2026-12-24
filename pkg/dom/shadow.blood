@@ -1,0 +1,146 @@
+/// Shadow roots, tree scopes and slot assignment.
+namespace dom
+
+/// Creates a shadow root and attaches it to `host`.
+pub fn DomTree.attach_shadow_root(mut t: DomTree, host: NodeId, mode: ShadowRootMode) -> NodeId fails { AttachShadowError } {
+    check_shadow_host(t, host)?
+    let root = t.new_node(.Document)
+    t.attach_shadow_root_node(host, root, mode)?
+    root
+}
+
+priv fn check_shadow_host(t: DomTree, host: NodeId) fails { AttachShadowError } {
+    let is_element = match t.node(host) { .Some(n) => n.is_element(), .None => false }
+    if !is_element { fail .HostIsNotElement }
+    if t.shadow_by_host.contains(host) { fail .HostAlreadyHasShadowRoot }
+}
+
+/// Attaches an existing detached fragment node as a shadow root. Declarative shadow DOM uses this to
+/// turn a template's contents into a root.
+pub fn DomTree.attach_shadow_root_node(mut t: DomTree, host: NodeId, root: NodeId, mode: ShadowRootMode) fails { AttachShadowError } {
+    touch(mut t)
+    check_shadow_host(t, host)?
+    let valid = root != t.document && !t.shadow_roots.contains(root) && match t.node(root) {
+        .Some(n) => n.is_document() && n.parent is .None && n.prev_sibling is .None && n.next_sibling is .None
+        .None => false
+    }
+    if !valid { fail .InvalidShadowRoot }
+    invalidate_form_caches(mut t)
+    t.shadow_roots.insert(root, ShadowRoot { id: root, host, mode })
+    t.shadow_by_host.insert(host, root)
+    let connected = t.is_connected(host)
+    set_subtree_connected(mut t, root, connected)
+}
+
+/// The root `host` owns, closed ones included. The caller decides what a page may see.
+pub fn DomTree.shadow_root(t: DomTree, host: NodeId) -> Option<NodeId> { t.shadow_by_host.lookup(host) }
+
+/// Whether any shadow root exists, detached ones included.
+pub fn DomTree.has_shadow_roots(t: DomTree) -> bool { !t.shadow_roots.is_empty() }
+
+pub fn DomTree.shadow_root_info(t: DomTree, root: NodeId) -> Option<ShadowRoot> { t.shadow_roots.lookup(root) }
+
+pub fn DomTree.is_shadow_root(t: DomTree, id: NodeId) -> bool { t.shadow_roots.contains(id) }
+
+/// The root of `id`'s own tree scope: its shadow root, the document, or the top of a detached subtree.
+pub fn DomTree.tree_scope_root(t: DomTree, id: NodeId) -> Option<NodeId> {
+    let current = id
+    for _ in 0..=t.nodes.len() {
+        let .Some(n) = t.node(current) else { return .None }
+        let .Some(p) = n.parent else { return .Some(current) }
+        current = p
+    }
+    .None
+}
+
+pub fn DomTree.containing_shadow_root(t: DomTree, id: NodeId) -> Option<NodeId> {
+    let .Some(root) = t.tree_scope_root(id) else { return .None }
+    if t.is_shadow_root(root) { .Some(root) } else { .None }
+}
+
+/// The topmost root after crossing from shadow roots to their hosts, as
+/// `getRootNode({ composed: true })` returns.
+pub fn DomTree.shadow_including_root(t: DomTree, id: NodeId) -> Option<NodeId> {
+    let current = id
+    for _ in 0..=t.nodes.len() {
+        if !t.contains(current) { return .None }
+        let .Some(up) = host_including_parent(t, current) else { return .Some(current) }
+        current = up
+    }
+    .None
+}
+
+/// Whether the node is in the document, counting shadow trees. Constant time.
+pub fn DomTree.is_connected(t: DomTree, id: NodeId) -> bool {
+    match t.node(id) { .Some(n) => n.connected, .None => false }
+}
+
+/// The children of `host`'s shadow root. `children(host)` returns only light children.
+pub fn DomTree.shadow_children(t: DomTree, host: NodeId) -> Option<Vec<NodeId>> {
+    match t.shadow_root(host) { .Some(root) => .Some(t.children(root)), .None => .None }
+}
+
+/// Everything below `host`'s shadow root, without the root itself.
+pub fn DomTree.shadow_descendants(t: DomTree, host: NodeId) -> Option<Vec<NodeId>> {
+    match t.shadow_root(host) { .Some(root) => .Some(t.descendants(root)), .None => .None }
+}
+
+/// Whether `id` is an HTML `<slot>`. A `slot` element in another namespace takes no part in slotting.
+pub fn DomTree.is_html_slot_element(t: DomTree, id: NodeId) -> bool {
+    match t.node(id) { .Some(n) => n.is_html("slot"), .None => false }
+}
+
+priv fn attribute_is(n: Node, attribute: str, want: str) -> bool {
+    match n.get_attribute(attribute) { .Some(v) => v == want, .None => want == "" }
+}
+
+/// The first slot called `name` below `root`. The empty name is the default slot.
+priv fn first_slot_named(t: DomTree, root: NodeId, name: str) -> Option<NodeId> {
+    let w = t.walk(root)
+    while w.next(t) is .Some(id) {
+        if t.node(id) is .Some(n) && n.is_html("slot") && attribute_is(n, "name", name) { return .Some(id) }
+    }
+    .None
+}
+
+/// Whether a light child goes to the slot called `name`: elements by their `slot` attribute, text to
+/// the default slot, and nothing else at all.
+priv fn is_slotted_as(n: Node, name: str) -> bool {
+    if n.is_element() { attribute_is(n, "slot", name) } else { n.is_text() && name == "" }
+}
+
+/// The slot a direct light child of a shadow host is assigned to. Names compare exactly, and the
+/// first slot with the name wins.
+pub fn DomTree.assigned_slot(t: DomTree, id: NodeId) -> Option<NodeId> {
+    let .Some(n) = t.node(id) else { return .None }
+    let .Some(parent) = n.parent else { return .None }
+    let .Some(root) = t.shadow_root(parent) else { return .None }
+    if n.is_text() { return first_slot_named(t, root, "") }
+    if !n.is_element() { return .None }
+    match n.get_attribute("slot") {
+        .Some(name) => first_slot_named(t, root, name)
+        .None => first_slot_named(t, root, "")
+    }
+}
+
+/// The nodes assigned to a slot, empty for a later slot with a name already taken. `None` means
+/// `slot` is not a slot in a shadow tree.
+pub fn DomTree.assigned_nodes(t: DomTree, slot: NodeId) -> Option<Vec<NodeId>> {
+    if !t.is_html_slot_element(slot) { return .None }
+    let .Some(root) = t.containing_shadow_root(slot) else { return .None }
+    let .Some(info) = t.shadow_root_info(root) else { return .None }
+    let .Some(n) = t.node(slot) else { return .None }
+    let name: str = match n.get_attribute("name") { .Some(v) => v.to_owned(), .None => "" }
+    let assigned: Vec<NodeId> = []
+    if first_slot_named(t, root, name) != .Some(slot) { return .Some(assigned) }
+    for child in t.children(info.host) {
+        if t.node(child) is .Some(c) && is_slotted_as(c, name) { assigned.push(child) }
+    }
+    .Some(assigned)
+}
+
+/// What a slot renders: its assigned nodes, or its own children as the fallback.
+pub fn DomTree.slot_rendered_children(t: DomTree, slot: NodeId) -> Option<Vec<NodeId>> {
+    let .Some(assigned) = t.assigned_nodes(slot) else { return .None }
+    if assigned.is_empty() { .Some(t.children(slot)) } else { .Some(assigned) }
+}

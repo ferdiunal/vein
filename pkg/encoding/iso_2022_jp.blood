@@ -1,0 +1,115 @@
+/// The ISO-2022-JP decoder. Escape sequences switch it between character sets, so every byte is ASCII
+/// and what it means depends on the bytes before it.
+namespace encoding
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Ascii
+    /// ASCII with a yen sign and an overline in place of `\` and `~`.
+    Roman
+    Katakana
+    /// The first and the second byte of a character in index jis0208.
+    Lead
+    Trail
+    /// After the escape byte, and after the `$` or `(` that follows it.
+    EscapeStart
+    Escape
+}
+
+priv const ESCAPE: u8 = 0x1b
+
+priv fn decode_iso_2022_jp(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    for b in src {
+        if !read_iso_2022_jp(mut d, b, mut out) { return false }
+    }
+    true
+}
+
+/// Reads the bytes of a bad escape sequence again by calling itself. That goes one call deep, because
+/// `abandon_escape` leaves both escape modes.
+priv fn read_iso_2022_jp(mut d: Decoder, b: u8, mut out: std.bytes.Bytes) -> bool {
+    if d.state.mode is .EscapeStart {
+        if b == '$' || b == '(' {
+            d.state.lead = b
+            d.state.mode = .Escape
+            return true
+        }
+        return abandon_escape(mut d, mut out) && read_iso_2022_jp(mut d, b, mut out)
+    }
+    if d.state.mode is .Escape {
+        let lead = d.state.lead
+        let .Some(mode) = escape_mode(lead, b) else {
+            return abandon_escape(mut d, mut out)
+                && read_iso_2022_jp(mut d, lead, mut out)
+                && read_iso_2022_jp(mut d, b, mut out)
+        }
+        // An escape sequence with no character before the next one could hide text, so it is an error.
+        let useless = d.state.escaped
+        d.state = State { mode, output_mode: mode, escaped: true }
+        return !useless || malformed(d, mut out)
+    }
+    if b == ESCAPE {
+        // Between the two bytes of a character, the first one is lost.
+        let cut = d.state.mode is .Trail
+        d.state.mode = .EscapeStart
+        return !cut || malformed(d, mut out)
+    }
+    d.state.escaped = false
+    match d.state.mode {
+        .Lead => {
+            if !within(b, 0x21, 0x7e) { return malformed(d, mut out) }
+            d.state.lead = b
+            d.state.mode = .Trail
+        }
+        .Trail => {
+            d.state.mode = .Lead
+            let c = if within(b, 0x21, 0x7e) { jis0208_cell(mut d, d.state.lead, b) } else { 0 }
+            if c == 0 { return malformed(d, mut out) }
+            out.push_scalar(c)
+        }
+        .Katakana => {
+            if !within(b, 0x21, 0x5f) { return malformed(d, mut out) }
+            out.push_scalar(0xff61 + (b - 0x21).to_u32())
+        }
+        _ => {
+            if b >= 0x80 || b == 0x0e || b == 0x0f { return malformed(d, mut out) }
+            let roman = d.state.mode is .Roman
+            out.push_scalar(if roman && b == '\\' { 0xa5 } else if roman && b == '~' { 0x203e } else { b.to_u32() })
+        }
+    }
+    true
+}
+
+priv fn jis0208_cell(mut d: Decoder, lead: u8, trail: u8) -> u32 {
+    cell(mut d.rows, JIS0208, (lead - 0x21).to_u64(), (trail - 0x21).to_u64())
+}
+
+/// The mode that an escape sequence selects, from the two bytes after the escape byte.
+priv fn escape_mode(first: u8, second: u8) -> Option<Mode> {
+    if first == '(' && second == 'B' { return .Some(.Ascii) }
+    if first == '(' && second == 'J' { return .Some(.Roman) }
+    if first == '(' && second == 'I' { return .Some(.Katakana) }
+    if first == '$' && (second == '@' || second == 'B') { return .Some(.Lead) }
+    .None
+}
+
+/// An escape byte with something else after it. It is an error, and the mode before it stays.
+priv fn abandon_escape(mut d: Decoder, mut out: std.bytes.Bytes) -> bool {
+    d.state = State { mode: d.state.output_mode, output_mode: d.state.output_mode }
+    malformed(d, mut out)
+}
+
+priv fn finish_iso_2022_jp(mut d: Decoder, mut out: std.bytes.Bytes) -> bool {
+    let lead = d.state.lead
+    match d.state.mode {
+        .Trail => malformed(d, mut out)
+        .EscapeStart => abandon_escape(mut d, mut out)
+        .Escape => {
+            // The `$` or `(` is read again, and in a two-byte character set it is half a character.
+            abandon_escape(mut d, mut out)
+                && read_iso_2022_jp(mut d, lead, mut out)
+                && (!(d.state.mode is .Trail) || malformed(d, mut out))
+        }
+        _ => true
+    }
+}

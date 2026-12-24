@@ -1,0 +1,713 @@
+/// Turns selector text into a [[SelectorList]].
+///
+/// The grammar is Selectors Level 4, cut down to what an engine without nesting or `::before` needs. Each step reads tokens left to
+/// right and never re-reads more than the argument it is in, so parsing is linear.
+namespace selectors
+
+/// How deep brackets can nest in one selector. Each level of `:is(:is(..))` costs stack here and in
+/// the matcher, and the text comes from the page.
+pub const MAX_NESTING: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum SelectorErrorKind {
+    /// Nothing stands where a selector must.
+    Empty
+    /// A combinator with no selector after it.
+    DanglingCombinator
+    UnexpectedToken
+    /// A namespace prefix. Nothing declares one, so only `*|` and a bare `|` can work.
+    UnknownNamespace
+    UnsupportedPseudo
+    /// A known pseudo-class or pseudo-element where it is not allowed, as `:has()` inside `:has()`.
+    MisplacedPseudo
+    /// Brackets deeper than [[MAX_NESTING]].
+    NestedTooDeeply
+}
+
+/// Why a selector was refused.
+@derive(Eq, Show)
+pub struct SelectorError {
+    pub selector: str
+    pub kind: SelectorErrorKind
+    /// The token at fault, empty at the end of the selector.
+    pub token: str
+    /// Where it is, in bytes.
+    pub offset: u64
+}
+
+pub fn SelectorError.message(e: SelectorError) -> str {
+    let what = match e.kind {
+        .Empty => "expected a selector"
+        .DanglingCombinator => "nothing follows the combinator"
+        .UnexpectedToken => "unexpected token"
+        .UnknownNamespace => "unknown namespace prefix"
+        .UnsupportedPseudo => "unsupported pseudo-class or pseudo-element"
+        .MisplacedPseudo => "pseudo-class or pseudo-element not allowed here"
+        .NestedTooDeeply => "brackets nested too deeply"
+    }
+    let near = if e.token == "" { "the end" } else { "'${e.token}'" }
+    "Failed to parse selector '${e.selector}': $what at $near (byte ${e.offset})"
+}
+
+/// Syntax of Selectors Level 4 that is off unless a caller asks for it.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// `:nth-child(2n of .item)`. Without this, a rule that uses `of` is dropped.
+    pub nth_of: bool = false
+}
+
+/// Parses a selector list. One bad selector fails the whole list, except inside
+/// `:is()` and `:where()`.
+pub fn parse_selector(selector: str) -> SelectorList fails { SelectorError } { parse_selector_with(selector, ParseOptions {})? }
+
+pub fn parse_selector_with(selector: str, options: ParseOptions) -> SelectorList fails { SelectorError } {
+    let input = Input { tokens: [], closes: [], broken: [], options }
+    let parsed = try {
+        read_tokens(selector, mut input)?
+        let c = Cursor { at: 0, end: input.tokens.len() }
+        parse_list(input, mut c, Allowed { pseudo_element: true, has: true, combinators: true }, false)?
+    }
+    match move parsed {
+        .Ok(items) => SelectorList { items: move items }
+        .Err(fault) => {
+            let near = input.tokens.get_view(fault.at)
+            let start: u64 = match near { .Some(t) => t.start, .None => selector.len() }
+            let end: u64 = match near { .Some(t) => t.end, .None => selector.len() }
+            let token = selector[start..end].clone()
+            fail SelectorError { selector: selector.clone(), kind: fault.kind, token: move token, offset: start }
+        }
+    }
+}
+
+/// A failure at one token.
+@derive(Copy)
+priv struct Fault {
+    kind: SelectorErrorKind
+    at: u64
+}
+
+priv struct Input {
+    tokens: Vec<Token>
+    /// For each opening token, the index of the one that closes it, or the token count when the
+    /// source ends first: that closes everything. Other entries are unused.
+    closes: Vec<u64>
+    /// For each token, the index of the next one from there on that no selector can contain, or the
+    /// token count. Those are broken strings and URLs, and closing brackets that close nothing.
+    broken: Vec<u64>
+    options: ParseOptions
+}
+
+/// A position in the tokens of one argument. Parsing cannot leave it, so an unclosed or malformed
+/// argument stays its own problem.
+@derive(Copy)
+priv struct Cursor {
+    at: u64
+    end: u64
+}
+
+/// What the surrounding pseudo-class still lets a selector contain.
+@derive(Copy)
+priv struct Allowed {
+    /// Only outside every pseudo-class. The `:hover` quirk applies in the same places.
+    pseudo_element: bool
+    has: bool
+    /// Not in the arguments of `:host()` and `::slotted()`, however deep. Those describe one element,
+    /// so a list inside them cannot reach for another.
+    combinators: bool
+}
+
+priv fn read_tokens(selector: str, mut input: Input) fails { Fault } {
+    let tokens = Tokenizer.new(selector)
+    let open: Vec<u64> = []
+    let marks: Vec<bool> = []
+    while tokens.next() is .Some(token) {
+        let at = input.tokens.len()
+        let opens = token.kind is .OpenParen | .OpenSquare | .OpenCurly | .Function(_)
+        let closes_last = match open.get_view(open.len().saturating_sub(1)) {
+            .Some(o) => is_pair(input.tokens[o].kind, token.kind)
+            .None => false
+        }
+        marks.push(token.kind is .BadString | .BadUrl
+            || (token.kind is .CloseParen | .CloseSquare | .CloseCurly && !closes_last))
+        input.tokens.push(token)
+        input.closes.push(0)
+        if opens {
+            if open.len() == MAX_NESTING { fail Fault { kind: .NestedTooDeeply, at } }
+            open.push(at)
+        } else if closes_last && open.try_pop() is .Some(o) {
+            input.closes[o] = at
+        }
+    }
+    for o in open { input.closes[o] = input.tokens.len() }
+    input.broken = Vec.filled(marks.len(), marks.len())
+    let next = marks.len()
+    for back in 1..=marks.len() {
+        let at = marks.len() - back
+        if marks[at] { next = at }
+        input.broken[at] = next
+    }
+}
+
+/// Whether `close` ends the block `open` began. Any other closing token is an ordinary token there.
+priv fn is_pair(open: TokenKind, close: TokenKind) -> bool {
+    match close {
+        .CloseParen => open is .OpenParen | .Function(_)
+        .CloseSquare => open is .OpenSquare
+        .CloseCurly => open is .OpenCurly
+        _ => false
+    }
+}
+
+/// The token `ahead` of the cursor, or `None` past the end of the argument.
+priv fn kind_at(input: Input, c: Cursor, ahead: u64) -> Option<view TokenKind> {
+    if c.at + ahead < c.end { .Some(input.tokens[c.at + ahead].kind) } else { .None }
+}
+
+priv fn is_delim(input: Input, c: Cursor, ahead: u64, want: u8) -> bool {
+    match kind_at(input, c, ahead) { .Some(k) => k is .Delim(d) && d == want, .None => false }
+}
+
+priv fn at_ident(input: Input, c: Cursor, ahead: u64) -> bool {
+    match kind_at(input, c, ahead) { .Some(k) => k is .Ident(_), .None => false }
+}
+
+priv fn at_comma(input: Input, c: Cursor) -> bool {
+    match kind_at(input, c, 0) { .Some(k) => k is .Comma, .None => false }
+}
+
+/// Skips white space, and reports whether there was any.
+priv fn skip_white(input: Input, mut c: Cursor) -> bool {
+    let from = c.at
+    while kind_at(input, c, 0) is .Some(k) && k is .Whitespace { c.at += 1 }
+    c.at > from
+}
+
+priv fn unexpected(c: Cursor) -> Fault { Fault { kind: .UnexpectedToken, at: c.at } }
+
+priv fn expect_end(input: Input, mut c: Cursor) fails { Fault } {
+    let _ = skip_white(input, mut c)
+    if c.at < c.end { fail unexpected(c) }
+}
+
+/// Reads the name of an identifier, or fails.
+priv fn expect_ident(input: Input, mut c: Cursor) -> str fails { Fault } {
+    if kind_at(input, c, 0) is .Some(k) && k is .Ident(name) {
+        c.at += 1
+        return name.clone()
+    }
+    fail reject(input, mut c)
+}
+
+/// The failure for a token that had to be something else. Steps over it, because where a selector
+/// fails decides whether `:is()` can forgive it.
+priv fn reject(input: Input, mut c: Cursor) -> Fault {
+    let fault = unexpected(c)
+    if c.at < c.end && !at_comma(input, c) { step_over(input, mut c) }
+    fault
+}
+
+/// Moves past one token, or past the whole block that it opens.
+priv fn step_over(input: Input, mut c: Cursor) {
+    c.at = if input.closes[c.at] > 0 { std.num.min(input.closes[c.at] + 1, c.end) } else { c.at + 1 }
+}
+
+/// Steps over the block that opens at the cursor, and returns a cursor for its contents.
+priv fn enter(input: Input, mut c: Cursor) -> Cursor {
+    let close = input.closes[c.at]
+    let inner = Cursor { at: c.at + 1, end: close }
+    c.at = std.num.min(close + 1, c.end)
+    inner
+}
+
+/// The selectors up to the end of the argument. A `forgiving` list turns each one it cannot parse
+/// into one that never matches, unless broken text comes after the point where parsing failed. That
+/// fails the list, as it does in Firefox.
+priv fn parse_list(input: Input, mut c: Cursor, allowed: Allowed, forgiving: bool) -> Vec<Complex> fails { Fault } {
+    let list: Vec<Complex> = []
+    loop {
+        let from = c.at
+        match move (try parse_complex(input, mut c, allowed)) {
+            .Ok(selector) => list.push(selector)
+            .Err(fault) => {
+                if !forgiving { fail fault }
+                let failed = c.at
+                c.at = from
+                skip_to_comma(input, mut c)
+                if failed < c.at && input.broken[failed] < c.at { fail Fault { kind: .UnexpectedToken, at: input.broken[failed] } }
+                list.push(finish([Compound { parts: [.Never] }], []))
+            }
+        }
+        if c.at >= c.end { return list }
+        c.at += 1
+    }
+}
+
+priv fn skip_to_comma(input: Input, mut c: Cursor) {
+    while c.at < c.end && !at_comma(input, c) { step_over(input, mut c) }
+}
+
+priv fn parse_complex(input: Input, mut c: Cursor, allowed: Allowed) -> Complex fails { Fault } {
+    let _ = skip_white(input, mut c)
+    let chain = parse_chain(input, mut c, allowed, [], [])?
+    finish(move chain.0, move chain.1)
+}
+
+/// Puts a chain read left to right into matching order.
+priv fn finish(move compounds: Vec<Compound>, move combinators: Vec<Combinator>) -> Complex {
+    let specificity = Specificity {}
+    for c in compounds { specificity = add(specificity, compound_specificity(c)) }
+    let ordered = compounds
+    ordered.reverse()
+    let joined = combinators
+    joined.reverse()
+    Complex { compounds: move ordered, combinators: move joined, specificity }
+}
+
+/// Reads compounds and the combinators between them, after any already in the chain, up to a comma
+/// or the end.
+priv fn parse_chain(
+    input: Input, mut c: Cursor, allowed: Allowed, move before: Vec<Compound>, move joins: Vec<Combinator>,
+) -> (Vec<Compound>, Vec<Combinator>) fails { Fault } {
+    let compounds = before
+    let combinators = joins
+    let explicit = false
+    loop {
+        let from = c.at
+        let compound = parse_compound(input, mut c, allowed)?
+        let slotted = parse_slotted(input, mut c, allowed)?
+        if c.at == from {
+            if c.at < c.end && !at_comma(input, c) { fail unexpected(c) }
+            fail Fault { kind: if explicit { .DanglingCombinator } else { .Empty }, at: c.at }
+        }
+        if slotted is .Some(_) { compound.only_pointer = false }
+        compounds.push(move compound)
+        if slotted is .Some(argument) {
+            compounds.push(Compound { parts: [.Slotted(argument.clone())] })
+            combinators.push(.Slot)
+            // `::slotted()` ends its selector: there is no pseudo-element that can follow it.
+            let _ = skip_white(input, mut c)
+            if c.at < c.end && !at_comma(input, c) { fail unexpected(c) }
+            return (move compounds, move combinators)
+        }
+        let spaced = skip_white(input, mut c)
+        if c.at >= c.end || at_comma(input, c) { return (move compounds, move combinators) }
+        if !allowed.combinators { fail unexpected(c) }
+        let written = parse_combinator(input, mut c)
+        explicit = written is .Some(_)
+        match written {
+            .Some(combinator) => combinators.push(combinator)
+            .None => {
+                if !spaced { fail unexpected(c) }
+                combinators.push(.Descendant)
+            }
+        }
+    }
+}
+
+/// `>`, `+` or `~`, with the white space after it.
+priv fn parse_combinator(input: Input, mut c: Cursor) -> Option<Combinator> {
+    let found: Option<Combinator> = if is_delim(input, c, 0, '>') { .Some(.Child) } else if is_delim(input, c, 0, '+') {
+        .Some(.NextSibling)
+    } else if is_delim(input, c, 0, '~') { .Some(.LaterSibling) } else { .None }
+    if found is .Some(_) {
+        c.at += 1
+        let _ = skip_white(input, mut c)
+    }
+    found
+}
+
+/// The simple selectors at the cursor, which can be none. Stops before a pseudo-element.
+priv fn parse_compound(input: Input, mut c: Cursor, allowed: Allowed) -> Compound fails { Fault } {
+    let parts: Vec<Simple> = []
+    let from = c.at
+    parse_type(input, mut c, mut parts)?
+    // A written `*` leaves no part behind, yet it is enough to turn the quirk off.
+    let has_type = c.at > from
+    while kind_at(input, c, 0) is .Some(kind) {
+        match kind {
+            .Hash { name, id } => {
+                if !id { fail unexpected(c) }
+                c.at += 1
+                parts.push(.Id(name.clone()))
+            }
+            .Delim(d) => {
+                if d != '.' { break }
+                c.at += 1
+                parts.push(.Class(expect_ident(input, mut c)?))
+            }
+            .OpenSquare => {
+                let inner = enter(input, mut c)
+                parts.push(.Attribute(parse_attribute(input, mut inner)?))
+            }
+            .Colon => {
+                if kind_at(input, c, 1) is .Some(next) && next is .Colon { break }
+                c.at += 1
+                parts.push(parse_pseudo_class(input, mut c, allowed)?)
+            }
+            _ => break
+        }
+    }
+    let only_pointer = allowed.pseudo_element && !has_type && !parts.is_empty()
+        && parts.all({ part => part is .State(state) && state is .Hover | .Active })
+    Compound { parts: move parts, only_pointer }
+}
+
+/// Whether the cursor is at `|` with a name or `*` right after it, which makes what came before it a
+/// namespace prefix. In `[lang|=en]` it is not.
+priv fn at_namespace_bar(input: Input, c: Cursor, ahead: u64) -> bool {
+    is_delim(input, c, ahead, '|') && (at_ident(input, c, ahead + 1) || is_delim(input, c, ahead + 1, '*'))
+}
+
+/// An optional element name. `*` adds nothing, because an empty compound already means it.
+priv fn parse_type(input: Input, mut c: Cursor, mut parts: Vec<Simple>) fails { Fault } {
+    if at_ident(input, c, 0) && at_namespace_bar(input, c, 1) { fail Fault { kind: .UnknownNamespace, at: c.at } }
+    if at_namespace_bar(input, c, 0) {
+        parts.push(.NoNamespace)
+        c.at += 1
+    } else if is_delim(input, c, 0, '*') && is_delim(input, c, 1, '|') {
+        c.at += 2
+        if !at_ident(input, c, 0) && !is_delim(input, c, 0, '*') { fail reject(input, mut c) }
+    } else if is_delim(input, c, 0, '|') {
+        c.at += 1
+        fail reject(input, mut c)
+    }
+    if is_delim(input, c, 0, '*') {
+        c.at += 1
+    } else if at_ident(input, c, 0) {
+        let name = expect_ident(input, mut c)?
+        let lower = std.text.ascii_lower_str(name)
+        parts.push(.Type { name: move name, lower: move lower })
+    }
+}
+
+/// What is between the brackets of an attribute selector.
+priv fn parse_attribute(input: Input, mut c: Cursor) -> AttributeTest fails { Fault } {
+    let _ = skip_white(input, mut c)
+    let any_namespace = is_delim(input, c, 0, '*')
+    if any_namespace || is_delim(input, c, 0, '|') {
+        if any_namespace { c.at += 1 }
+        if !is_delim(input, c, 0, '|') { fail unexpected(c) }
+        c.at += 1
+    } else if at_ident(input, c, 0) && is_delim(input, c, 1, '|') && at_ident(input, c, 2) {
+        fail Fault { kind: .UnknownNamespace, at: c.at }
+    }
+    let name = expect_ident(input, mut c)?
+    let lower = std.text.ascii_lower_str(name)
+    let _ = skip_white(input, mut c)
+    if c.at >= c.end { return AttributeTest { any_namespace, name: move name, lower: move lower, operator: .Exists } }
+    let operator = parse_operator(input, mut c)?
+    let _ = skip_white(input, mut c)
+    let value = match kind_at(input, c, 0) {
+        .Some(k) => match k {
+            .String(s) => s.clone()
+            .Ident(s) => s.clone()
+            _ => fail unexpected(c)
+        }
+        .None => fail unexpected(c)
+    }
+    c.at += 1
+    let _ = skip_white(input, mut c)
+    let case: ValueCase = if !any_namespace && ignores_value_case(lower) { .IgnoreInHtml } else { .Exact }
+    if at_ident(input, c, 0) {
+        let flag = c
+        case = match std.text.ascii_lower_str(expect_ident(input, mut c)?) {
+            "i" => .Ignore
+            "s" => .Exact
+            _ => fail unexpected(flag)
+        }
+    }
+    expect_end(input, mut c)?
+    AttributeTest { any_namespace, name: move name, lower: move lower, operator, value: move value, case }
+}
+
+priv fn parse_operator(input: Input, mut c: Cursor) -> AttributeOperator fails { Fault } {
+    let from = c
+    let operator: AttributeOperator = .Equals
+    if !is_delim(input, c, 0, '=') {
+        operator = match kind_at(input, c, 0) {
+            .Some(k) => match k {
+                .Delim('~') => .Includes
+                .Delim('|') => .DashMatch
+                .Delim('^') => .Prefix
+                .Delim('$') => .Suffix
+                .Delim('*') => .Substring
+                _ => fail unexpected(from)
+            }
+            .None => fail unexpected(from)
+        }
+        c.at += 1
+        // Nothing can part the two characters, not even a comment.
+        if !is_delim(input, c, 0, '=') || input.tokens[c.at].start != input.tokens[from.at].end { fail unexpected(from) }
+    }
+    c.at += 1
+    operator
+}
+
+/// Whether the HTML standard ("case-sensitivity of selectors") has HTML elements compare this
+/// attribute's value without regard to ASCII case.
+priv fn ignores_value_case(lower: str) -> bool {
+    match lower {
+        "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset" | "checked" | "clear" => true
+        "codetype" | "color" | "compact" | "declare" | "defer" | "dir" | "direction" | "disabled" | "enctype" => true
+        "face" | "frame" | "hreflang" | "http-equiv" | "lang" | "language" | "link" | "media" | "method" => true
+        "multiple" | "nohref" | "noresize" | "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" => true
+        "scope" | "scrolling" | "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" => true
+        "vlink" => true
+        _ => false
+    }
+}
+
+/// A pseudo-class, after its colon.
+priv fn parse_pseudo_class(input: Input, mut c: Cursor, allowed: Allowed) -> Simple fails { Fault } {
+    let from = c.at
+    match kind_at(input, c, 0) {
+        .Some(k) => match k {
+            .Ident(name) => {
+                c.at += 1
+                match plain_pseudo_class(name) {
+                    .Some(simple) => simple
+                    .None => fail Fault { kind: .UnsupportedPseudo, at: from }
+                }
+            }
+            .Function(name) => {
+                let inner = enter(input, mut c)
+                parse_functional(input, name, from, mut inner, allowed)?
+            }
+            _ => fail reject(input, mut c)
+        }
+        .None => fail reject(input, mut c)
+    }
+}
+
+priv fn plain_pseudo_class(name: str) -> Option<Simple> {
+    let state: Option<ElementState> = match name {
+        // These names are compared exactly, so `:HOVER` is refused although CSS allows it.
+        "hover" => .Some(.Hover)
+        "active" => .Some(.Active)
+        "focus" => .Some(.Focus)
+        "focus-visible" => .Some(.FocusVisible)
+        "focus-within" => .Some(.FocusWithin)
+        "enabled" => .Some(.Enabled)
+        "disabled" => .Some(.Disabled)
+        "checked" => .Some(.Checked)
+        "link" | "any-link" => .Some(.Link)
+        "visited" => .Some(.Visited)
+        _ => .None
+    }
+    if state is .Some(s) { return .Some(.State(s)) }
+    match std.text.ascii_lower_str(name) {
+        "root" => .Some(.Root)
+        "empty" => .Some(.Empty)
+        "scope" => .Some(.Scope)
+        "host" => .Some(.Host(.None))
+        "first-child" => .Some(.Edge { first: true, last: false, of_type: false })
+        "last-child" => .Some(.Edge { first: false, last: true, of_type: false })
+        "only-child" => .Some(.Edge { first: true, last: true, of_type: false })
+        "first-of-type" => .Some(.Edge { first: true, last: false, of_type: true })
+        "last-of-type" => .Some(.Edge { first: false, last: true, of_type: true })
+        "only-of-type" => .Some(.Edge { first: true, last: true, of_type: true })
+        _ => .None
+    }
+}
+
+/// A pseudo-class with an argument. `from` is the token of its name.
+priv fn parse_functional(input: Input, name: str, from: u64, mut c: Cursor, allowed: Allowed) -> Simple fails { Fault } {
+    let inside = Allowed { pseudo_element: false, ..allowed }
+    match std.text.ascii_lower_str(name) {
+        "is" => .Is { arms: parse_list(input, mut c, inside, true)?, weightless: false }
+        "where" => .Is { arms: parse_list(input, mut c, inside, true)?, weightless: true }
+        "not" => .Not(parse_list(input, mut c, inside, false)?)
+        "host" => .Host(.Some(parse_argument(input, mut c, allowed)?))
+        "has" => {
+            if !allowed.has { fail Fault { kind: .MisplacedPseudo, at: from } }
+            .Has(parse_relative_list(input, mut c, inside)?)
+        }
+        "nth-child" => parse_nth(input, mut c, inside, false, false)?
+        "nth-last-child" => parse_nth(input, mut c, inside, true, false)?
+        "nth-of-type" => parse_nth(input, mut c, inside, false, true)?
+        "nth-last-of-type" => parse_nth(input, mut c, inside, true, true)?
+        _ => fail Fault { kind: .UnsupportedPseudo, at: from }
+    }
+}
+
+/// The one compound that `:host()` and `::slotted()` take.
+priv fn parse_argument(input: Input, mut c: Cursor, around: Allowed) -> Compound fails { Fault } {
+    let allowed = Allowed { pseudo_element: false, has: around.has, combinators: false }
+    let _ = skip_white(input, mut c)
+    let from = c.at
+    let parts = parse_compound(input, mut c, allowed)?.parts
+    // A pseudo-element cannot be here, so this can only fail, with the reason that fits it.
+    let _ = parse_slotted(input, mut c, allowed)?
+    if c.at == from { fail if c.at < c.end { unexpected(c) } else { Fault { kind: .Empty, at: c.at } } }
+    expect_end(input, mut c)?
+    Compound { parts: move parts }
+}
+
+/// `::slotted()`, or `None` when no pseudo-element is at the cursor. Every other pseudo-element fails:
+/// the cascade takes `::before` and its like off a selector before it gets here.
+priv fn parse_slotted(input: Input, mut c: Cursor, allowed: Allowed) -> Option<Compound> fails { Fault } {
+    let .Some(first) = kind_at(input, c, 0) else { return .None }
+    let .Some(second) = kind_at(input, c, 1) else { return .None }
+    if !(first is .Colon && second is .Colon) { return .None }
+    c.at += 2
+    let at = c.at
+    let supported = match kind_at(input, c, 0) {
+        .Some(k) => match k {
+            .Function(name) => std.text.eq_ignore_ascii_case(name, "slotted")
+            .Ident(_) => false
+            _ => fail reject(input, mut c)
+        }
+        .None => fail reject(input, mut c)
+    }
+    if !supported || !allowed.pseudo_element {
+        step_over(input, mut c)
+        fail Fault { kind: if supported { .MisplacedPseudo } else { .UnsupportedPseudo }, at }
+    }
+    let inner = enter(input, mut c)
+    .Some(parse_argument(input, mut inner, allowed)?)
+}
+
+/// The arguments of `:has()`: selectors that can begin with a combinator. One bad selector fails the
+/// list, and `:has()` cannot contain itself. The leading combinator is part of `:has()` and always
+/// allowed.
+priv fn parse_relative_list(input: Input, mut c: Cursor, allowed: Allowed) -> Vec<Relative> fails { Fault } {
+    let list: Vec<Relative> = []
+    loop {
+        let _ = skip_white(input, mut c)
+        let leading = parse_combinator(input, mut c) ?? .Descendant
+        let anchor = Compound { parts: [.Anchor] }
+        let chain = parse_chain(input, mut c, Allowed { has: false, ..allowed }, [move anchor], [leading])?
+        list.push(relative(finish(move chain.0, move chain.1)))
+        if c.at >= c.end { return list }
+        c.at += 1
+    }
+}
+
+/// Works out where the subject of a relative selector can lie.
+priv fn relative(move selector: Complex) -> Relative {
+    let count = selector.combinators.len()
+    let leading = selector.combinators[count - 1]
+    let beside = leading is .NextSibling | .LaterSibling
+    // The combinators from the anchor up to the first step down.
+    let level: u64 = 0
+    let exact = true
+    while level < count && selector.combinators[count - 1 - level] is .NextSibling | .LaterSibling {
+        if selector.combinators[count - 1 - level] is .LaterSibling { exact = false }
+        level += 1
+    }
+    let steps_down: u64 = 0
+    let any_depth = false
+    for combinator in selector.combinators {
+        if combinator is .Child { steps_down += 1 }
+        if combinator is .Descendant { any_depth = true }
+    }
+    let deep = any_depth || steps_down > (if beside { 0 } else { 1 })
+    Relative { selector: move selector, beside, deep, reach: if exact { level } else { std.u64.MAX } }
+}
+
+/// The argument of an `:nth-*()` pseudo-class.
+priv fn parse_nth(input: Input, mut c: Cursor, allowed: Allowed, from_end: bool, of_type: bool) -> Simple fails { Fault } {
+    let _ = skip_white(input, mut c)
+    let formula = parse_an_plus_b(input, mut c)?
+    let _ = skip_white(input, mut c)
+    let of: Vec<Complex> = []
+    if !of_type && input.options.nth_of && at_ident(input, c, 0) {
+        let word = c
+        if std.text.ascii_lower_str(expect_ident(input, mut c)?) != "of" { fail unexpected(word) }
+        of = parse_list(input, mut c, allowed, false)?
+    }
+    if c.at < c.end { fail unexpected(c) }
+    .Nth(NthTest { step: formula.0, offset: formula.1, from_end, of_type, of: move of })
+}
+
+/// The An+B microsyntax of CSS Syntax, section 6, as the step and the offset. Its pieces fall into
+/// tokens in odd ways: `2n-1` is one dimension, `-n+3` an identifier and a number.
+priv fn parse_an_plus_b(input: Input, mut c: Cursor) -> (i64, i64) fails { Fault } {
+    let from = c
+    // A `+` can stand right before `n`, as `+2n` could.
+    let plus = is_delim(input, c, 0, '+')
+    if plus { c.at += 1 }
+    let step: i64 = 1
+    let unit: str = ""
+    match kind_at(input, c, 0) {
+        .Some(k) => match k {
+            .Number(n) => {
+                if plus || !n.integer { fail unexpected(from) }
+                c.at += 1
+                return (0, whole(n))
+            }
+            .Dimension { number, unit: letters } => {
+                if plus || !number.integer { fail unexpected(from) }
+                step = whole(number)
+                unit = letters.clone()
+            }
+            .Ident(name) => {
+                let even = std.text.eq_ignore_ascii_case(name, "even")
+                if !plus && (even || std.text.eq_ignore_ascii_case(name, "odd")) {
+                    c.at += 1
+                    return (2, if even { 0 } else { 1 })
+                }
+                let negative = name.starts_with("-") && !plus
+                if negative { step = -1 }
+                unit = if negative { name[1..].clone() } else { name.clone() }
+            }
+            _ => fail unexpected(from)
+        }
+        .None => fail unexpected(from)
+    }
+    c.at += 1
+    parse_after_n(input, mut c, from, step, std.text.ascii_lower_str(unit))?
+}
+
+/// The offset after `step`. `unit` is the text that came with the step: `n`, `n-` or `n-1`.
+priv fn parse_after_n(input: Input, mut c: Cursor, from: Cursor, step: i64, unit: str) -> (i64, i64) fails { Fault } {
+    if unit == "n" { return (step, parse_offset(input, mut c)?) }
+    if unit == "n-" {
+        let _ = skip_white(input, mut c)
+        return (step, -expect_unsigned(input, mut c)?)
+    }
+    let is_offset = unit.starts_with("n-") && std.text.skip_bytes(unit, 2, { b => b >= '0' && b <= '9' }) == unit.len()
+    if !is_offset { fail unexpected(from) }
+    let digits = std.num.parse_f64(unit[2..]) ?? 0.0
+    (step, -digits.to_i32().to_i64())
+}
+
+/// `+ 1`, `- 1`, `+1` or `-1` after `n`, or 0 when there is no offset.
+priv fn parse_offset(input: Input, mut c: Cursor) -> i64 fails { Fault } {
+    let after_n = c
+    let _ = skip_white(input, mut c)
+    let minus = is_delim(input, c, 0, '-')
+    if minus || is_delim(input, c, 0, '+') {
+        c.at += 1
+        let _ = skip_white(input, mut c)
+        let offset = expect_unsigned(input, mut c)?
+        return if minus { -offset } else { offset }
+    }
+    match integer_at(input, c, true) {
+        .Some(offset) => {
+            c.at += 1
+            offset
+        }
+        .None => {
+            c = after_n
+            0
+        }
+    }
+}
+
+priv fn expect_unsigned(input: Input, mut c: Cursor) -> i64 fails { Fault } {
+    let .Some(value) = integer_at(input, c, false) else { fail unexpected(c) }
+    c.at += 1
+    value
+}
+
+/// The integer at the cursor, if it is written with a sign or without one as asked.
+priv fn integer_at(input: Input, c: Cursor, signed: bool) -> Option<i64> {
+    match kind_at(input, c, 0) {
+        .Some(k) => if k is .Number(n) && n.integer && n.signed == signed { .Some(whole(n)) } else { .None }
+        .None => .None
+    }
+}
+
+/// An integer token's value, held to 32 bits so that no position calculation can overflow.
+priv fn whole(n: Numeric) -> i64 { n.value.to_i32().to_i64() }

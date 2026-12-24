@@ -1,0 +1,214 @@
+/// One node of a [[DomTree]] and the data it carries.
+namespace dom
+
+/// A node's slot in its tree. Slots are reused after [[DomTree.remove]], so compare
+/// [[DomTree.node_allocation_generation]] to tell two tenants of one slot apart.
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeId { pub raw: u32 }
+
+pub fn NodeId.new(raw: u32) -> NodeId { NodeId { raw } }
+
+pub fn NodeId.index(id: NodeId) -> u64 { id.raw.to_u64() }
+
+/// The encapsulation mode recorded by a native shadow root.
+@derive(Copy, Eq, Show)
+pub enum ShadowRootMode {
+    Open
+    Closed
+}
+
+/// Stable metadata for a shadow-root node in this tree.
+///
+/// A shadow root owns an ordinary child list, but is not an ordinary child of its host. The
+/// separate host edge keeps `parentNode`-style walks scoped to one tree while still allowing
+/// composed-tree operations to cross explicitly.
+@derive(Copy, Eq, Show)
+pub struct ShadowRoot {
+    pub id: NodeId
+    pub host: NodeId
+    pub mode: ShadowRootMode
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttachShadowError {
+    HostIsNotElement
+    HostAlreadyHasShadowRoot
+    InvalidShadowRoot
+}
+
+pub fn AttachShadowError.message(e: AttachShadowError) -> str {
+    match e {
+        .HostIsNotElement => "shadow host is not an element"
+        .HostAlreadyHasShadowRoot => "shadow host already has a shadow root"
+        .InvalidShadowRoot => "shadow root is not a detached fragment node"
+    }
+}
+
+pub struct ElementData {
+    pub name: QualName
+    pub attrs: Vec<Attribute> = []
+    pub template_contents: Option<NodeId> = .None
+    pub mathml_annotation_xml_integration_point: bool = false
+}
+
+pub enum NodeData {
+    Document
+    Doctype { name: str, public_id: str, system_id: str }
+    Element(ElementData)
+    Text(str)
+    Comment(str)
+    ProcessingInstruction { target: str, data: str }
+}
+
+pub struct Node {
+    pub id: NodeId
+    /// Shadow-including document connectivity, maintained incrementally on insertion and removal so
+    /// hot DOM mutation paths do not walk every ancestor.
+    pub connected: bool = false
+    pub parent: Option<NodeId> = .None
+    pub first_child: Option<NodeId> = .None
+    pub last_child: Option<NodeId> = .None
+    pub prev_sibling: Option<NodeId> = .None
+    pub next_sibling: Option<NodeId> = .None
+    pub data: NodeData
+    /// Whether the slot holds a node. A freed slot stays in the arena until it is reused.
+    pub live: bool = true
+}
+
+pub fn Node.is_document(n: Node) -> bool { n.data is .Document }
+
+pub fn Node.is_element(n: Node) -> bool { n.data is .Element(_) }
+
+pub fn Node.is_text(n: Node) -> bool { n.data is .Text(_) }
+
+/// The element's name, or `None` for any other node.
+pub fn Node.as_element(n: Node) -> Option<view QualName> {
+    match n.data {
+        .Element(e) => .Some(e.name)
+        _ => .None
+    }
+}
+
+/// Whether this is the HTML element called `local`.
+pub fn Node.is_html(n: Node, local: str) -> bool {
+    match n.data {
+        .Element(e) => e.name.is_html(local)
+        _ => false
+    }
+}
+
+/// The value of the attribute whose qualified name is `name`.
+pub fn Node.get_attribute(n: Node, name: str) -> Option<view str> {
+    match n.data {
+        .Element(e) => {
+            for i in 0..e.attrs.len() {
+                if e.attrs[i].qualified_name_eq(name) { return .Some(e.attrs[i].value) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The element's attributes, or `None` for any other node.
+pub fn Node.attrs(n: Node) -> Option<view Vec<Attribute>> {
+    match n.data {
+        .Element(e) => .Some(e.attrs)
+        _ => .None
+    }
+}
+
+/// The value of the attribute with this namespace and local name.
+pub fn Node.get_attribute_ns(n: Node, ns: Namespace, local: str) -> Option<view str> {
+    match n.data {
+        .Element(e) => {
+            for i in 0..e.attrs.len() {
+                if e.attrs[i].name.local == local && e.attrs[i].name.ns == ns { return .Some(e.attrs[i].value) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Runs `edit` on the element's data where it lies. Returns `false` for any other node, without
+/// running it.
+///
+/// Blood patterns bind a payload by copy or borrow, never as a mutable alias, so this moves the
+/// payload out, edits it and moves it back. Nothing is cloned.
+pub fn Node.edit_element(mut n: Node, edit: (mut ElementData) -> ()) -> bool {
+    match move std.mem.replace(mut n.data, NodeData.Document) {
+        .Element(e) => {
+            let data = e
+            edit(mut data)
+            n.data = .Element(move data)
+            true
+        }
+        other => {
+            n.data = other
+            false
+        }
+    }
+}
+
+/// Appends to a text node in place. Returns `false` for any other node.
+pub fn Node.push_text(mut n: Node, text: str) -> bool {
+    match move std.mem.replace(mut n.data, NodeData.Document) {
+        .Text(old) => {
+            let contents = old
+            contents.push(text)
+            n.data = .Text(move contents)
+            true
+        }
+        other => {
+            n.data = other
+            false
+        }
+    }
+}
+
+/// Matches by qualified name, as [[Node.get_attribute]] does. A parsed `xlink:href` is stored with
+/// its prefix apart, so matching on the local name alone would miss it and add a duplicate.
+pub fn ElementData.set_attribute(mut e: ElementData, name: str, value: str) {
+    for i in 0..e.attrs.len() {
+        if e.attrs[i].qualified_name_eq(name) {
+            e.attrs[i].value = value.clone()
+            return
+        }
+    }
+    e.attrs.push(Attribute { name: QualName.attr(name), value: value.clone() })
+}
+
+/// Sets a namespaced attribute. Its prefix and local name stay apart; qualified-name lookups and
+/// serialization put `prefix:local` back together.
+pub fn ElementData.set_attribute_ns(mut e: ElementData, ns: Namespace, qualified: str, value: str) {
+    let colon = std.text.find(qualified, ":") ?? qualified.len()
+    let prefix: Option<str> = if colon < qualified.len() { .Some(qualified[..colon].clone()) } else { .None }
+    let local: str = if colon < qualified.len() { qualified[colon + 1..].clone() } else { qualified.clone() }
+    match e.attrs.find_index({ a => a.name.local == local && a.name.ns == ns }) {
+        .Some(i) => {
+            e.attrs[i].name.prefix = move prefix
+            e.attrs[i].value = value.clone()
+        }
+        .None => {
+            let name = QualName { prefix: move prefix, ns: ns.clone(), local: move local }
+            e.attrs.push(Attribute { name: move name, value: value.clone() })
+        }
+    }
+}
+
+pub fn ElementData.remove_attribute_ns(mut e: ElementData, ns: Namespace, local: str) {
+    e.attrs.retain { a => !(a.name.local == local && a.name.ns == ns) }
+}
+
+pub fn Node.set_attribute(mut n: Node, name: str, value: str) {
+    let _ = n.edit_element { mut e => e.set_attribute(name, value) }
+}
+
+pub fn Node.set_attribute_ns(mut n: Node, ns: Namespace, qualified: str, value: str) {
+    let _ = n.edit_element { mut e => e.set_attribute_ns(ns, qualified, value) }
+}
+
+pub fn Node.remove_attribute_ns(mut n: Node, ns: Namespace, local: str) {
+    let _ = n.edit_element { mut e => e.remove_attribute_ns(ns, local) }
+}

@@ -1,0 +1,138 @@
+/// CSS Syntax Level 3, section 4, one rule at a time.
+namespace selectors
+
+priv fn kinds(source: str) -> Vec<TokenKind> {
+    let found: Vec<TokenKind> = []
+    let tokens = Tokenizer.new(source)
+    while tokens.next() is .Some(token) { found.push(token.kind.clone()) }
+    found
+}
+
+priv fn check_kinds(source: str, want: Vec<TokenKind>) needs { std.test.Asserts } {
+    std.test.assert_eq("tokens of ${std.text.fmt_quoted(source)}", kinds(source), want)
+}
+
+priv fn number(value: f64, integer: bool, signed: bool) -> TokenKind { .Number(Numeric { value, integer, signed }) }
+
+priv fn dimension(value: f64, integer: bool, signed: bool, unit: str) -> TokenKind {
+    .Dimension { number: Numeric { value, integer, signed }, unit: unit.clone() }
+}
+
+test "punctuation is one token each and anything unclaimed is a delimiter" {
+    check_kinds(":;,[](){}", [.Colon, .Semicolon, .Comma, .OpenSquare, .CloseSquare, .OpenParen, .CloseParen, .OpenCurly, .CloseCurly])
+    check_kinds(".>+~*|&!$=^", [
+        .Delim('.'), .Delim('>'), .Delim('+'), .Delim('~'), .Delim('*'), .Delim('|'), .Delim('&'), .Delim('!'), .Delim('$'),
+        .Delim('='), .Delim('^'),
+    ])
+    check_kinds("#@\\\n", [.Delim('#'), .Delim('@'), .Delim('\\'), .Whitespace])
+    check_kinds("", [])
+}
+
+test "white space runs together and covers every CSS newline" {
+    check_kinds(" \t\n\r\u{c}a", [.Whitespace, .Ident("a")])
+    check_kinds("a\u{b}", [.Ident("a"), .Delim(11)])
+}
+
+test "identifiers take letters, digits, hyphens, underscores and non-ASCII" {
+    check_kinds("div", [.Ident("div")])
+    check_kinds("-a --b -- _c9 \u{e9}t\u{e9}", [
+        .Ident("-a"), .Whitespace, .Ident("--b"), .Whitespace, .Ident("--"), .Whitespace, .Ident("_c9"), .Whitespace,
+        .Ident("\u{e9}t\u{e9}"),
+    ])
+    check_kinds("-1", [number(-1.0, true, true)])
+    check_kinds("- a", [.Delim('-'), .Whitespace, .Ident("a")])
+    check_kinds("a(b)", [.Function("a"), .Ident("b"), .CloseParen])
+    check_kinds("@media @-x", [.AtKeyword("media"), .Whitespace, .AtKeyword("-x")])
+    check_kinds("a\u{0}b", [.Ident("a\u{fffd}b")])
+}
+
+test "escapes decode to the characters they stand for" {
+    let cases = [
+        // A character that is no hex digit stands for itself.
+        ("sm\\:px-2", "sm:px-2"), ("\\.a\\*", ".a*"), ("\\\u{1f600}x", "\u{1f600}x"),
+        // Up to six hex digits, and one white space that ends them.
+        ("\\31 0", "10"), ("\\000031x", "1x"), ("\\0000311", "11"), ("\\31\r\n0", "10"), ("\\1F600", "\u{1f600}"),
+        ("\\41\\42", "AB"),
+        // No such character, or none at all.
+        ("\\0", "\u{fffd}"), ("\\d800", "\u{fffd}"), ("\\110000", "\u{fffd}"), ("a\\", "a\u{fffd}"),
+    ]
+    for case in cases { check_kinds(case.0, [.Ident(case.1.clone())]) }
+    check_kinds("\\31  a", [.Ident("1"), .Whitespace, .Ident("a")])
+}
+
+test "a hash knows whether it could be an identifier" {
+    check_kinds("#main", [.Hash { name: "main", id: true }])
+    check_kinds("#-a", [.Hash { name: "-a", id: true }])
+    check_kinds("#1a", [.Hash { name: "1a", id: false }])
+    check_kinds("#-", [.Hash { name: "-", id: false }])
+    check_kinds("#\\31 a", [.Hash { name: "1a", id: true }])
+}
+
+test "strings end at their quote, at a newline or at the end of the source" {
+    check_kinds("\"a'b\" 'c\"d'", [.String("a'b"), .Whitespace, .String("c\"d")])
+    check_kinds("'a\\'b'", [.String("a'b")])
+    check_kinds("'a\\\nb'", [.String("ab")])
+    check_kinds("'a\\\r\nb'", [.String("ab")])
+    check_kinds("'open", [.String("open")])
+    check_kinds("'open\\", [.String("open")])
+    check_kinds("'a\nb", [.BadString, .Whitespace, .Ident("b")])
+    check_kinds("'\\26 b'", [.String("&b")])
+}
+
+test "numbers keep their value, their sign and whether they are integers" {
+    check_kinds("12", [number(12.0, true, false)])
+    check_kinds("+7", [number(7.0, true, true)])
+    check_kinds("-.5", [number(-0.5, false, true)])
+    check_kinds("1.0", [number(1.0, false, false)])
+    check_kinds("1e3", [number(1000.0, false, false)])
+    check_kinds("2E-1", [number(0.2, false, false)])
+    check_kinds("50%", [.Percentage(Numeric { value: 50.0, integer: true, signed: false })])
+    check_kinds("1.", [number(1.0, true, false), .Delim('.')])
+    check_kinds("+.a", [.Delim('+'), .Delim('.'), .Ident("a")])
+}
+
+test "a number and a name together are a dimension" {
+    check_kinds("12px", [dimension(12.0, true, false, "px")])
+    check_kinds("5em", [dimension(5.0, true, false, "em")])
+    check_kinds("1e3s", [dimension(1000.0, false, false, "s")])
+    check_kinds("2n+1", [dimension(2.0, true, false, "n"), number(1.0, true, true)])
+    check_kinds("2n-1", [dimension(2.0, true, false, "n-1")])
+    check_kinds("-n+3", [.Ident("-n"), number(3.0, true, true)])
+    check_kinds("1--x", [dimension(1.0, true, false, "--x")])
+}
+
+test "urls are one token unless they are quoted" {
+    check_kinds("url(a/b.png)", [.Url("a/b.png")])
+    check_kinds("URL(  a  )x", [.Url("a"), .Ident("x")])
+    check_kinds("url()", [.Url("")])
+    check_kinds("url(a\\)b)", [.Url("a)b")])
+    check_kinds("url(open", [.Url("open")])
+    check_kinds("url( 'a' )", [.Function("url"), .Whitespace, .String("a"), .Whitespace, .CloseParen])
+    check_kinds("url(a b)c", [.BadUrl, .Ident("c")])
+    check_kinds("url(a(\\)b)c", [.BadUrl, .Ident("c")])
+}
+
+test "comments vanish, and one that never ends takes the rest" {
+    check_kinds("a/**/b/* x */ /***/c", [.Ident("a"), .Ident("b"), .Whitespace, .Ident("c")])
+    check_kinds("a/* b", [.Ident("a")])
+    check_kinds("a/*/b", [.Ident("a")])
+    check_kinds("a/b", [.Ident("a"), .Delim('/'), .Ident("b")])
+}
+
+test "HTML comment marks are tokens of their own" {
+    check_kinds("<!---->", [.Cdo, .Cdc])
+    check_kinds("<!-a", [.Delim('<'), .Delim('!'), .Ident("-a")])
+}
+
+test "tokens say where they lie, and a copy looks ahead" {
+    let tokens = Tokenizer.new("\u{e9} /* c */.b")
+    let first = tokens.next()
+    assert first == .Some(Token { kind: .Ident("\u{e9}"), start: 0, end: 2 })
+    let ahead = tokens
+    assert ahead.next() == .Some(Token { kind: .Whitespace, start: 2, end: 3 })
+    assert ahead.next() == .Some(Token { kind: .Delim('.'), start: 10, end: 11 })
+    assert tokens.next() == .Some(Token { kind: .Whitespace, start: 2, end: 3 })
+    let last = Tokenizer.new("a")
+    let _ = last.next()
+    assert last.next() is .None && last.next() is .None
+}

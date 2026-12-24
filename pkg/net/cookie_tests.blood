@@ -1,0 +1,156 @@
+/// Tests of cookie parsing and of the domain and site rules, which need no jar.
+namespace net
+
+test "expires_with_out_of_range_fields_is_rejected_quickly" {
+    provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        assert parse_http_date("Thu, 01 Jan 99999999999 00:00:00 GMT") is .None
+        assert parse_http_date("Thu, 00 Jan 2030 00:00:00 GMT") is .None
+        assert parse_http_date("Thu, 32 Jan 2030 00:00:00 GMT") is .None
+        assert parse_http_date("Thu, 01 Jan 2030 24:00:00 GMT") is .None
+        assert parse_http_date("Thu, 01 Jan 2030 00:60:00 GMT") is .None
+        assert parse_http_date("Thu, 01 Jan 2030 00:00:60 GMT") is .None
+        assert parse_http_date("Thu, 01 Jan 1600 00:00:00 GMT") is .None
+        assert std.sys.Clock.now() - started < 1_000_000_000
+        assert parse_http_date("Thu, 01 Jan 2030 00:00:00 GMT") is .Some(_)
+        assert parse_http_date("Thu, 01-Jan-2030 23:59:59 GMT") is .Some(_)
+    }
+
+    // Through the jar, the cookie becomes a session cookie.
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        let url = std.url.parse("http://example.test/")?
+        jar.set_cookie("sid=abc; Expires=Thu, 01 Jan 99999999999 00:00:00 GMT", url)
+        assert jar.get_cookie_header_same_site(url).contains("sid=abc")
+    }
+}
+
+test "domain_matches_never_suffix_matches_an_ip_address" {
+    assert domain_matches("192.168.1.100", "192.168.1.100")
+    assert !domain_matches("10.168.1.100", "168.1.100")
+    assert !domain_matches("10.168.1.100", ".168.1.100")
+    assert !domain_matches("[::ffff:10.0.0.1]", "0.0.1")
+    assert domain_matches("sub.example.com", "example.com")
+}
+
+test "default_cookie_path_is_request_directory" {
+    assert default_cookie_path("/app/login") == "/app"
+    assert default_cookie_path("/app/") == "/app"
+    assert default_cookie_path("/a/b/c") == "/a/b"
+    assert default_cookie_path("/foo") == "/"
+    assert default_cookie_path("/") == "/"
+    assert default_cookie_path("") == "/"
+    assert default_cookie_path("relative") == "/"
+}
+
+priv fn check_date(text: str, want: Option<u64>) needs { std.test.Asserts } {
+    std.test.assert_eq(text, parse_http_date(text), want)
+}
+
+test "dates are read as Unix seconds" {
+    check_date("Thu, 01 Jan 1970 00:00:00 GMT", .Some(0))
+    check_date("Sun, 06 Nov 1994 08:49:37 GMT", .Some(784_111_777))
+    check_date("Tue, 29 Feb 2000 12:00:00 GMT", .Some(951_825_600))
+    check_date("Wed, 01 Mar 2000 00:00:00 GMT", .Some(951_868_800))
+    check_date("Mon, 01 Mar 2100 00:00:00 GMT", .Some(4_107_542_400))
+    check_date("Fri, 31 Dec 9999 23:59:59 GMT", .Some(253_402_300_799))
+    check_date("Thu, 01-jan-2026 00:00:00 GMT", .Some(TEST_NOW))
+    check_date("Thu, 01 January 2026 00:00:00 GMT", .Some(TEST_NOW))
+}
+
+test "dates that are not in the usual form" {
+    // The time needs all of its three numbers.
+    check_date("Thu, 01 Jan 2026 noon GMT", .None)
+    check_date("Thu, 01 Jan 2026 01 GMT", .None)
+    // A minus sign separates words.
+    check_date("Thu, -1 Jan 2026 00:00:00 GMT", .Some(TEST_NOW))
+    // The month has to have the day.
+    check_date("Thu, 31 Feb 2026 00:00:00 GMT", .None)
+    // Dates before 1970 are only in the past.
+    check_date("Mon, 02 Jan 1601 00:00:00 GMT", .Some(0))
+    // The weekday may be missing.
+    check_date("01 Jan 2026 00:00:00 GMT", .Some(TEST_NOW))
+}
+
+test "bad dates are refused" {
+    for text in [
+        "", " ", "-", "Thu", "Thu, 01 Jan 2026", "Thu, xx Jan 2026 00:00:00 GMT", "Thu, 01 Foo 2026 00:00:00 GMT"
+        "Thu, 01 Ja 2026 00:00:00 GMT", "Thu, 01 Jan year 00:00:00 GMT"
+        "Thu, 01 Jan 10000 00:00:00 GMT", "Thu, 01 Jan 18446744073709551616 00:00:00 GMT"
+        "0 0 0 0 0", "\0 \0 \0 \0 \0", "Thu, 01 é 2026 00:00:00 GMT"
+    ] {
+        check_date(text, .None)
+    }
+}
+
+test "a domain is trimmed, loses one leading dot and is lowercased" {
+    assert canonical_domain(" .Example.COM ") == "example.com"
+    assert canonical_domain("..a.b.") == ".a.b."
+    assert canonical_domain("\u{a0}\u{3000}a.b\u{2003}") == "a.b"
+    assert canonical_domain(" . ") == ""
+    assert canonical_domain("MÜNCHEN.de") == "münchen.de"
+    // A dotted capital I is not the letter i.
+    assert canonical_domain("wİki.com") != "wiki.com"
+}
+
+test "a space behind the dot of a Domain attribute makes it another domain" {
+    let .Some(cookie) = parse_set_cookie("a=1; Domain=. example.com", 0) else { fail std.NotFound {} }
+    assert resolve_cookie_domain("www.example.com", cookie.domain) is .None
+    assert resolve_cookie_domain("www.example.com", .Some("")) is .None
+    assert resolve_cookie_domain("www.example.com", .None) == Option<(str, bool)>.Some(("www.example.com", true))
+}
+
+test "a DevTools domain ends in the sigma that ends a word" {
+    assert canonical_domain("ΟΔΟΣ") == "οδος"
+    assert canonical_domain(".ΟΔΟΣ.gr") == "οδοσ.gr"
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        jar.set_cookies_from_cdp([cdp("a", "1", "ΟΔΟΣ", "/")])
+        assert jar.get_all_cookies()[0].domain == "οδος"
+        jar.delete_cookie("a", "οδος")
+        assert jar.get_all_cookies().is_empty()
+    }
+}
+
+test "only an IP address in its usual form counts as one" {
+    for host in ["1.2.3.4", "::1", "[::1]", "[2001:db8::1]"] { std.test.assert_msg(is_ip_address(host), host) }
+    for host in ["", "1.2.3", "1.2.3.256", "01.2.3.4", "1.2.3.4.", "example.com", "[]"] { std.test.assert_msg(!is_ip_address(host), host) }
+}
+
+test "a flag counts with any value, and the last attribute wins" {
+    let .Some(cookie) = parse_set_cookie("a = b=c ; Secure=1; HttpOnly=; Path=/x; path=/y; SameSite=strict; SAMESITE=bogus", 0) else { fail std.NotFound {} }
+    assert cookie.name == "a"
+    assert cookie.value == "b=c"
+    assert cookie.secure
+    assert cookie.http_only
+    assert cookie.path == Option<str>.Some("/y")
+    assert cookie.same_site is .Lax
+    // Text without a `=` is all value.
+    let .Some(nameless) = parse_set_cookie("no equals sign; Path=/", 0) else { fail std.NotFound {} }
+    assert nameless.name == ""
+    assert nameless.value == "no equals sign"
+    assert parse_set_cookie("", 0) is .None
+}
+
+test "same_site compares the scheme and the registrable domain" {
+    let cases: Vec<(str, str, bool)> = [
+        ("https://a.example.co.uk/", "https://b.example.co.uk/", true)
+        ("https://a.co.uk/", "https://b.co.uk/", false)
+        ("https://alice.github.io/", "https://bob.github.io/", false)
+        ("https://example.com/", "http://example.com/", false)
+        ("https://example.com:8443/", "https://www.example.com/", true)
+        ("https://example.com./", "https://example.com/", false)
+        ("http://localhost/", "http://localhost:3000/", true)
+        ("http://a.localhost/", "http://b.localhost/", false)
+        ("http://com/", "http://com/", true)
+        ("http://[::1]/", "http://[::1]:80/", true)
+        ("http://[::1]/", "http://[::2]/", false)
+        ("http://192.168.1.10/", "http://10.0.1.10/", false)
+        ("http://192.168.1.10/", "http://192.168.1.11/", false)
+        ("data:text/html,a", "data:text/html,a", false)
+        ("file:///a", "file:///a", false)
+    ]
+    for (source, target, want) in cases {
+        std.test.assert_eq("$source and $target", same_site(std.url.parse(source)?, std.url.parse(target)?), want)
+    }
+}

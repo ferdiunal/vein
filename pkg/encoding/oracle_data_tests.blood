@@ -1,0 +1,562 @@
+/// What other decoders make of the inputs in oracle_tests.blood. Written by tools/gen_vectors.mjs: do
+/// not edit.
+namespace encoding
+
+/// Every pair of bytes after `prefix`. `node` leaves out the pairs in `differences`, where Node is not
+/// the standard, and `standard` has them all. A row of `differences` is the first and last lead byte
+/// and the first and last trail byte.
+priv struct PairOracle {
+    label: str
+    prefix: Vec<u8>
+    differences: Vec<[u8; 4]>
+    node: str
+    standard: str
+}
+
+priv fn gb18030_pairs() -> PairOracle {
+    PairOracle {
+        label: "gb18030"
+        prefix: []
+        differences: []
+        node: "d987acdcefa81d83"
+        standard: "d987acdcefa81d83"
+    }
+}
+
+priv fn gbk_pairs() -> PairOracle {
+    PairOracle {
+        label: "gbk"
+        prefix: []
+        differences: []
+        node: "d987acdcefa81d83"
+        standard: "d987acdcefa81d83"
+    }
+}
+
+priv fn big5_pairs() -> PairOracle {
+    PairOracle {
+        label: "big5"
+        prefix: []
+        differences: [
+            [0x00, 0xff, 0x80, 0x80], // a lone 0x80 is U+0080 in ICU and an error in the standard
+            [0x80, 0x80, 0x00, 0xff], // the same, first
+            [0x00, 0xff, 0xff, 0xff], // a lone 0xFF is U+F8F8 in ICU and an error in the standard
+            [0xff, 0xff, 0x00, 0xff], // the same, first
+            [0x81, 0xa0, 0x40, 0xfe], // private use in ICU, Hong Kong characters or errors in the standard
+            [0xc6, 0xc6, 0xa1, 0xfe], // the same
+            [0xc7, 0xc8, 0x40, 0xfe], // the same
+            [0xfa, 0xfe, 0x40, 0xfe], // the same
+            [0xa3, 0xa3, 0xc0, 0xe0], // the control pictures, which ICU does not have
+            [0xf9, 0xf9, 0xfe, 0xfe], // U+2593 in the standard, private use in ICU
+        ]
+        node: "475538f39372ff9e"
+        standard: "eb37b683bc3b8d41"
+    }
+}
+
+priv fn euc_jp_pairs() -> PairOracle {
+    PairOracle {
+        label: "euc-jp"
+        prefix: []
+        differences: [
+            [0x00, 0xff, 0x80, 0x9f], // 0x80 to 0x9F are C1 controls in ICU and errors in the standard
+            [0x80, 0x8d, 0x00, 0xff], // the same, first
+            [0x90, 0x9f, 0x00, 0xff], // the same, first
+            [0x8e, 0x8e, 0xe0, 0xfe], // past the half-width katakana, one error in the standard
+        ]
+        node: "8055615d94b2ce9b"
+        standard: "729da9b1379c2dbd"
+    }
+}
+
+priv fn euc_jp_jis0212_pairs() -> PairOracle {
+    PairOracle {
+        label: "euc-jp"
+        prefix: [0x8f]
+        differences: [
+            [0x00, 0xff, 0x80, 0x9f], // 0x80 to 0x9F are C1 controls in ICU and errors in the standard
+            [0x80, 0x9f, 0x00, 0xff], // the same, first, and 0x8E and 0x8F after a broken character
+            [0xa1, 0xfe, 0x00, 0x7f], // ICU drops an ASCII byte or the count of errors in a broken character
+            [0xa1, 0xfe, 0xa0, 0xa0], // the same
+            [0xa1, 0xfe, 0xff, 0xff], // the same
+            [0xf3, 0xf3, 0xa1, 0xb4], // Roman numerals that only ICU has here
+            [0xf3, 0xf3, 0xb7, 0xb7], // U+3231, which only ICU has here
+        ]
+        node: "f1847f0bf25269de"
+        standard: "322c5fe92caac1cf"
+    }
+}
+
+priv fn shift_jis_pairs() -> PairOracle {
+    PairOracle {
+        label: "shift_jis"
+        prefix: []
+        differences: [
+            [0x00, 0xff, 0x1a, 0x1a], // ICU turns the controls 0x1A, 0x1C and 0x7F into one another
+            [0x00, 0xff, 0x1c, 0x1c], // the same
+            [0x00, 0xff, 0x7f, 0x7f], // the same
+            [0x1a, 0x1a, 0x00, 0xff], // the same, first
+            [0x1c, 0x1c, 0x00, 0xff], // the same, first
+            [0x7f, 0x7f, 0x00, 0xff], // the same, first
+            [0x00, 0xff, 0x80, 0x80], // a lone 0x80 is an error in ICU and U+0080 in the standard
+            [0x80, 0x80, 0x00, 0xff], // the same, first
+            [0x81, 0x9f, 0xfd, 0xff], // two errors in ICU and one in the standard
+            [0xe0, 0xfc, 0xfd, 0xff], // the same
+            [0x82, 0x82, 0x40, 0x4e], // no character: ICU drops the ASCII byte and the standard keeps it
+            [0x82, 0x82, 0x59, 0x5f], // the same
+            [0x82, 0x82, 0x7a, 0x7e], // the same
+            [0x84, 0x84, 0x61, 0x6f], // the same
+            [0x85, 0x86, 0x40, 0x7e], // the same
+            [0x87, 0x87, 0x5e, 0x5e], // the same
+            [0x87, 0x87, 0x76, 0x7d], // the same
+            [0x88, 0x88, 0x40, 0x7e], // the same
+            [0x98, 0x98, 0x73, 0x7e], // the same
+            [0xeb, 0xec, 0x40, 0x7e], // the same
+            [0xef, 0xef, 0x40, 0x7e], // the same
+            [0xfc, 0xfc, 0x4c, 0x7e], // the same
+        ]
+        node: "9f33f0b9d44b6474"
+        standard: "06eef6314f687274"
+    }
+}
+
+priv fn euc_kr_pairs() -> PairOracle {
+    PairOracle {
+        label: "euc-kr"
+        prefix: []
+        differences: [
+            [0x00, 0xff, 0x80, 0x9f], // 0x80 to 0x9F are C1 controls in ICU and errors in the standard
+            [0x80, 0x9f, 0x00, 0xff], // the same, first, and the windows-949 characters that ICU does not have
+            [0xa0, 0xa0, 0x41, 0xff], // windows-949 characters that ICU does not have here
+            [0xa1, 0xc6, 0x41, 0xa0], // the same
+            [0xa2, 0xa2, 0xe6, 0xe7], // the euro and registered signs, which ICU does not have here
+            [0xc9, 0xc9, 0xa1, 0xfe], // private use in ICU and errors in the standard
+            [0xfe, 0xfe, 0xa1, 0xfe], // the same
+        ]
+        node: "9cd902f9f682f986"
+        standard: "42e8e5e2b5646caf"
+    }
+}
+
+priv fn iso_2022_jp_pairs() -> PairOracle {
+    PairOracle {
+        label: "iso-2022-jp"
+        prefix: []
+        differences: [
+            [0x1b, 0x1b, 0x24, 0x28], // a cut escape sequence: ICU drops the bytes that the standard reads again
+            [0x1b, 0x1b, 0x2e, 0x2e], // the same
+            [0x1b, 0x1b, 0x4f, 0x4f], // the same
+        ]
+        node: "c49692249e60aa17"
+        standard: "116e013d696819a5"
+    }
+}
+
+priv fn iso_2022_jp_roman_pairs() -> PairOracle {
+    PairOracle {
+        label: "iso-2022-jp"
+        prefix: [0x1b, 0x28, 0x4a]
+        differences: [
+            [0x1b, 0x1b, 0x24, 0x28], // a cut escape sequence, as above
+            [0x1b, 0x1b, 0x2e, 0x2e], // the same
+            [0x1b, 0x1b, 0x4f, 0x4f], // the same
+        ]
+        node: "8ca5ee65362a82d8"
+        standard: "bac7da33f4779f81"
+    }
+}
+
+priv fn iso_2022_jp_katakana_pairs() -> PairOracle {
+    PairOracle {
+        label: "iso-2022-jp"
+        prefix: [0x1b, 0x28, 0x49]
+        differences: [
+            [0x00, 0xff, 0x0a, 0x0a], // a line end takes ICU back to ASCII, and is an error in the standard
+            [0x00, 0xff, 0x0d, 0x0d], // the same
+            [0x0a, 0x0a, 0x00, 0xff], // the same, first
+            [0x0d, 0x0d, 0x00, 0xff], // the same, first
+            [0x1b, 0x1b, 0x24, 0x28], // a cut escape sequence, as above
+            [0x1b, 0x1b, 0x2e, 0x2e], // the same
+            [0x1b, 0x1b, 0x4f, 0x4f], // the same
+        ]
+        node: "7a6d89aeba09f7c1"
+        standard: "4192f248f121c436"
+    }
+}
+
+priv fn iso_2022_jp_jis0208_pairs() -> PairOracle {
+    PairOracle {
+        label: "iso-2022-jp"
+        prefix: [0x1b, 0x24, 0x42]
+        differences: [
+            [0x00, 0x20, 0x00, 0xff], // ICU makes one error of two bytes that cannot be in a character
+            [0x7f, 0xff, 0x00, 0xff], // the same
+            [0x21, 0x7e, 0x0e, 0x0f], // the same
+        ]
+        node: "c633f946b5b6cc01"
+        standard: "5e5bb4d34f71e8cc"
+    }
+}
+
+priv fn iso_2022_jp_escape_pairs() -> PairOracle {
+    PairOracle {
+        label: "iso-2022-jp"
+        prefix: [0x1b]
+        differences: [
+            [0x1b, 0x1b, 0x24, 0x28], // a cut escape sequence, as above
+            [0x1b, 0x1b, 0x2e, 0x2e], // the same
+            [0x1b, 0x1b, 0x4f, 0x4f], // the same
+            [0x24, 0x28, 0x00, 0xff], // the bytes of an unknown escape sequence, or a set that only ICU has
+            [0x2e, 0x2e, 0x00, 0xff], // the same
+            [0x4f, 0x4f, 0x00, 0xff], // the same
+        ]
+        node: "2284f84907119110"
+        standard: "0452ad5817eb3fce"
+    }
+}
+
+/// The upper 128 characters of each single-byte encoding, decoded by Node.
+priv const SINGLE_BYTE_ORACLE: [(str, str); 29] = [
+    ("IBM866", "2e3f89d51df1d1b9"),
+    ("ISO-8859-2", "da4d3b2f8f06435d"),
+    ("ISO-8859-3", "c1d9ce25d3762a52"),
+    ("ISO-8859-4", "54140e6e75ba62ce"),
+    ("ISO-8859-5", "5372981566958051"),
+    ("ISO-8859-6", "2b716bc800e7bfe3"),
+    ("ISO-8859-7", "8d94b0308cf418c9"),
+    ("ISO-8859-8", "ade2c0790e86ddc8"),
+    ("ISO-8859-10", "129e084c5bc4da60"),
+    ("ISO-8859-13", "20a9bcd406361c31"),
+    ("ISO-8859-14", "80050213abdb4257"),
+    ("ISO-8859-15", "b9a4a2394ee58552"),
+    ("ISO-8859-16", "c2bb18a77fe0cd90"),
+    ("KOI8-R", "25a9da95cf2db39e"),
+    ("KOI8-U", "79b0a6e96024f61a"),
+    ("macintosh", "94dcdcc19412eb48"),
+    ("windows-874", "4bb5efdc1a2832ec"),
+    ("windows-1250", "52665a0c49e77322"),
+    ("windows-1251", "153baf169d84e269"),
+    ("windows-1252", "9ba654722668eee9"),
+    ("windows-1253", "fa630499b7db169e"),
+    ("windows-1254", "612d01246f4b5106"),
+    ("windows-1255", "16925d6a9d5cff62"),
+    ("windows-1256", "ae636a90722c9d75"),
+    ("windows-1257", "abd51531663d43f8"),
+    ("windows-1258", "ded84db6d51e3143"),
+    ("x-mac-cyrillic", "ab39a8a69bbbd008"),
+    ("ISO-8859-8-I", "ade2c0790e86ddc8"),
+    ("x-user-defined", "3c73f8bf837f120d"),
+]
+
+/// The four-byte sequences of gb18030 at the pointers that oracle_tests.blood goes through.
+priv const FOUR_BYTE_ORACLE: str = "93f5542a14edf2b4"
+
+/// What 3000 inputs of random bytes decode to. An input that has an error adds a `!`.
+priv const FUZZ_ORACLE: [(str, str); 13] = [
+    ("utf-8", "bc14f2401e058836"),
+    ("utf-16le", "78730695368d336d"),
+    ("utf-16be", "e47e153f79976ee9"),
+    ("gb18030", "b0d1ab3621cef3f2"),
+    ("gbk", "b0d1ab3621cef3f2"),
+    ("big5", "8cc48bc7df4e3afd"),
+    ("euc-jp", "cc9b049274e85e5c"),
+    ("iso-2022-jp", "49c67674211ef895"),
+    ("shift_jis", "9425a3267e171bcb"),
+    ("euc-kr", "0ad0919e32187339"),
+    ("windows-1252", "6a2824255a54d4be"),
+    ("windows-874", "38dbda28f79780af"),
+    ("iso-8859-7", "a1f1532e2969b25f"),
+]
+
+priv const PAGE_PIECES: [str; 37] = [
+    "<", "<meta", "<META ", " charset", "charset=", "=",
+    "\"", "'", ">", "/", " ", "<!--",
+    "-->", "<script", "</script", "</ScRiPt>", "<title>", "</title",
+    "<plaintext", "<!", "<?", " http-equiv=", "content-type", " content=",
+    ";", "gbk", "Big5", "euc-kr", "nonsense", "\u{a0}",
+    "é", "\u{b}", "\u{3000}", "\n", "<div title=", "<meta charset=gbk>",
+    "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=big5\">",
+]
+
+priv const HEADER_PIECES: [str; 31] = [
+    "text/html", "text/plain", "image/svg+xml", "application/json", "text/xsl", ";",
+    "; ", "charset", "Charset=", "CHARSET=", "charset=", "=",
+    "\"", "'", " ", "\\", "gbk", "Big5",
+    "nonsense", "\u{a0}", "\u{3000}", "\t", "é", "; charset=gbk",
+    ";charset=\"big5\"", "; Charset='gbk'", "; CHARSET = Big5", "; charset=", "; charset=\"", "gbk;",
+    "big5\"",
+]
+
+/// What 6000 random headers and pages declare, and the text that DevTools shows.
+priv const DETECTION_ORACLE: str = "c71821e831b4e347"
+
+/// U+0080 to U+2FFFF as a URL query in each encoding.
+priv const QUERY_ORACLE: [(str, str); 35] = [
+    ("gb18030", "2ac59d925fe96ffc"),
+    ("gbk", "57c4a4fcfb69323d"),
+    ("big5", "e686c938fb45ddc1"),
+    ("euc-jp", "86b50d6132235752"),
+    ("iso-2022-jp", "6561d2105563e039"),
+    ("shift_jis", "7ae01b603ca7ef4b"),
+    ("euc-kr", "ad56822263adaafe"),
+    ("x-user-defined", "65e584b88c28e242"),
+    ("ibm866", "91581f83da2ce6b6"),
+    ("iso-8859-2", "7f9f3db6a99b8065"),
+    ("iso-8859-3", "2017bbfb254806e3"),
+    ("iso-8859-4", "e1370ce4eda79945"),
+    ("iso-8859-5", "e9091e2eefa1e50b"),
+    ("iso-8859-6", "2b7020e0256896ee"),
+    ("iso-8859-7", "6212ed1b00209c42"),
+    ("iso-8859-8", "d5aaa69078fa8abc"),
+    ("iso-8859-10", "b18a54b77f384024"),
+    ("iso-8859-13", "940c2614dc670e02"),
+    ("iso-8859-14", "cdee2cc7cd907f37"),
+    ("iso-8859-15", "93280c9212a1f548"),
+    ("iso-8859-16", "6818b85ae9c8a2ef"),
+    ("koi8-r", "507f214254f3a786"),
+    ("koi8-u", "49fce66f462ffbdd"),
+    ("macintosh", "049a0338f34ffd34"),
+    ("windows-874", "d02c0bb4f71d84d0"),
+    ("windows-1250", "90d2cfcc1dfd23c2"),
+    ("windows-1251", "2c3352ba3b4ee0c7"),
+    ("windows-1252", "427918a40ac8bab5"),
+    ("windows-1253", "b9bffbf4ac60c748"),
+    ("windows-1254", "dfcd2eab2d71798b"),
+    ("windows-1255", "fe17e859387b0532"),
+    ("windows-1256", "3690e4da73c242a9"),
+    ("windows-1257", "6e4c8be78f235308"),
+    ("windows-1258", "2aeb014d8c01cb76"),
+    ("x-mac-cyrillic", "f56dff5e1b6c0d5c"),
+]
+
+/// Every label and the name of its encoding, from the copy that labels.blood was not made from.
+priv const LABEL_ORACLE: [(str, str); 228] = [
+    ("866", "ibm866"),
+    ("ansi_x3.4-1968", "windows-1252"),
+    ("arabic", "iso-8859-6"),
+    ("ascii", "windows-1252"),
+    ("asmo-708", "iso-8859-6"),
+    ("big5", "big5"),
+    ("big5-hkscs", "big5"),
+    ("chinese", "gbk"),
+    ("cn-big5", "big5"),
+    ("cp1250", "windows-1250"),
+    ("cp1251", "windows-1251"),
+    ("cp1252", "windows-1252"),
+    ("cp1253", "windows-1253"),
+    ("cp1254", "windows-1254"),
+    ("cp1255", "windows-1255"),
+    ("cp1256", "windows-1256"),
+    ("cp1257", "windows-1257"),
+    ("cp1258", "windows-1258"),
+    ("cp819", "windows-1252"),
+    ("cp866", "ibm866"),
+    ("csbig5", "big5"),
+    ("cseuckr", "euc-kr"),
+    ("cseucpkdfmtjapanese", "euc-jp"),
+    ("csgb2312", "gbk"),
+    ("csibm866", "ibm866"),
+    ("csiso2022jp", "iso-2022-jp"),
+    ("csiso2022kr", "replacement"),
+    ("csiso58gb231280", "gbk"),
+    ("csiso88596e", "iso-8859-6"),
+    ("csiso88596i", "iso-8859-6"),
+    ("csiso88598e", "iso-8859-8"),
+    ("csiso88598i", "iso-8859-8-i"),
+    ("csisolatin1", "windows-1252"),
+    ("csisolatin2", "iso-8859-2"),
+    ("csisolatin3", "iso-8859-3"),
+    ("csisolatin4", "iso-8859-4"),
+    ("csisolatin5", "windows-1254"),
+    ("csisolatin6", "iso-8859-10"),
+    ("csisolatin9", "iso-8859-15"),
+    ("csisolatinarabic", "iso-8859-6"),
+    ("csisolatincyrillic", "iso-8859-5"),
+    ("csisolatingreek", "iso-8859-7"),
+    ("csisolatinhebrew", "iso-8859-8"),
+    ("cskoi8r", "koi8-r"),
+    ("csksc56011987", "euc-kr"),
+    ("csmacintosh", "macintosh"),
+    ("csshiftjis", "shift_jis"),
+    ("csunicode", "utf-16le"),
+    ("cyrillic", "iso-8859-5"),
+    ("dos-874", "windows-874"),
+    ("ecma-114", "iso-8859-6"),
+    ("ecma-118", "iso-8859-7"),
+    ("elot_928", "iso-8859-7"),
+    ("euc-jp", "euc-jp"),
+    ("euc-kr", "euc-kr"),
+    ("gb18030", "gb18030"),
+    ("gb2312", "gbk"),
+    ("gb_2312", "gbk"),
+    ("gb_2312-80", "gbk"),
+    ("gbk", "gbk"),
+    ("greek", "iso-8859-7"),
+    ("greek8", "iso-8859-7"),
+    ("hebrew", "iso-8859-8"),
+    ("hz-gb-2312", "replacement"),
+    ("ibm819", "windows-1252"),
+    ("ibm866", "ibm866"),
+    ("iso-10646-ucs-2", "utf-16le"),
+    ("iso-2022-cn", "replacement"),
+    ("iso-2022-cn-ext", "replacement"),
+    ("iso-2022-jp", "iso-2022-jp"),
+    ("iso-2022-kr", "replacement"),
+    ("iso-8859-1", "windows-1252"),
+    ("iso-8859-10", "iso-8859-10"),
+    ("iso-8859-11", "windows-874"),
+    ("iso-8859-13", "iso-8859-13"),
+    ("iso-8859-14", "iso-8859-14"),
+    ("iso-8859-15", "iso-8859-15"),
+    ("iso-8859-16", "iso-8859-16"),
+    ("iso-8859-2", "iso-8859-2"),
+    ("iso-8859-3", "iso-8859-3"),
+    ("iso-8859-4", "iso-8859-4"),
+    ("iso-8859-5", "iso-8859-5"),
+    ("iso-8859-6", "iso-8859-6"),
+    ("iso-8859-6-e", "iso-8859-6"),
+    ("iso-8859-6-i", "iso-8859-6"),
+    ("iso-8859-7", "iso-8859-7"),
+    ("iso-8859-8", "iso-8859-8"),
+    ("iso-8859-8-e", "iso-8859-8"),
+    ("iso-8859-8-i", "iso-8859-8-i"),
+    ("iso-8859-9", "windows-1254"),
+    ("iso-ir-100", "windows-1252"),
+    ("iso-ir-101", "iso-8859-2"),
+    ("iso-ir-109", "iso-8859-3"),
+    ("iso-ir-110", "iso-8859-4"),
+    ("iso-ir-126", "iso-8859-7"),
+    ("iso-ir-127", "iso-8859-6"),
+    ("iso-ir-138", "iso-8859-8"),
+    ("iso-ir-144", "iso-8859-5"),
+    ("iso-ir-148", "windows-1254"),
+    ("iso-ir-149", "euc-kr"),
+    ("iso-ir-157", "iso-8859-10"),
+    ("iso-ir-58", "gbk"),
+    ("iso8859-1", "windows-1252"),
+    ("iso8859-10", "iso-8859-10"),
+    ("iso8859-11", "windows-874"),
+    ("iso8859-13", "iso-8859-13"),
+    ("iso8859-14", "iso-8859-14"),
+    ("iso8859-15", "iso-8859-15"),
+    ("iso8859-2", "iso-8859-2"),
+    ("iso8859-3", "iso-8859-3"),
+    ("iso8859-4", "iso-8859-4"),
+    ("iso8859-5", "iso-8859-5"),
+    ("iso8859-6", "iso-8859-6"),
+    ("iso8859-7", "iso-8859-7"),
+    ("iso8859-8", "iso-8859-8"),
+    ("iso8859-9", "windows-1254"),
+    ("iso88591", "windows-1252"),
+    ("iso885910", "iso-8859-10"),
+    ("iso885911", "windows-874"),
+    ("iso885913", "iso-8859-13"),
+    ("iso885914", "iso-8859-14"),
+    ("iso885915", "iso-8859-15"),
+    ("iso88592", "iso-8859-2"),
+    ("iso88593", "iso-8859-3"),
+    ("iso88594", "iso-8859-4"),
+    ("iso88595", "iso-8859-5"),
+    ("iso88596", "iso-8859-6"),
+    ("iso88597", "iso-8859-7"),
+    ("iso88598", "iso-8859-8"),
+    ("iso88599", "windows-1254"),
+    ("iso_8859-1", "windows-1252"),
+    ("iso_8859-15", "iso-8859-15"),
+    ("iso_8859-1:1987", "windows-1252"),
+    ("iso_8859-2", "iso-8859-2"),
+    ("iso_8859-2:1987", "iso-8859-2"),
+    ("iso_8859-3", "iso-8859-3"),
+    ("iso_8859-3:1988", "iso-8859-3"),
+    ("iso_8859-4", "iso-8859-4"),
+    ("iso_8859-4:1988", "iso-8859-4"),
+    ("iso_8859-5", "iso-8859-5"),
+    ("iso_8859-5:1988", "iso-8859-5"),
+    ("iso_8859-6", "iso-8859-6"),
+    ("iso_8859-6:1987", "iso-8859-6"),
+    ("iso_8859-7", "iso-8859-7"),
+    ("iso_8859-7:1987", "iso-8859-7"),
+    ("iso_8859-8", "iso-8859-8"),
+    ("iso_8859-8:1988", "iso-8859-8"),
+    ("iso_8859-9", "windows-1254"),
+    ("iso_8859-9:1989", "windows-1254"),
+    ("koi", "koi8-r"),
+    ("koi8", "koi8-r"),
+    ("koi8-r", "koi8-r"),
+    ("koi8-ru", "koi8-u"),
+    ("koi8-u", "koi8-u"),
+    ("koi8_r", "koi8-r"),
+    ("korean", "euc-kr"),
+    ("ks_c_5601-1987", "euc-kr"),
+    ("ks_c_5601-1989", "euc-kr"),
+    ("ksc5601", "euc-kr"),
+    ("ksc_5601", "euc-kr"),
+    ("l1", "windows-1252"),
+    ("l2", "iso-8859-2"),
+    ("l3", "iso-8859-3"),
+    ("l4", "iso-8859-4"),
+    ("l5", "windows-1254"),
+    ("l6", "iso-8859-10"),
+    ("l9", "iso-8859-15"),
+    ("latin1", "windows-1252"),
+    ("latin2", "iso-8859-2"),
+    ("latin3", "iso-8859-3"),
+    ("latin4", "iso-8859-4"),
+    ("latin5", "windows-1254"),
+    ("latin6", "iso-8859-10"),
+    ("logical", "iso-8859-8-i"),
+    ("mac", "macintosh"),
+    ("macintosh", "macintosh"),
+    ("ms932", "shift_jis"),
+    ("ms_kanji", "shift_jis"),
+    ("replacement", "replacement"),
+    ("shift-jis", "shift_jis"),
+    ("shift_jis", "shift_jis"),
+    ("sjis", "shift_jis"),
+    ("sun_eu_greek", "iso-8859-7"),
+    ("tis-620", "windows-874"),
+    ("ucs-2", "utf-16le"),
+    ("unicode", "utf-16le"),
+    ("unicode-1-1-utf-8", "utf-8"),
+    ("unicode11utf8", "utf-8"),
+    ("unicode20utf8", "utf-8"),
+    ("unicodefeff", "utf-16le"),
+    ("unicodefffe", "utf-16be"),
+    ("us-ascii", "windows-1252"),
+    ("utf-16", "utf-16le"),
+    ("utf-16be", "utf-16be"),
+    ("utf-16le", "utf-16le"),
+    ("utf-8", "utf-8"),
+    ("utf8", "utf-8"),
+    ("visual", "iso-8859-8"),
+    ("windows-1250", "windows-1250"),
+    ("windows-1251", "windows-1251"),
+    ("windows-1252", "windows-1252"),
+    ("windows-1253", "windows-1253"),
+    ("windows-1254", "windows-1254"),
+    ("windows-1255", "windows-1255"),
+    ("windows-1256", "windows-1256"),
+    ("windows-1257", "windows-1257"),
+    ("windows-1258", "windows-1258"),
+    ("windows-31j", "shift_jis"),
+    ("windows-874", "windows-874"),
+    ("windows-949", "euc-kr"),
+    ("x-cp1250", "windows-1250"),
+    ("x-cp1251", "windows-1251"),
+    ("x-cp1252", "windows-1252"),
+    ("x-cp1253", "windows-1253"),
+    ("x-cp1254", "windows-1254"),
+    ("x-cp1255", "windows-1255"),
+    ("x-cp1256", "windows-1256"),
+    ("x-cp1257", "windows-1257"),
+    ("x-cp1258", "windows-1258"),
+    ("x-euc-jp", "euc-jp"),
+    ("x-gbk", "gbk"),
+    ("x-mac-cyrillic", "x-mac-cyrillic"),
+    ("x-mac-roman", "macintosh"),
+    ("x-mac-ukrainian", "x-mac-cyrillic"),
+    ("x-sjis", "shift_jis"),
+    ("x-unicode20utf8", "utf-8"),
+    ("x-user-defined", "x-user-defined"),
+    ("x-x-big5", "big5"),
+]

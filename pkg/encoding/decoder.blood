@@ -1,0 +1,233 @@
+/// Decoders that follow the WHATWG Encoding Standard error by error. They keep what a character split
+/// between two chunks needs, because a `TextDecoder` reads a stream.
+namespace encoding
+
+/// What a decoder carries from one byte to the next. The names are the standard's.
+@derive(Copy)
+priv struct State {
+    /// The bytes of a character that is not complete yet, or 0 for one that has not come.
+    lead: u8 = 0
+    second: u8 = 0
+    third: u8 = 0
+    /// EUC-JP: the character began with 0x8F, so it is in index jis0212.
+    jis0212: bool = false
+    /// UTF-16: the first byte of a code unit, and a high surrogate that waits for a low one.
+    half: Option<u8> = .None
+    surrogate: u32 = 0
+    /// UTF-8: how many bytes are still to come, what the next one may be, and the bits so far.
+    needed: u8 = 0
+    lower: u8 = 0x80
+    upper: u8 = 0xbf
+    code_point: u32 = 0
+    /// ISO-2022-JP: the mode, the one to go back to after a bad escape sequence, and whether an
+    /// escape sequence was the last thing read. Two in a row are an error.
+    mode: Mode = .Ascii
+    output_mode: Mode = .Ascii
+    escaped: bool = false
+    /// Replacement: the one error is out.
+    replaced: bool = false
+}
+
+/// The options of `TextDecoder`.
+@derive(Copy)
+pub struct DecoderOptions {
+    /// Stop at the first error, where the decoder would write U+FFFD for it.
+    pub fatal: bool = false
+    /// Leave a byte order mark in the text.
+    pub ignore_bom: bool = false
+}
+
+/// Decodes a stream, or many texts one after the other.
+///
+/// ```
+/// let decoder = Decoder.new(.ShiftJis, fatal: true)
+/// let first = decoder.decode(chunk, true)
+/// let last = decoder.decode([], false)
+/// ```
+pub struct Decoder {
+    priv encoding: Encoding
+    priv options: DecoderOptions
+    /// No text has come out of the stream yet, so a U+FEFF would be its byte order mark.
+    priv at_start: bool = true
+    priv state: State = State {}
+    priv rows: Rows = Rows {}
+    /// Index jis0212, which only EUC-JP needs next to jis0208.
+    priv more_rows: Rows = Rows {}
+}
+
+pub fn Decoder.new(encoding: Encoding, options: DecoderOptions) -> Decoder { Decoder { encoding, options } }
+
+/// The text of `chunk`. With `stream`, more of the text follows in the next call, and a character that
+/// `chunk` cuts off waits for it. Without, the text ends here, and the decoder can start another.
+///
+/// `None` is an error in a fatal decoder. It ends the stream, and the next call starts another.
+pub fn Decoder.decode(mut d: Decoder, chunk: [u8], stream: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(chunk.len())
+    let ok = decode_chunk(mut d, chunk, mut out) && (stream || finish(mut d, mut out))
+    if d.at_start && out.len() > 0 {
+        d.at_start = false
+        // In gb18030, which has no byte order mark, a U+FEFF is text.
+        let removes = has_bom(d.encoding) && !d.options.ignore_bom
+        if removes && out.view_of().starts_with(b"\xef\xbb\xbf") { out.consume(3) }
+    }
+    if !ok || !stream {
+        d.state = State {}
+        d.at_start = true
+    }
+    if ok { .Some(out.into_str_lossy()) } else { .None }
+}
+
+/// Every step below answers whether decoding goes on, which it does not after an error in a fatal
+/// decoder.
+priv fn decode_chunk(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    match d.encoding {
+        .Utf8 => decode_utf8(mut d, src, mut out)
+        .Utf16Be | .Utf16Le => decode_utf16(mut d, src, mut out)
+        .Gbk | .Gb18030 => decode_gb18030(mut d, src, mut out)
+        .Big5 | .EucJp | .ShiftJis | .EucKr => decode_pairs(mut d, src, mut out)
+        .Iso2022Jp => decode_iso_2022_jp(mut d, src, mut out)
+        .Replacement => decode_replacement(mut d, src, mut out)
+        _ => decode_single_byte(mut d, src, mut out)
+    }
+}
+
+/// The end of the stream: a character that is not complete is one error, however long it is.
+priv fn finish(mut d: Decoder, mut out: std.bytes.Bytes) -> bool {
+    if d.encoding is .Iso2022Jp { return finish_iso_2022_jp(mut d, mut out) }
+    let s = d.state
+    let complete = s.lead == 0 && s.half is .None && s.surrogate == 0 && s.needed == 0
+    complete || malformed(d, mut out)
+}
+
+priv fn malformed(d: Decoder, mut out: std.bytes.Bytes) -> bool {
+    if d.options.fatal { return false }
+    out.push_scalar(0xfffd)
+    true
+}
+
+/// Copies the ASCII bytes from `at` on, and answers where they end.
+priv fn copy_ascii(src: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let end = src.find_non_ascii(at, src.len())
+    out.push_bytes(src[at..end])
+    end
+}
+
+/// How much UTF-8 is checked at once. A window without errors is copied whole, and any other is read
+/// byte by byte, so an error costs no more than its window.
+priv const WINDOW: u64 = 4096
+
+priv fn decode_utf8(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i: u64 = 0
+    while i < src.len() {
+        let end = std.num.min(i + WINDOW, src.len())
+        if d.state.needed == 0 {
+            let whole = src.utf8_safe_prefix_len(end)
+            if whole > i && src[i..whole].is_valid_utf8() {
+                out.push_bytes(src[i..whole])
+                i = whole
+                continue
+            }
+        }
+        while i < end {
+            let s = d.state
+            let b = src[i]
+            if s.needed == 0 {
+                i += 1
+                if b < 0x80 { out.push_byte(b) }
+                else if !start_utf8(mut d, b) && !malformed(d, mut out) { return false }
+                continue
+            }
+            if b < s.lower || b > s.upper {
+                // The byte is read again, as the start of the next character.
+                d.state = State {}
+                if !malformed(d, mut out) { return false }
+                continue
+            }
+            i += 1
+            let code_point = (s.code_point << 6) | (b & 0x3f).to_u32()
+            d.state = State { needed: s.needed - 1, code_point }
+            if s.needed == 1 {
+                out.push_scalar(code_point)
+                d.state = State {}
+            }
+        }
+    }
+    true
+}
+
+/// Reads the first byte of a longer character, and answers whether it is one. The limits on the second
+/// byte refuse overlong forms, surrogates and everything past U+10FFFF.
+priv fn start_utf8(mut d: Decoder, b: u8) -> bool {
+    if b >= 0xc2 && b <= 0xdf {
+        d.state = State { needed: 1, code_point: (b & 0x1f).to_u32() }
+    } else if b >= 0xe0 && b <= 0xef {
+        let lower: u8 = if b == 0xe0 { 0xa0 } else { 0x80 }
+        let upper: u8 = if b == 0xed { 0x9f } else { 0xbf }
+        d.state = State { needed: 2, lower, upper, code_point: (b & 0x0f).to_u32() }
+    } else if b >= 0xf0 && b <= 0xf4 {
+        let lower: u8 = if b == 0xf0 { 0x90 } else { 0x80 }
+        let upper: u8 = if b == 0xf4 { 0x8f } else { 0xbf }
+        d.state = State { needed: 3, lower, upper, code_point: (b & 0x07).to_u32() }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn decode_utf16(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    let big_endian = d.encoding is .Utf16Be
+    for b in src {
+        let .Some(first) = d.state.half else {
+            d.state.half = .Some(b)
+            continue
+        }
+        d.state.half = .None
+        let (high, low) = if big_endian { (first, b) } else { (b, first) }
+        let unit = (high.to_u32() << 8) | low.to_u32()
+        let is_low_surrogate = unit >= 0xdc00 && unit <= 0xdfff
+        let before = d.state.surrogate
+        if before != 0 {
+            d.state.surrogate = 0
+            if is_low_surrogate {
+                out.push_scalar(0x10000 + ((before - 0xd800) << 10) + (unit - 0xdc00))
+                continue
+            }
+            // The high surrogate is an error, and the unit after it is read as if on its own.
+            if !malformed(d, mut out) { return false }
+        }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            d.state.surrogate = unit
+        } else if !is_low_surrogate {
+            out.push_scalar(unit)
+        } else if !malformed(d, mut out) {
+            return false
+        }
+    }
+    true
+}
+
+/// The single-byte encodings and x-user-defined, which puts its upper half at U+F780.
+priv fn decode_single_byte(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    let row = single_byte_row(d.encoding)
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] < 0x80 {
+            i = copy_ascii(src, i, mut out)
+            continue
+        }
+        let upper = src[i].to_u64() - 0x80
+        i += 1
+        let c = match row {
+            .Some(row) => cell(mut d.rows, SINGLE_BYTE, row, upper)
+            .None => 0xf780 + upper.to_u32()
+        }
+        if c != 0 { out.push_scalar(c) } else if !malformed(d, mut out) { return false }
+    }
+    true
+}
+
+priv fn decode_replacement(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    if src.len() == 0 || d.state.replaced { return true }
+    d.state.replaced = true
+    malformed(d, mut out)
+}

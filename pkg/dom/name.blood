@@ -1,0 +1,88 @@
+/// Names in a DOM tree: namespaces, qualified names and attributes.
+namespace dom
+
+/// A namespace URI. The ones the HTML parser produces are variants, so comparing and copying them
+/// costs nothing; build any other through [[Namespace.from_str]], which keeps the two forms apart.
+@derive(Eq, Hash, Show)
+pub enum Namespace {
+    /// The empty namespace, which ordinary attributes have.
+    None
+    Html
+    Svg
+    MathMl
+    XLink
+    Xml
+    Xmlns
+    Other(str)
+}
+
+pub fn Namespace.from_str(uri: str) -> Namespace {
+    if uri == "" { return .None }
+    if uri == "http://www.w3.org/1999/xhtml" { return .Html }
+    if uri == "http://www.w3.org/2000/svg" { return .Svg }
+    if uri == "http://www.w3.org/1998/Math/MathML" { return .MathMl }
+    if uri == "http://www.w3.org/1999/xlink" { return .XLink }
+    if uri == "http://www.w3.org/XML/1998/namespace" { return .Xml }
+    if uri == "http://www.w3.org/2000/xmlns/" { return .Xmlns }
+    .Other(uri.clone())
+}
+
+/// The namespace URI.
+pub fn Namespace.to_str(ns: Namespace) -> str {
+    match ns {
+        .None => ""
+        .Html => "http://www.w3.org/1999/xhtml"
+        .Svg => "http://www.w3.org/2000/svg"
+        .MathMl => "http://www.w3.org/1998/Math/MathML"
+        .XLink => "http://www.w3.org/1999/xlink"
+        .Xml => "http://www.w3.org/XML/1998/namespace"
+        .Xmlns => "http://www.w3.org/2000/xmlns/"
+        .Other(uri) => uri.clone()
+    }
+}
+
+/// A name with its namespace. The prefix is kept apart from the local name, so `xlink:href` has the
+/// prefix `xlink` and the local name `href`.
+@derive(Eq, Show)
+pub struct QualName {
+    pub prefix: Option<str> = .None
+    pub ns: Namespace
+    pub local: str
+}
+
+/// An element name in the HTML namespace, with no prefix.
+pub fn QualName.html(local: str) -> QualName { QualName { ns: .Html, local: local.clone() } }
+
+/// An attribute name in no namespace, with no prefix.
+pub fn QualName.attr(local: str) -> QualName { QualName { ns: .None, local: local.clone() } }
+
+/// Whether this is the HTML element called `local`.
+pub fn QualName.is_html(n: QualName, local: str) -> bool { n.ns is .Html && n.local == local }
+
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: QualName
+    pub value: str
+}
+
+/// `prefix:local`, or the local name when there is no prefix.
+pub fn Attribute.qualified_name(a: Attribute) -> str {
+    match a.name.prefix {
+        .Some(prefix) => "$prefix:${a.name.local}"
+        .None => a.name.local.clone()
+    }
+}
+
+/// Whether [[Attribute.qualified_name]] equals `name`, without building it.
+pub fn Attribute.qualified_name_eq(a: Attribute, name: str) -> bool {
+    match a.name.prefix {
+        .Some(prefix) => {
+            let at = prefix.len()
+            name.len() == at + a.name.local.len() + 1
+                && name.starts_with(prefix)
+                && name.byte(at) == ':'
+                && name.ends_with(a.name.local)
+        }
+        .None => a.name.local == name
+    }
+}

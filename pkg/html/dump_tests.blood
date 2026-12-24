@@ -1,0 +1,117 @@
+/// Test helpers: a tree written as an outline, and lookups that need no CSS selector.
+namespace html
+
+/// The tree below `root`, in the format of the html5lib test suite: one line for each node, with its
+/// depth as indentation, attributes sorted by name, and a template's contents under `content`.
+priv fn outline(t: dom.DomTree, root: dom.NodeId) -> str {
+    let out: str = ""
+    let pending: Vec<(dom.NodeId, u64)> = []
+    push_below(mut pending, t, root, 0)
+    while pending.try_pop() is .Some(next) {
+        let id = next.0
+        let depth = next.1
+        let .Some(n) = t.node(id) else { continue }
+        let line = match n.data {
+            .Document => "content"
+            .Doctype { name, public_id, system_id } =>
+                if public_id == "" && system_id == "" { "<!DOCTYPE $name>" }
+                else { "<!DOCTYPE $name \"$public_id\" \"$system_id\">" }
+            .Element(e) => "<${ns_label(e.name.ns)}${e.name.local}>"
+            .Text(text) => "\"$text\""
+            .Comment(text) => "<!-- $text -->"
+            .ProcessingInstruction { target, data } => "<?$target $data>"
+        }
+        push_line(mut out, depth, line)
+        if n.data is .Element(e) {
+            let attrs = ["${ns_label(a.name.ns)}${a.name.local}=\"${a.value}\"" for a in e.attrs]
+            attrs.sort()
+            for a in attrs { push_line(mut out, depth + 1, a) }
+            push_below(mut pending, t, id, depth + 1)
+            if e.template_contents is .Some(contents) { pending.push((contents, depth + 1)) }
+        }
+        if n.is_document() { push_below(mut pending, t, id, depth + 1) }
+    }
+    out
+}
+
+priv fn push_below(mut pending: Vec<(dom.NodeId, u64)>, t: dom.DomTree, id: dom.NodeId, depth: u64) {
+    let kids = t.children(id)
+    kids.reverse()
+    for k in kids { pending.push((k, depth)) }
+}
+
+priv fn push_line(mut out: str, depth: u64, line: str) {
+    if out != "" { out.push("\n") }
+    out.push("| ")
+    for _ in 0..depth { out.push("  ") }
+    out.push(line)
+}
+
+priv fn ns_label(ns: dom.Namespace) -> str {
+    match ns { .Svg => "svg ", .MathMl => "math ", .XLink => "xlink ", .Xml => "xml ", .Xmlns => "xmlns ", _ => "" }
+}
+
+/// The elements called `local` below `root`, in document order. Stands in for a type selector.
+priv fn all_named(t: dom.DomTree, root: dom.NodeId, local: str) -> Vec<dom.NodeId> {
+    [id for id in t.descendants(root) if is_named(t, id, local)]
+}
+
+priv fn is_named(t: dom.DomTree, id: dom.NodeId, local: str) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    match n.as_element() { .Some(name) => name.local == local, .None => false }
+}
+
+/// The first of them in the document, or a failure.
+priv fn first_named(t: dom.DomTree, local: str) -> dom.NodeId fails { std.NotFound } {
+    all_named(t, t.document(), local).get(0)?
+}
+
+/// The element with this id. Stands in for an `#id` selector on the whole document.
+priv fn by_id(t: dom.DomTree, id: str) -> dom.NodeId fails { std.NotFound } {
+    let .Some(found) = t.get_element_by_id(id) else { fail std.NotFound {} }
+    found
+}
+
+/// Whether an element below `root` has this id, without looking into a shadow tree or a template.
+priv fn has_id_below(t: dom.DomTree, root: dom.NodeId, id: str) -> bool {
+    for d in t.descendants(root) {
+        if t.node(d) is .Some(n) && n.get_attribute("id") is .Some(v) && v == id { return true }
+    }
+    false
+}
+
+priv fn element_children(t: dom.DomTree, parent: dom.NodeId) -> Vec<dom.NodeId> {
+    [c for c in t.children(parent) if t.node(c) is .Some(n) && n.is_element()]
+}
+
+priv fn new_element(mut t: dom.DomTree, local: str) -> dom.NodeId {
+    t.new_node(.Element(dom.ElementData { name: dom.QualName.html(local) }))
+}
+
+priv fn body_of(t: dom.DomTree) -> str {
+    let bodies = all_named(t, t.document(), "body")
+    if bodies.is_empty() { "" } else { t.inner_html(bodies[0]) }
+}
+
+/// The inputs whose body does not come out as given, with what came out instead. A doctype keeps each
+/// page out of quirks mode.
+priv fn wrong_bodies(cases: [(str, str)]) -> str {
+    let wrong: str = ""
+    for c in cases {
+        let got = body_of(parse_html("<!DOCTYPE html>${c.0}"))
+        if got != c.1 { wrong.push("\n${c.0}\n  gives ${got}\n  not   ${c.1}") }
+    }
+    wrong
+}
+
+/// The same for the outline of a whole document, without the lines that every document has: `<html>`,
+/// `<head>` and `<body>`.
+priv fn wrong_outlines(cases: [(str, str)]) -> str {
+    let wrong: str = ""
+    for c in cases {
+        let t = parse_html(c.0)
+        let got = std.text.replace(outline(t, t.document()), "| <html>\n|   <head>\n|   <body>", "")
+        if got != c.1 { wrong.push("\n${c.0}\n  gives ${got}\n  not   ${c.1}") }
+    }
+    wrong
+}

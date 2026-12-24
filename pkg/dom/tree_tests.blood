@@ -1,0 +1,851 @@
+/// Tests of the tree that build it by hand. Those that need the HTML parser, selectors or serializer
+/// sit with those.
+namespace dom
+
+priv fn el(mut t: DomTree, local: str) -> NodeId { t.new_node(.Element(ElementData { name: QualName.html(local) })) }
+
+priv fn el_ns(mut t: DomTree, ns: str, local: str) -> NodeId {
+    t.new_node(.Element(ElementData { name: QualName { ns: Namespace.from_str(ns), local: local.clone() } }))
+}
+
+priv fn el_with_id(mut t: DomTree, local: str, id: str) -> NodeId {
+    let attrs: Vec<Attribute> = [Attribute { name: QualName.attr("id"), value: id.clone() }]
+    t.new_node(.Element(ElementData { name: QualName.html(local), attrs: move attrs }))
+}
+
+priv fn txt(mut t: DomTree, contents: str) -> NodeId { t.new_node(.Text(contents.clone())) }
+
+priv fn set_attr(mut t: DomTree, id: NodeId, name: str, value: str) {
+    let _ = t.with_node_mut(id) { mut n => n.set_attribute(name, value) }
+}
+
+priv fn missing() -> NodeId { NodeId.new(std.u32.MAX) }
+
+test "reused_node_slots_have_distinct_allocation_identities" {
+    let t = DomTree.new()
+    let retained = txt(mut t, "retained")
+    let removed = txt(mut t, "removed")
+    let old = t.node_allocation_generation(removed)
+    t.remove(removed)
+    assert t.node_allocation_generation(removed) is .None
+    let reused = txt(mut t, "new")
+    assert reused == removed
+    assert t.node_allocation_generation(reused) != old
+    assert t.node_allocation_generation(retained) == Option<u64>.Some(0)
+    t.remove(reused)
+    let next = txt(mut t, "next")
+    assert next == reused
+    assert t.node_allocation_generation(next) != old
+    assert t.node_allocation_generation(retained) == Option<u64>.Some(0)
+}
+
+test "cssom_stylesheet_storage_is_released_when_owner_is_detached" {
+    let t = DomTree.new()
+    for _ in 0..128 {
+        let parent = el(mut t, "div")
+        let owner = el(mut t, "style")
+        t.append_child(t.document(), parent)
+        t.append_child(parent, owner)
+        assert t.update_cssom_stylesheet(owner, 0, 0, [".x { width: 3px }"], true)
+        t.detach(parent)
+    }
+    assert t.external_stylesheets().is_empty()
+}
+
+test "cssom_inline_rules_survive_cross_origin_import_loading" {
+    let t = DomTree.new()
+    let owner = el(mut t, "style")
+    t.append_child(t.document(), owner)
+    assert t.append_external_stylesheet(owner, ".import { color: red }", false)
+    // A foreign import does not taint its inline owner's own rules.
+    assert t.update_cssom_stylesheet(owner, 0, 0, [".own { width: 3px }"], true)
+    assert t.append_external_stylesheet(owner, ".late { color: blue }", false)
+    let .Some(sheet) = t.external_stylesheet(owner) else { fail std.NotFound {} }
+    let .Some(rules) = sheet.cssom_rules else { fail std.NotFound {} }
+    assert rules[0] == ".own { width: 3px }"
+    assert sheet.sources.len() == 2
+    assert !sheet.origin_clean
+}
+
+test "find_child_stops_at_the_first_matching_immediate_child" {
+    let t = DomTree.new()
+    let parent = el(mut t, "div")
+    let text = txt(mut t, "before")
+    let first = el(mut t, "span")
+    let last = el(mut t, "b")
+    let nested = el(mut t, "i")
+    for child in [text, first, last] { t.append_child(parent, child) }
+    t.append_child(first, nested)
+    let visited: u64 = 0
+    let found = t.find_child(parent) { n =>
+        visited += 1
+        n.is_element()
+    }
+    assert found == .Some(first)
+    assert visited == 2
+    assert t.find_child(parent, { n => n.is_html("i") }) is .None
+    t.detach(first)
+    assert t.find_child(parent, { n => n.is_element() }) == .Some(last)
+    assert t.find_child(missing(), { _ => true }) is .None
+}
+
+test "find_child_bounds_a_corrupted_sibling_cycle" {
+    let t = DomTree.new()
+    let child = el(mut t, "div")
+    t.append_child(t.document(), child)
+    let _ = t.with_node_mut(child) { mut n => n.next_sibling = .Some(child) }
+    let visited: u64 = 0
+    let forward = t.find_child(t.document()) { _ =>
+        visited += 1
+        false
+    }
+    assert forward is .None && visited == t.node_slot_count()
+    let _ = t.with_node_mut(child) { mut n => n.prev_sibling = .Some(child) }
+    visited = 0
+    let backward = t.find_child_from_edge(t.document(), true) { _ =>
+        visited += 1
+        false
+    }
+    assert backward is .None && visited == t.node_slot_count()
+}
+
+test "streaming_descendants_bound_broken_child_and_sibling_cycles" {
+    for sibling_cycle in [false, true] {
+        let t = DomTree.new()
+        let child = el(mut t, "div")
+        t.append_child(t.document(), child)
+        let _ = t.with_node_mut(child) { mut n =>
+            if sibling_cycle { n.next_sibling = .Some(child) } else { n.first_child = .Some(child) }
+        }
+        let w = t.walk(t.document())
+        let count: u64 = 0
+        while w.next(t) is .Some(_) { count += 1 }
+        assert count == t.node_slot_count()
+        assert w.next(t) is .None
+    }
+}
+
+test "form_controls_reject_foreign_forms_and_bound_cycles" {
+    let t = DomTree.new()
+    let form = el(mut t, "form")
+    let input = el(mut t, "input")
+    t.append_child(form, input)
+    assert t.form_controls(form) == .Some([input])
+    assert t.form_owner(input) == .Some(form)
+    let _ = t.with_node_mut(input) { mut n => n.next_sibling = .Some(input) }
+    assert t.form_controls(form) is .None
+    let _ = t.with_node_mut(form) { mut n =>
+        let _ = n.edit_element { mut e => e.name.ns = Namespace.from_str("urn:foreign") }
+    }
+    assert t.form_controls(form) is .None
+    assert t.form_controls(missing()) is .None
+    assert t.form_owner(missing()) is .None
+}
+
+test "table_rows_order_sections_and_exclude_nested_or_foreign_rows" {
+    let t = DomTree.new()
+    let table = el(mut t, "table")
+    let expected: Vec<NodeId> = []
+    for tag in ["tfoot", "tbody", "thead"] {
+        let section = el(mut t, tag)
+        t.append_child(table, section)
+        let row = el(mut t, "tr")
+        t.append_child(section, row)
+        expected.push(row)
+    }
+    let direct = el(mut t, "tr")
+    t.append_child(table, direct)
+    let nested = el(mut t, "table")
+    t.append_child(expected[1], nested)
+    let nested_row = el(mut t, "tr")
+    t.append_child(nested, nested_row)
+    let foreign = el_ns(mut t, "urn:foreign", "tr")
+    t.append_child(table, foreign)
+    assert t.table_rows(table) == .Some([expected[2], expected[1], direct, expected[0]])
+    assert t.table_rows(nested) == .Some([nested_row])
+    t.append_child(table, expected[2])
+    assert t.table_rows(table) == .Some([expected[1], direct, expected[2], expected[0]])
+    assert t.table_rows(foreign) is .None
+    assert t.table_rows(missing()) is .None
+}
+
+test "table_child_collections_and_indices_follow_native_ownership" {
+    let t = DomTree.new()
+    let table = el(mut t, "table")
+    let sections: Vec<NodeId> = []
+    let rows: Vec<NodeId> = []
+    for tag in ["tfoot", "tbody", "thead"] {
+        let section = el(mut t, tag)
+        let row = el(mut t, "tr")
+        t.append_child(table, section)
+        t.append_child(section, row)
+        sections.push(section)
+        rows.push(row)
+    }
+    let first = el(mut t, "th")
+    let second = el(mut t, "td")
+    t.append_child(rows[1], first)
+    t.append_child(rows[1], second)
+    let foreign = el_ns(mut t, "urn:foreign", "td")
+    t.append_child(rows[1], foreign)
+    assert t.table_sections(table, "tbody") == .Some([sections[1]])
+    assert t.table_section_rows(sections[1]) == .Some([rows[1]])
+    assert t.table_row_cells(rows[1]) == .Some([first, second])
+    assert t.table_interface(first) == .Some("HTMLTableCellElement")
+    assert t.table_interface(foreign) is .None
+    assert t.table_row_index(rows[0], false) == Option<i64>.Some(2)
+    assert t.table_row_index(rows[1], false) == Option<i64>.Some(1)
+    assert t.table_row_index(rows[1], true) == Option<i64>.Some(0)
+    assert t.table_cell_index(second) == Option<i64>.Some(1)
+    assert t.table_cell_index(foreign) is .None
+    assert t.table_row_cells(table) is .None
+    assert t.table_section_rows(missing()) is .None
+    t.append_child(sections[2], rows[1])
+    assert t.table_row_index(rows[1], false) == Option<i64>.Some(1)
+    assert t.table_row_index(rows[1], true) == Option<i64>.Some(1)
+    t.remove_child(rows[1])
+    assert t.table_row_index(rows[1], false) == Option<i64>.Some(-1)
+    assert t.table_row_index(rows[1], true) == Option<i64>.Some(-1)
+    assert t.table_cell_index(second) == Option<i64>.Some(1)
+}
+
+test "select_options_follow_native_ownership_boundaries" {
+    let t = DomTree.new()
+    let select = el(mut t, "select")
+    let first = el(mut t, "option")
+    t.append_child(select, first)
+    let included: Vec<NodeId> = [first]
+    for tag in ["div", "optgroup", "select", "datalist", "option"] {
+        let parent = el(mut t, tag)
+        let option = el(mut t, "option")
+        t.append_child(select, parent)
+        t.append_child(parent, option)
+        if tag == "div" || tag == "optgroup" { included.push(option) }
+        if tag == "option" { included.push(parent) }
+        let expected: u64 = if tag == "div" { 1 } else if tag == "optgroup" { 2 } else { 0 }
+        assert t.option_index(option) == .Some(expected)
+        if tag == "select" { assert t.select_options(parent) == .Some([option]) }
+    }
+    let foreign = el_ns(mut t, "urn:foreign", "select")
+    let foreign_child = el(mut t, "option")
+    t.append_child(select, foreign)
+    t.append_child(foreign, foreign_child)
+    included.push(foreign_child)
+    assert t.select_options(select) == .Some(included.clone())
+    assert t.option_index(foreign_child) == Option<u64>.Some(4)
+    t.detach(first)
+    let _ = included.remove(0)?
+    assert t.select_options(select) == .Some(included)
+    assert t.option_index(first) == Option<u64>.Some(0)
+    assert t.option_index(foreign_child) == Option<u64>.Some(3)
+    assert t.select_options(foreign) is .None
+    assert t.option_index(select) is .None
+    assert t.select_options(missing()) is .None
+    assert t.option_index(missing()) is .None
+}
+
+test "select_options_and_indexes_bound_broken_cycles" {
+    let t = DomTree.new()
+    let select = el(mut t, "select")
+    let container = el(mut t, "div")
+    let option = el(mut t, "option")
+    t.append_child(select, container)
+    t.append_child(container, option)
+    let _ = t.with_node_mut(container) { mut n => n.first_child = .Some(container) }
+    assert t.select_options(select) is .None
+    let _ = t.with_node_mut(container) { mut n => n.parent = .Some(container) }
+    assert t.option_index(option) is .None
+}
+
+test "test_new_tree_has_document" {
+    let t = DomTree.new()
+    assert t.len() == 1
+    assert match t.node(t.document()) { .Some(n) => n.is_document(), .None => false }
+}
+
+test "live_node_count_does_not_scan_the_arena" {
+    let t = DomTree.new()
+    let nodes: Vec<NodeId> = []
+    for _ in 0..100_000 { nodes.push(txt(mut t, "")) }
+    assert t.len() == 100_001
+    for i in 0..50_000 {
+        t.remove(nodes[i * 2])
+        t.remove(nodes[i * 2])
+    }
+    assert t.len() == 50_001
+    for _ in 0..100 { let _ = txt(mut t, "") }
+    provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        let total: u64 = 0
+        for _ in 0..10_000 { total += t.len() }
+        assert total == 50_101 * 10_000
+        assert std.sys.Clock.now() - started < 500_000_000
+    }
+}
+
+test "remove_out_of_range_id_is_a_noop" {
+    let t = DomTree.new()
+    t.remove(NodeId.new(9999))
+    assert t.len() == 1
+}
+
+test "remove_twice_does_not_alias_slots" {
+    let t = DomTree.new()
+    let a = txt(mut t, "a")
+    t.append_child(t.document(), a)
+    t.remove(a)
+    t.remove(a)
+    let x = txt(mut t, "x")
+    let y = txt(mut t, "y")
+    assert x != y
+}
+
+test "native_shadow_root_keeps_light_and_shadow_tree_scopes_separate" {
+    let t = DomTree.new()
+    let document = t.document()
+    let host = el(mut t, "x-card")
+    let light = el(mut t, "span")
+    t.append_child(document, host)
+    t.append_child(host, light)
+    let root = t.attach_shadow_root(host, .Closed)?
+    let shadow = el(mut t, "button")
+    t.append_child(root, shadow)
+    assert t.shadow_root_info(root) == .Some(ShadowRoot { id: root, host, mode: .Closed })
+    assert t.is_shadow_root(root)
+    assert t.shadow_root(host) == .Some(root)
+    assert parent_of(t, root) is .None
+    assert t.children(host) == [light]
+    assert t.shadow_children(host) == .Some([shadow])
+    assert t.shadow_descendants(host) == .Some([shadow])
+    let nodes = t.descendants(document)
+    assert !nodes.contains(root) && !nodes.contains(shadow)
+    assert t.tree_scope_root(light) == .Some(document)
+    assert t.tree_scope_root(root) == .Some(root)
+    assert t.tree_scope_root(shadow) == .Some(root)
+    assert t.containing_shadow_root(light) is .None
+    assert t.containing_shadow_root(shadow) == .Some(root)
+    assert t.shadow_including_root(shadow) == .Some(document)
+    assert (try t.attach_shadow_root(host, .Open)) == .Err(.HostAlreadyHasShadowRoot)
+}
+
+test "slot_assignment_uses_exact_names_first_slot_and_fallback_children" {
+    let t = DomTree.new()
+    let host = el(mut t, "x-card")
+    t.append_child(t.document(), host)
+    let named = el(mut t, "span")
+    set_attr(mut t, named, "slot", "title")
+    let default_text = txt(mut t, "default")
+    t.append_child(host, named)
+    t.append_child(host, default_text)
+    let root = t.attach_shadow_root(host, .Open)?
+    let first_named = el(mut t, "slot")
+    set_attr(mut t, first_named, "name", "title")
+    let duplicate_named = el(mut t, "slot")
+    set_attr(mut t, duplicate_named, "name", "title")
+    let inner = el(mut t, "b")
+    t.append_child(duplicate_named, inner)
+    let default_slot = el(mut t, "slot")
+    for slot in [first_named, duplicate_named, default_slot] { t.append_child(root, slot) }
+    assert t.assigned_slot(named) == .Some(first_named)
+    assert t.assigned_slot(default_text) == .Some(default_slot)
+    assert t.slot_rendered_children(first_named) == .Some([named])
+    assert t.slot_rendered_children(duplicate_named) == .Some([inner])
+    assert t.slot_rendered_children(default_slot) == .Some([default_text])
+}
+
+test "slot_assignment_tracks_renames_reordering_and_non_slottable_nodes" {
+    let t = DomTree.new()
+    let none: Vec<NodeId> = []
+    let host = el(mut t, "x-card")
+    t.append_child(t.document(), host)
+    let light = el(mut t, "span")
+    let text = txt(mut t, std.text.repeat("text ", 32_768))
+    let comment = t.new_node(.Comment("comment"))
+    for child in [light, text, comment] {
+        t.append_child(host, child)
+        assert t.assigned_slot(child) is .None
+    }
+    let root = t.attach_shadow_root(host, .Open)?
+    let first = el(mut t, "slot")
+    let second = el(mut t, "slot")
+    let foreign = el_ns(mut t, "http://www.w3.org/2000/svg", "slot")
+    for child in [foreign, first, second] { t.append_child(root, child) }
+    assert !t.is_html_slot_element(foreign)
+    assert t.assigned_nodes(foreign) is .None
+    assert t.assigned_nodes(first) == .Some([light, text])
+    assert t.assigned_slot(comment) is .None
+    assert t.assigned_slot(text) == .Some(first)
+
+    set_attr(mut t, first, "name", "Title")
+    set_attr(mut t, light, "slot", "title")
+    assert t.assigned_slot(light) is .None
+    assert t.assigned_slot(text) == .Some(second)
+    set_attr(mut t, first, "name", "title")
+    assert t.assigned_nodes(first) == .Some([light])
+    set_attr(mut t, second, "name", "title")
+    t.insert_before(first, second)
+    assert t.assigned_slot(light) == .Some(second)
+    assert t.assigned_nodes(first) == .Some(none.clone())
+    assert t.assigned_slot(text) is .None
+    t.remove(second)
+    assert t.assigned_slot(light) == .Some(first)
+    t.append_child(t.document(), light)
+    assert t.assigned_slot(light) is .None
+    assert t.assigned_nodes(first) == .Some(none)
+}
+
+test "document_id_lookup_never_exposes_a_shadow_descendant" {
+    let t = DomTree.new()
+    let host = el(mut t, "x-card")
+    t.append_child(t.document(), host)
+    let root = t.attach_shadow_root(host, .Open)?
+    // The shadow element comes first, so it owns the id index entry. Document lookup must still find
+    // the light-tree match. The selector half of this test moves to the selector package.
+    let shadow_match = el_with_id(mut t, "span", "shared")
+    t.append_child(root, shadow_match)
+    let light_match = el_with_id(mut t, "span", "shared")
+    t.append_child(host, light_match)
+    assert t.get_element_by_id("shared") == .Some(light_match)
+    assert t.document_element_by_id("shared") == .Some(light_match)
+}
+
+test "shadow_host_edges_participate_in_cycle_rejection" {
+    let t = DomTree.new()
+    let document = t.document()
+    let host = el(mut t, "x-card")
+    t.append_child(document, host)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow_child = el(mut t, "span")
+    t.append_child(root, shadow_child)
+    t.append_child(host, root)
+    assert parent_of(t, root) is .None
+    assert t.children(host).is_empty()
+    t.append_child(root, host)
+    t.insert_before(shadow_child, host)
+    assert parent_of(t, host) == .Some(document)
+    assert t.children(root) == [shadow_child]
+}
+
+test "host_including_ancestor_query_follows_parents_and_hosts" {
+    let t = DomTree.new()
+    let document = t.document()
+    let outer = el(mut t, "div")
+    let host = el(mut t, "x-card")
+    let leaf = el(mut t, "i")
+    t.append_child(document, outer)
+    t.append_child(outer, host)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow_child = el(mut t, "span")
+    t.append_child(root, shadow_child)
+    assert t.is_host_including_inclusive_ancestor(shadow_child, shadow_child)
+    assert t.is_host_including_inclusive_ancestor(outer, host)
+    assert t.is_host_including_inclusive_ancestor(host, shadow_child)
+    assert t.is_host_including_inclusive_ancestor(outer, shadow_child)
+    assert t.is_host_including_inclusive_ancestor(document, shadow_child)
+    assert !t.is_host_including_inclusive_ancestor(shadow_child, outer)
+    assert !t.is_host_including_inclusive_ancestor(leaf, outer)
+    assert !t.is_host_including_inclusive_ancestor(host, outer)
+}
+
+test "inclusive_ancestor_query_stops_at_shadow_roots" {
+    let t = DomTree.new()
+    let document = t.document()
+    let outer = el(mut t, "div")
+    let host = el(mut t, "x-card")
+    t.append_child(document, outer)
+    t.append_child(outer, host)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow_child = el(mut t, "span")
+    t.append_child(root, shadow_child)
+    assert t.is_inclusive_ancestor(outer, outer)
+    assert t.is_inclusive_ancestor(document, host)
+    assert t.is_inclusive_ancestor(root, shadow_child)
+    assert !t.is_inclusive_ancestor(host, shadow_child)
+    assert !t.is_inclusive_ancestor(host, outer)
+}
+
+test "connectivity_propagates_across_light_and_shadow_subtrees" {
+    let t = DomTree.new()
+    let host = el(mut t, "x-card")
+    let light = el(mut t, "span")
+    t.append_child(host, light)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow = el(mut t, "button")
+    t.append_child(root, shadow)
+    let all = [host, light, root, shadow]
+    for n in all { assert !t.is_connected(n) }
+    t.append_child(t.document(), host)
+    for n in all { assert t.is_connected(n) }
+    t.detach(host)
+    for n in all { assert !t.is_connected(n) }
+}
+
+test "connectivity_survives_connected_moves_and_root_detach_attempts" {
+    let t = DomTree.new()
+    let document = t.document()
+    let left = el(mut t, "section")
+    let right = el(mut t, "section")
+    let host = el(mut t, "x-card")
+    let light = el(mut t, "span")
+    t.append_child(document, left)
+    t.append_child(document, right)
+    t.append_child(host, light)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow = el(mut t, "button")
+    t.append_child(root, shadow)
+    t.append_child(left, host)
+    t.append_child(right, host)
+    assert t.children(left).is_empty()
+    assert t.children(right) == [host]
+    let all = [document, left, right, host, light, root, shadow]
+    for n in all { assert t.is_connected(n) }
+    t.detach(document)
+    t.detach(root)
+    for n in all { assert t.is_connected(n) }
+}
+
+test "freeing_a_host_reclaims_shadow_nodes_and_registry_entries" {
+    let t = DomTree.new()
+    let host = el(mut t, "x-card")
+    t.append_child(t.document(), host)
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow_host = el(mut t, "nested-card")
+    t.append_child(root, shadow_host)
+    let nested_root = t.attach_shadow_root(shadow_host, .Closed)?
+    let nested_child = el(mut t, "span")
+    t.append_child(nested_root, nested_child)
+    assert t.len() == 6
+    t.remove(host)
+    assert t.len() == 1
+    for n in [host, root, shadow_host, nested_root, nested_child] {
+        assert !t.contains(n) && !t.is_shadow_root(n)
+    }
+    let replacement = el(mut t, "div")
+    assert t.shadow_root(replacement) is .None
+    assert t.shadow_root_info(replacement) is .None
+}
+
+test "cloning_a_host_omits_its_shadow_tree_and_a_root_is_not_clonable" {
+    let t = DomTree.new()
+    let host = el(mut t, "x-card")
+    let light = el(mut t, "span")
+    t.append_child(host, light)
+    let root = t.attach_shadow_root(host, .Open)?
+    let button = el(mut t, "button")
+    t.append_child(root, button)
+    assert t.clone_node(root, true) is .None
+    let copy = t.clone_node(host, true) ?? root
+    assert copy != root
+    assert t.shadow_root(copy) is .None
+    assert t.children(copy).len() == 1
+}
+
+test "test_append_child" {
+    let t = DomTree.new()
+    let child = txt(mut t, "hello")
+    let doc = t.document()
+    assert !t.is_connected(child)
+    t.append_child(doc, child)
+    assert t.len() == 2
+    assert match t.node(doc) { .Some(n) => n.first_child == .Some(child) && n.last_child == .Some(child), .None => false }
+    assert parent_of(t, child) == .Some(doc)
+    assert t.is_connected(child)
+}
+
+test "test_multiple_children" {
+    let t = DomTree.new()
+    let kids = [txt(mut t, "a"), txt(mut t, "b"), txt(mut t, "c")]
+    for k in kids { t.append_child(t.document(), k) }
+    assert t.children(t.document()) == [kids[0], kids[1], kids[2]]
+}
+
+test "test_detach" {
+    let t = DomTree.new()
+    let c1 = txt(mut t, "a")
+    let c2 = txt(mut t, "b")
+    t.append_child(t.document(), c1)
+    t.append_child(t.document(), c2)
+    t.detach(c1)
+    assert t.children(t.document()) == [c2]
+    assert !t.is_connected(c1)
+    assert t.is_connected(c2)
+}
+
+test "test_insert_before" {
+    let t = DomTree.new()
+    let c1 = txt(mut t, "a")
+    let c2 = txt(mut t, "b")
+    let c3 = txt(mut t, "c")
+    t.append_child(t.document(), c1)
+    t.append_child(t.document(), c3)
+    t.insert_before(c3, c2)
+    assert t.children(t.document()) == [c1, c2, c3]
+}
+
+test "test_text_content" {
+    let t = DomTree.new()
+    let div = el(mut t, "div")
+    t.append_child(t.document(), div)
+    for part in ["Hello ", "World"] {
+        let id = txt(mut t, part)
+        t.append_child(div, id)
+    }
+    assert t.text_content(div) == "Hello World"
+}
+
+test "test_get_element_by_id" {
+    let t = DomTree.new()
+    let div = el_with_id(mut t, "div", "main")
+    t.append_child(t.document(), div)
+    assert t.get_element_by_id("main") == .Some(div)
+    assert t.get_element_by_id("nonexistent") is .None
+}
+
+test "test_reparent_cycle_is_rejected" {
+    let t = DomTree.new()
+    let doc = t.document()
+    let html = el(mut t, "html")
+    let body = el(mut t, "body")
+    let div = el(mut t, "div")
+    t.append_child(doc, html)
+    t.append_child(html, body)
+    t.append_child(body, div)
+    assert t.descendants(doc).len() == 3
+    t.append_child(div, html)
+    assert t.descendants(doc).len() == 3
+    assert t.descendants(div).len() == 0
+    t.insert_before(div, html)
+    assert t.descendants(doc).len() == 3
+    t.append_child(div, div)
+    t.insert_before(div, div)
+    assert t.descendants(doc).len() == 3
+}
+
+test "test_insert_before_previous_sibling_no_cycle" {
+    let t = DomTree.new()
+    let parent = el(mut t, "div")
+    let a = el(mut t, "a")
+    let b = el(mut t, "b")
+    t.append_child(t.document(), parent)
+    t.append_child(parent, a)
+    t.append_child(parent, b)
+    t.insert_before(b, a)
+    assert t.descendants(parent) == [a, b]
+}
+
+test "test_append_text_merges" {
+    let t = DomTree.new()
+    t.append_text(t.document(), "Hello ")
+    t.append_text(t.document(), "World")
+    assert t.children(t.document()).len() == 1
+    assert t.text_content(t.document()) == "Hello World"
+}
+
+test "test_remove_subtree" {
+    let t = DomTree.new()
+    let div = el(mut t, "div")
+    t.append_child(t.document(), div)
+    let text = txt(mut t, "hi")
+    t.append_child(div, text)
+    assert t.len() == 3
+    t.remove(div)
+    assert t.len() == 1
+}
+
+/// root > [first > nested, second]
+priv struct Shape { root: NodeId, first: NodeId, nested: NodeId, second: NodeId }
+
+priv fn shape(mut t: DomTree) -> Shape {
+    let s = Shape { root: txt(mut t, "root"), first: txt(mut t, "first"), nested: txt(mut t, "nested"), second: txt(mut t, "second") }
+    t.append_child(t.document(), s.root)
+    t.append_child(s.root, s.first)
+    t.append_child(s.first, s.nested)
+    t.append_child(s.root, s.second)
+    s
+}
+
+test "test_next_in_subtree_follows_document_order_and_stays_within_root" {
+    let t = DomTree.new()
+    let s = shape(mut t)
+    assert t.next_in_subtree(s.root, s.root) == .Some(s.first)
+    assert t.next_in_subtree(s.root, s.first) == .Some(s.nested)
+    assert t.next_in_subtree(s.root, s.nested) == .Some(s.second)
+    assert t.next_in_subtree(s.root, s.second) is .None
+}
+
+test "test_next_after_subtree_skips_descendants" {
+    let t = DomTree.new()
+    let s = shape(mut t)
+    assert t.next_after_subtree(s.root, s.first) == .Some(s.second)
+    assert t.next_after_subtree(s.root, s.nested) == .Some(s.second)
+    assert t.next_after_subtree(s.root, s.second) is .None
+    assert t.next_after_subtree(s.root, s.root) is .None
+}
+
+test "test_prev_in_subtree_reverses_document_order" {
+    let t = DomTree.new()
+    let s = shape(mut t)
+    assert t.prev_in_subtree(s.root, s.second) == .Some(s.nested)
+    assert t.prev_in_subtree(s.root, s.nested) == .Some(s.first)
+    assert t.prev_in_subtree(s.root, s.first) == .Some(s.root)
+    assert t.prev_in_subtree(s.root, s.root) is .None
+}
+
+/// A chain of `depth` nested elements under the document. Returns the outermost and the innermost.
+priv fn deep_chain(mut t: DomTree, depth: u64) -> (NodeId, NodeId) {
+    let root = el(mut t, "div")
+    t.append_child(t.document(), root)
+    let current = root
+    for _ in 1..depth {
+        let next = el(mut t, "div")
+        t.append_child(current, next)
+        current = next
+    }
+    (root, current)
+}
+
+test "test_text_content_deeply_nested_does_not_overflow" {
+    let t = DomTree.new()
+    let ends = deep_chain(mut t, 100_000)
+    let marker = txt(mut t, "deep")
+    t.append_child(ends.1, marker)
+    assert t.text_content(ends.0) == "deep"
+}
+
+test "test_import_deeply_nested_does_not_overflow" {
+    let source = DomTree.new()
+    let _ = deep_chain(mut source, 100_000)
+    let dest = DomTree.new()
+    dest.import_children_from(dest.document(), source, source.document())
+    assert dest.len() == 100_001
+}
+
+test "children_walk_is_bounded_on_corrupted_sibling_cycle" {
+    let t = DomTree.new()
+    let root = el(mut t, "root")
+    let a = el(mut t, "a")
+    let b = el(mut t, "b")
+    t.append_child(t.document(), root)
+    t.append_child(root, a)
+    t.append_child(root, b)
+    t.nodes[a.index()].next_sibling = .Some(a)
+    assert t.children(root).len() <= t.node_slot_count() + 1
+}
+
+test "ancestors_walk_is_bounded_on_corrupted_parent_cycle" {
+    let t = DomTree.new()
+    let root = el(mut t, "root")
+    let child = el(mut t, "child")
+    t.append_child(t.document(), root)
+    t.append_child(root, child)
+    t.nodes[child.index()].parent = .Some(child)
+    assert t.ancestors(child).len() <= t.node_slot_count() + 1
+}
+
+// Behaviour that the layers above depend on.
+
+test "namespaced attributes keep their prefix apart and match by qualified name" {
+    let t = DomTree.new()
+    let link = el(mut t, "a")
+    let xlink = Namespace.from_str("http://www.w3.org/1999/xlink")
+    let _ = t.with_node_mut(link) { mut n =>
+        n.set_attribute_ns(xlink, "xlink:href", "one")
+        n.set_attribute("xlink:href", "two")
+        n.set_attribute("title", "plain")
+    }
+    let .Some(n) = t.node(link) else { fail std.NotFound {} }
+    let .Some(attrs) = n.attrs() else { fail std.NotFound {} }
+    assert attrs.len() == 2
+    assert attrs[0].name == QualName { prefix: .Some("xlink"), ns: .XLink, local: "href" }
+    assert attrs[0].qualified_name() == "xlink:href" && attrs[0].value == "two"
+    assert (n.get_attribute_ns(xlink, "href") ?? "") == "two"
+    assert n.get_attribute("href") is .None
+    let _ = t.with_node_mut(link) { mut m => m.remove_attribute_ns(xlink, "href") }
+    assert match t.node(link) { .Some(m) => m.get_attribute("xlink:href") is .None, .None => false }
+}
+
+test "a namespace round-trips through its URI" {
+    for uri in ["", "http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg", "http://www.w3.org/1998/Math/MathML", "http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace", "http://www.w3.org/2000/xmlns/", "urn:foreign"] {
+        assert Namespace.from_str(uri).to_str() == uri
+    }
+}
+
+test "cssom edits splice rules and reject ranges out of bounds" {
+    let t = DomTree.new()
+    let owner = el(mut t, "style")
+    assert !t.update_cssom_stylesheet(owner, 0, 0, ["a{}"], false)
+    assert t.update_cssom_stylesheet(owner, 0, 0, ["a{}", "b{}", "c{}"], true)
+    assert t.update_cssom_stylesheet(owner, 1, 1, ["x{}", "y{}"], false)
+    assert !t.update_cssom_stylesheet(owner, 5, 0, ["z{}"], false)
+    assert !t.update_cssom_stylesheet(owner, 3, 2, ["z{}"], false)
+    let .Some(sheet) = t.external_stylesheet(owner) else { fail std.NotFound {} }
+    assert sheet.cssom_rules == .Some(["a{}", "x{}", "y{}", "c{}"])
+}
+
+test "a font sheet is found by its at-rule in any case, up to the last byte" {
+    for css in ["@font-face", "a{} @FONT-FACE { }", "@@font-face{}"] { assert ExternalStylesheet.may_have_font_face(css) }
+    for css in ["", "@", "@font-fac", "font-face", "@media print {}"] { assert !ExternalStylesheet.may_have_font_face(css) }
+}
+
+test "cloning remaps template contents and clears indeterminate" {
+    let t = DomTree.new()
+    let template = el(mut t, "template")
+    let contents = t.template_contents(template) ?? missing()
+    let inert = el(mut t, "i")
+    t.append_child(contents, inert)
+    t.update_form_control_state(template) { mut s =>
+        s.checked = .Some(true)
+        s.indeterminate = true
+    }
+    let copy = t.clone_node(template, true) ?? missing()
+    let copied = t.template_contents(copy) ?? missing()
+    assert copied != contents && t.children(copied).len() == 1 && t.children(contents) == [inert]
+    assert t.form_control_checked(copy) == Option<bool>.Some(true) && !t.form_control_indeterminate(copy)
+}
+
+test "adding rules one at a time does not copy the rules already there" {
+    let t = DomTree.new()
+    let owner = el(mut t, "style")
+    let rule = ".some-class-name-long-enough-to-live-on-the-heap { color: red }"
+    assert t.update_cssom_stylesheet(owner, 0, 0, [rule.clone()], true)
+    let before = std.perf.heap_bytes()
+    for i in 1..2000u64 { assert t.update_cssom_stylesheet(owner, i, 0, [rule.clone()], false) }
+    // About 65 bytes a rule, a few times over. Copying every rule each time took 190 MB.
+    assert std.perf.heap_bytes() - before < 4_000_000
+}
+
+test "text under a text node is not part of the text" {
+    let t = DomTree.new()
+    let div = el(mut t, "div")
+    let outer = txt(mut t, "A")
+    let inner = txt(mut t, "B")
+    t.append_child(div, outer)
+    t.append_child(outer, inner)
+    assert t.text_content(div) == "A"
+}
+
+test "a link to a node that does not exist is skipped" {
+    let gone: Option<NodeId> = .Some(NodeId.new(9999))
+    let t = DomTree.new()
+    let parent = el(mut t, "div")
+    let child = el(mut t, "i")
+    let next = el(mut t, "b")
+    t.nodes[parent.index()].last_child = gone
+    t.append_child(parent, child)
+    assert parent_of(t, child) == .Some(parent)
+    t.nodes[child.index()].prev_sibling = gone
+    t.insert_before(child, next)
+    assert parent_of(t, next) == .Some(parent)
+    t.nodes[child.index()].parent = gone
+    t.nodes[child.index()].next_sibling = gone
+    t.detach(child)
+    assert parent_of(t, child) is .None
+}
+
+test "descendants gives up on a cycle one node past the arena" {
+    let t = DomTree.new()
+    let a = el(mut t, "a")
+    t.append_child(t.document(), a)
+    t.nodes[a.index()].first_child = .Some(a)
+    assert t.descendants(t.document()).len() == t.node_slot_count() + 1
+}

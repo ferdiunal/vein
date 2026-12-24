@@ -1,0 +1,91 @@
+/// The program: it reads the command line, fetches the page and prints what was asked for.
+namespace vein
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match try parse_command(std.os.args()) {
+            .Err(e) => { std.sys.Stdio.eprintln("vein: ${e.message}\nTry vein --help"); 2 }
+            .Ok(.Help) => print(USAGE)
+            .Ok(.Version) => print("vein $VERSION\n")
+            .Ok(.Fetch(o)) => {
+                // Behind a proxy, the only name looked up here is the proxy's own, which the user chose.
+                if o.allow_private || ssrf.env_allows_private_network() || o.proxy is .Some(_) {
+                    provide { wire.Services, wire.Resolver.System } { fetch(o) }
+                } else {
+                    provide { wire.Services, Guarded } { fetch(o) }
+                }
+            }
+        }
+    }
+}
+
+priv fn fetch(asked: Options) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let o = asked.clone()
+    if ssrf.env_allows_private_network() { o.allow_private = true }
+    let done = try {
+        let page = visit(o)?
+        let text = render(page, o)?
+        match o.output { .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?, .None => std.sys.Stdio.write_out(text)? }
+        if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
+        if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
+        page.broken is .None
+    } catch {
+        VisitError { message } => { std.sys.Stdio.eprintln("vein: $message"); false }
+        selectors.SelectorError { .. } => { std.sys.Stdio.eprintln("vein: --select has no valid selector"); false }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("vein: cannot read or write a file"); false }
+    }
+    if done { 0 } else { 1 }
+}
+
+/// What to print of a page.
+priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError } {
+    // A browser shows anything else than HTML as it is.
+    if !is_html(page.content_type) { return encoding.decode_non_html(page.body, page.content_type) }
+    let t = html.parse_html(encoding.decode_response(page.body, page.content_type))
+    let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
+    let out: str = ""
+    for id in roots {
+        match o.dump {
+            .Html => out.push(if o.select is .Some(_) { t.outer_html(id) } else { t.inner_html(id) })
+            .Text => out.push(visible_text(t, id))
+            .Links => out.push(links_below(t, id, page.url)?)
+        }
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
+
+/// Whether to parse it. Without a type, it is HTML until something says otherwise.
+priv fn is_html(content_type: Option<str>) -> bool {
+    let .Some(text) = content_type else { return true }
+    let kind = text[..text.find_byte_in(0, text.len(), ';')].trim()
+    kind.is_empty() || kind.eq_ignore_ascii_case("text/html") || kind.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+priv const LINK: str = "a[href], area[href]"
+
+/// The targets of the links in and below `root`, one a line, in the order of the page.
+priv fn links_below(t: dom.DomTree, root: dom.NodeId, address: std.url.Url) -> str fails { selectors.SelectorError } {
+    let base = address.clone()
+    if selectors.query_selector(t, "base[href]")? is .Some(id) {
+        if (try address.resolve(href_of(t, id))) is .Ok(b) { base = b.clone() }
+    }
+    let out: str = ""
+    let targets: Vec<dom.NodeId> = if selectors.matches_selector(t, root, LINK)? { [root] } else { [] }
+    for id in selectors.query_selector_all_from(t, root, LINK)? { targets.push(id) }
+    for id in targets {
+        // What does not parse leads nowhere in a browser either.
+        if (try base.resolve(href_of(t, id))) is .Ok(to) { out.push("${to.text}\n") }
+    }
+    out
+}
+
+priv fn href_of(t: dom.DomTree, id: dom.NodeId) -> str {
+    let .Some(node) = t.node(id) else { return "" }
+    match node.get_attribute("href") { .Some(v) => v.trim(), .None => "" }
+}
+
+priv fn print(text: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) { .Ok(_) => 0, .Err(_) => 1 }
+}

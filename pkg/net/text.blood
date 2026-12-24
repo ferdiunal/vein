@@ -1,0 +1,138 @@
+/// Text helpers the parsers share. Each walks its input once, because a server picks the length.
+namespace net
+
+/// `s` without the Unicode white space around it. The trim in `std` stops at ASCII.
+priv fn trim_space(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let first = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(first.c) { break }
+        from += first.len
+    }
+    let to = s.len()
+    while to > from {
+        let start = s.floor_char_boundary(to - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    s[from..to]
+}
+
+/// `s` without the spaces and tabs around it, the only white space cookies know. A no-break space is
+/// part of the text.
+priv fn trim_blank(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() && (s.byte(from) == ' ' || s.byte(from) == '\t') { from += 1 }
+    let to = s.len()
+    while to > from && (s.byte(to - 1) == ' ' || s.byte(to - 1) == '\t') { to -= 1 }
+    s[from..to]
+}
+
+/// Whether `s` has a control character other than a tab. No part of a cookie may hold one.
+priv fn has_control(s: [u8]) -> bool {
+    for b in s { if b < ' ' && b != '\t' || b == 0x7f { return true } }
+    false
+}
+
+/// The text before and after the first `sep`. Without one, all of it goes last or first, and the other
+/// half is empty.
+priv fn split_or(s: str, sep: u8, last: bool) -> (view str, view str) requires sep < 128 {
+    let at = s.find_byte_in(0, s.len(), sep)
+    if at < s.len() { (s[..at], s[at + 1..]) } else if last { (s[..0], s[0..]) } else { (s[0..], s[at..]) }
+}
+
+/// The text before and after the first `sep`, or `.None` without one.
+priv fn split_at_first(s: str, sep: u8) -> Option<(view str, view str)> requires sep < 128 {
+    let at = s.find_byte_in(0, s.len(), sep)
+    if at == s.len() { .None } else { .Some((s[..at], s[at + 1..])) }
+}
+
+/// `s` in lowercase, by Unicode's full rules. `std` maps one character to one, which differs for two of
+/// them:
+///
+/// - `İ` becomes `i` and a combining dot, so it never passes for a plain `i`.
+/// - `Σ` becomes `ς` at the end of a word and `σ` elsewhere.
+priv fn to_lowercase(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        if next.c == 0x130 { out.push("i\u{307}") }
+        else if next.c == 0x3a3 { out.push(if ends_word(s, at, at + next.len) { "ς" } else { "σ" }) }
+        else { out.push_char(std.text.lower_char(next.c)) }
+        at += next.len
+    }
+    out
+}
+
+/// Whether the letter at `from..to` ends a word: a letter with case comes before it and none after it.
+/// Characters that belong to words without being letters, such as `'`, `.` and accents, are skipped.
+priv fn ends_word(s: str, from: u64, to: u64) -> bool {
+    let has_letter_before = false
+    let at = from
+    while at > 0 {
+        at = s.floor_char_boundary(at - 1)
+        let c = std.text.decode_char(s, at).c
+        if is_in_set(CASE_IGNORABLE, c) { continue }
+        has_letter_before = is_in_set(CASED, c)
+        break
+    }
+    if !has_letter_before { return false }
+    at = to
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        if !is_in_set(CASE_IGNORABLE, next.c) { return !is_in_set(CASED, next.c) }
+        at += next.len
+    }
+    true
+}
+
+/// `s` in double quotes, with every character escaped that does not print.
+priv fn quote_debug(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '\0' { out.push("\\0") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '"' { out.push("\\\"") }
+        else if is_in_set(ESCAPED, c) { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+        else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Whether `c` is in a set of `unicode_data.blood`: an odd number of its edges lies at or before `c`.
+priv fn is_in_set(edges: [u32], c: u32) -> bool {
+    let from: u64 = 0
+    let to = edges.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if edges[mid] <= c { from = mid + 1 } else { to = mid }
+    }
+    from % 2 == 1
+}
+
+/// Looks `name` up in `table`, which has one name a line, sorted by bytes. A name ends at the first
+/// byte that is not above a space, or with the table. Returns the offset of that end.
+priv fn find_name(table: [u8], name: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    let to = table.len()
+    while from < to {
+        let start = from + (to - from) / 2
+        while start > from && table[start - 1] != '\n' { start -= 1 }
+        let end = start
+        while end < table.len() && table[end] > ' ' { end += 1 }
+        match std.bytes.cmp(table[start..end], name) {
+            .Equal => return .Some(end)
+            .Greater => { to = start }
+            .Less => {
+                while end < table.len() && table[end] != '\n' { end += 1 }
+                from = end + 1
+            }
+        }
+    }
+    .None
+}

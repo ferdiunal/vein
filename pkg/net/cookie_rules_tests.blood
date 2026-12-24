@@ -1,0 +1,262 @@
+/// The rules on which Chrome and Firefox agree, or RFC 6265bis where they do not, one test each. Every
+/// test has the nearest case that must not change.
+namespace net
+
+/// The cookies a fresh jar has after a response from `address` sets each of `texts`, as a request to the
+/// same address sends them.
+priv fn header_after(address: str, texts: Vec<str>) -> str needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let jar = CookieJar.new()?
+    let url = std.url.parse(address)?
+    for text in texts { jar.set_cookie(text, url) }
+    jar.get_cookie_header(url)
+}
+
+/// The one cookie that `text` gives a response from `address`, or `.None`.
+priv fn stored(address: str, text: str) -> Option<CookieInfo> needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let jar = CookieJar.new()?
+    jar.set_cookie(text, std.url.parse(address)?)
+    jar.get_all_cookies().get_cloned(0)
+}
+
+/// The one cookie that importing `cookie` stores, after a trip through a file, or `.None`.
+priv fn imported(cookie: CookieInfo) -> Option<CookieInfo>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let jar = CookieJar.new()?
+    jar.set_cookies_from_cdp([cookie.clone()])
+    let before = jar.get_all_cookies().get_cloned(0)
+    let (loaded, _) = reload(jar, "/cookies.json")?
+    let after = loaded.get_all_cookies().get_cloned(0)
+    // Nothing is in the jar that a reload loses.
+    assert before == after
+    after
+}
+
+bundle ImportWorld = { NewYear2026, std.sys.Random.Fixed, std.sys.MemFs }
+
+test "a cookie date has its parts in any order and in any of the old forms" {
+    let first: Option<u64> = .Some(784_111_777)
+    // The three forms of RFC 9110 5.6.7.
+    check_date("Sun, 06 Nov 1994 08:49:37 GMT", first)
+    check_date("Sunday, 06-Nov-94 08:49:37 GMT", first)
+    check_date("Sun Nov  6 08:49:37 1994", first)
+    // Any order, no weekday, other delimiters, extra words and another time zone.
+    check_date("1994 08:49:37 6 nov", first)
+    check_date("\"6/November/94\"[8:49:37]", first)
+    check_date("sun,06;nov@1994 08:49:37.123+0200 PST", first)
+    check_date("6th Nov 1994AD 8:49:37pm", first)
+    // Of two tokens that fit, the first one counts.
+    check_date("6 7 Nov Dec 1994 1995 08:49:37", first)
+}
+
+test "a year with two digits lies between 1970 and 2069" {
+    check_date("Thu, 01-Jan-70 00:00:01 GMT", .Some(1))
+    check_date("Fri, 31-Dec-99 23:59:59 GMT", .Some(946_684_799))
+    check_date("Sat, 01-Jan-00 00:00:00 GMT", .Some(946_684_800))
+    check_date("Tue, 01-Jan-69 00:00:00 GMT", .Some(3_124_224_000))
+    // With three or five digits it is no year.
+    check_date("Thu, 01-Jan-126 00:00:00 GMT", .None)
+    check_date("Thu, 01-Jan-02026 00:00:00 GMT", .None)
+}
+
+test "a cookie date has a day that exists" {
+    check_date("Tue, 29 Feb 2028 00:00:00 GMT", .Some(1_835_395_200))
+    check_date("Mon, 31 Dec 2029 00:00:00 GMT", .Some(1_893_369_600))
+    for text in [
+        "Mon, 29 Feb 2027 00:00:00 GMT", "Mon, 29 Feb 2100 00:00:00 GMT", "Sat, 31 Apr 2027 00:00:00 GMT", "Sat, 0 Jan 2027 00:00:00 GMT"
+        "Fri, 1 Jan 2027 00:00 GMT", "Fri, 1 Jan 2027 00:00:000 GMT", "2027-01-01T00:00:00Z", "Sat, 1 Jan 1600 00:00:00 GMT"
+    ] {
+        check_date(text, .None)
+    }
+}
+
+test "no cookie lives longer than 400 days" {
+    provide { ImportWorld } {
+        let limit: i64 = 400 * 86400
+        let now = TEST_NOW.to_i64()
+        for lifetime in ["34560001", "9223372036854775807", "18446744073709551616", "99999999999999999999999"] {
+            let .Some(cookie) = stored("https://a.test/", "a=1; Max-Age=$lifetime")? else { fail std.NotFound {} }
+            std.test.assert_eq(lifetime, cookie.expires, Option<i64>.Some(now + limit))
+        }
+        let .Some(dated) = stored("https://a.test/", "a=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT")? else { fail std.NotFound {} }
+        assert dated.expires == Option<i64>.Some(now + limit)
+        for at in [now + limit + 1, 253_402_300_799, std.i64.MAX] {
+            let .Some(cookie) = imported(CookieInfo { expires: .Some(at), ..cdp("a", "1", "a.test", "/") })? else { fail std.NotFound {} }
+            std.test.assert_eq("imported until $at", cookie.expires, Option<i64>.Some(now + limit))
+        }
+        // Up to the limit, the time stays as it is.
+        let .Some(shorter) = stored("https://a.test/", "a=1; Max-Age=34559999")? else { fail std.NotFound {} }
+        assert shorter.expires == Option<i64>.Some(now + limit - 1)
+        let .Some(kept) = imported(CookieInfo { expires: .Some(now + 5), ..cdp("a", "1", "a.test", "/") })? else { fail std.NotFound {} }
+        assert kept.expires == Option<i64>.Some(now + 5)
+        for lifetime in ["-99999999999999999999999", "0", "-0"] { assert stored("https://a.test/", "a=1; Max-Age=$lifetime")? is .None }
+        for lifetime in ["60x", "\"60\"", "6 0", "--6"] {
+            let .Some(session) = stored("https://a.test/", "a=1; Max-Age=$lifetime")? else { fail std.NotFound {} }
+            assert session.expires is .None
+        }
+    }
+}
+
+test "a path without a slash in front means the default path" {
+    provide { ImportWorld } {
+        for attribute in ["Path=foo", "Path=", "Path", "Path=/x; Path=foo", "Path=\u{a0}/", "Path=\"/\""] {
+            let .Some(cookie) = stored("https://a.test/dir/page", "a=1; $attribute")? else { fail std.NotFound {} }
+            std.test.assert_eq_str(attribute, cookie.path, "/dir")
+        }
+        assert header_after("https://a.test/dir/page", ["a=1; Path=foo"])? == "a=1"
+        let .Some(cookie) = stored("https://a.test/dir/page", "a=1; Path=foo; Path=/x")? else { fail std.NotFound {} }
+        assert cookie.path == "/x"
+        // An import has no request to take a default from.
+        assert imported(cdp("a", "1", "a.test", "foo"))? is .None
+        let .Some(root) = imported(cdp("a", "1", "a.test", ""))? else { fail std.NotFound {} }
+        assert root.path == "/"
+    }
+}
+
+test "a control character refuses a cookie from every source" {
+    provide { ImportWorld } {
+        let url = std.url.parse("https://a.test/")?
+        for code in 0..128u32 {
+            if code >= 32 && code != 127 || code == 9 { continue }
+            let c = std.text.from_scalar(code)
+            let jar = CookieJar.new()?
+            for text in ["a${c}b=1", "a=1${c}2", "a=1; Path=/$c", "a=1; x=$c", "a=1$c"] {
+                jar.set_cookie(text, url)
+                jar.set_cookie_from_js(text, url)
+            }
+            jar.set_cookies_from_cdp([cdp("a$c", "1", "a.test", "/"), cdp("a", "1$c", "a.test", "/"), cdp("a", "1", "a.test$c", "/"), cdp("a", "1", "a.test", "/$c")])
+            std.test.assert_eq("control character $code", jar.get_all_cookies().len(), 0)
+        }
+        // A tab may stand in a value, and so may anything above ASCII.
+        let jar = CookieJar.new()?
+        jar.set_cookie("a=1\t2", url)
+        jar.set_cookie_from_js("b=\u{80}é", url)
+        jar.set_cookies_from_cdp([cdp("c", "3\t4", "a.test", "/")])
+        assert jar.get_cookie_header(url) == "a=1\t2; b=\u{80}é; c=3\t4"
+    }
+}
+
+test "a public suffix with a dot at its end is still one" {
+    provide { JarWorld } {
+        for domain in ["com.", ".com."] { std.test.assert_msg(stored("https://www.example.com./", "a=1; Domain=$domain")? is .None, domain) }
+        assert stored("https://a.example.co.uk./", "a=1; Domain=co.uk.")? is .None
+        let jar = CookieJar.new()?
+        jar.set_cookie("a=1; Domain=example.com.", std.url.parse("https://www.example.com./")?)
+        assert jar.get_cookie_header(std.url.parse("https://other.example.com./")?) == "a=1"
+        assert jar.get_cookie_header(std.url.parse("https://other.example.com/")?) == ""
+        // The host may still name itself.
+        assert header_after("https://github.io./", ["a=1; Domain=github.io."])? == "a=1"
+    }
+}
+
+test "the name above a star rule is a public suffix" {
+    provide { JarWorld } {
+        assert stored("https://a.kawasaki.jp/", "a=1; Domain=kawasaki.jp")? is .None
+        assert stored("https://b.a.ex.futurecms.at/", "a=1; Domain=ex.futurecms.at")? is .None
+        assert stored("https://x.city.kawasaki.jp/", "a=1; Domain=city.kawasaki.jp")? is .Some(_)
+        assert !same_site(std.url.parse("https://a.kawasaki.jp/")?, std.url.parse("https://b.kawasaki.jp/")?)
+    }
+}
+
+test "SameSite=None from DevTools needs Secure in any spelling" {
+    provide { ImportWorld } {
+        for same_site in ["None", "none", " NONE "] {
+            let cookie = CookieInfo { same_site: same_site.clone(), ..cdp("a", "1", "a.test", "/") }
+            std.test.assert_msg(imported(cookie)? is .None, same_site)
+            let .Some(kept) = imported(CookieInfo { secure: true, ..cookie })? else { fail std.NotFound {} }
+            assert kept.same_site == "None"
+        }
+        let .Some(lax) = imported(CookieInfo { same_site: "lax", ..cdp("a", "1", "a.test", "/") })? else { fail std.NotFound {} }
+        assert lax.same_site == "Lax"
+    }
+}
+
+test "an import cannot hold what no header can carry" {
+    provide { ImportWorld } {
+        for cookie in [cdp("a", "1; b=2", "a.test", "/"), cdp("a;b", "1", "a.test", "/"), cdp("a=b", "1", "a.test", "/"), cdp("a", "1", "a.test", "/;x"), cdp("a", "1", "..a.test", "/"), cdp("", "", "a.test", "/")] {
+            std.test.assert_msg(imported(cookie)? is .None, "$cookie")
+        }
+        assert imported(cdp("a", "b=2, \"c\"", ".a.test", "/"))? is .Some(_)
+    }
+}
+
+test "addresses and names nobody registered are sites of their own" {
+    let cases: Vec<(str, str, bool)> = [
+        ("http://192.168.1.10/", "http://10.0.1.10/", false)
+        ("http://1.2.3.4/", "http://5.2.3.4/", false)
+        ("http://1.2.3.4/", "http://1.2.3.4:8080/x", true)
+        ("http://0x01020304/", "http://1.2.3.4/", true)
+        ("http://[2001:db8::1]/", "http://[2001:db8::2]/", false)
+        ("http://[2001:db8::1]/", "http://[2001:DB8:0::1]:81/", true)
+        ("http://localhost./", "http://localhost/", false)
+        ("https://example.com./", "https://example.com/", false)
+        ("https://example.com./", "https://www.example.com./", true)
+        ("https://github.io/", "https://a.github.io/", false)
+        ("https://github.io/", "https://github.io:81/", true)
+    ]
+    for (source, target, want) in cases {
+        std.test.assert_eq("$source and $target", same_site(std.url.parse(source)?, std.url.parse(target)?), want)
+    }
+    assert registrable_domain("10.0.1.10") is .None
+}
+
+test "a flag counts whatever value it has" {
+    provide { JarWorld } {
+        for text in ["a=1; Secure=1; HttpOnly=0", "a=1; secure=; httponly=false", "a=1; Secure; HttpOnly"] {
+            let .Some(cookie) = stored("https://a.test/", text)? else { fail std.NotFound {} }
+            std.test.assert_msg(cookie.secure && cookie.http_only, text)
+        }
+        assert stored("http://a.test/", "a=1; Secure=0")? is .None
+        let .Some(plain) = stored("https://a.test/", "a=1; Secures; x=Secure")? else { fail std.NotFound {} }
+        assert !plain.secure
+    }
+}
+
+test "a script cannot set an HttpOnly cookie" {
+    provide { JarWorld } {
+        let jar = CookieJar.new()?
+        let url = std.url.parse("https://a.test/")?
+        jar.set_cookie_from_js("a=1; HttpOnly", url)
+        assert jar.count == 0
+        jar.set_cookie_from_js("a=1", url)
+        assert jar.get_js_visible_cookies(url) == "a=1"
+    }
+}
+
+test "a Domain attribute loses one dot, and an empty one counts as missing" {
+    provide { JarWorld } {
+        for domain in ["", " "] {
+            let .Some(cookie) = stored("https://www.a.test/", "a=1; Domain=$domain")? else { fail std.NotFound {} }
+            assert cookie.domain == "www.a.test"
+        }
+        for domain in [".", "..a.test", ". a.test", "a.test.", "\u{a0}a.test"] {
+            std.test.assert_msg(stored("https://www.a.test/", "a=1; Domain=$domain")? is .None, domain)
+        }
+        let .Some(cookie) = stored("https://www.a.test/", "a=1; Domain=.A.test")? else { fail std.NotFound {} }
+        assert cookie.domain == "a.test"
+    }
+}
+
+test "a cookie without an equals sign is all value" {
+    provide { ImportWorld } {
+        let address: str = "https://a.test/"
+        assert header_after(address, ["testcookie"])? == "testcookie"
+        assert header_after(address, ["foo", "=bar; Path=/", "foo="])? == "bar; foo="
+        for text in ["", "=", " ; Path=/", "__Host-a", "=__secure-a=1"] { std.test.assert_eq_str(text, header_after(address, [text.clone()])?, "") }
+        let .Some(cookie) = imported(cdp("", "foo", "a.test", "/"))? else { fail std.NotFound {} }
+        assert cookie.value == "foo"
+        assert header_after(address, ["a=__Host-b"])? == "a=__Host-b"
+    }
+}
+
+test "an attribute that is too long is ignored, whichever it is" {
+    provide { JarWorld } {
+        let long = std.text.repeat("0", 1025)
+        let .Some(cookie) = stored("https://a.test/", "a=1; Max-Age=5; Max-Age=${long}9; Secure=$long")? else { fail std.NotFound {} }
+        assert cookie.expires == Option<i64>.Some(TEST_NOW.to_i64() + 5)
+        assert !cookie.secure
+        let .Some(limit) = stored("https://a.test/", "a=1; Max-Age=${std.text.repeat("0", 1023)}9")? else { fail std.NotFound {} }
+        assert limit.expires == Option<i64>.Some(TEST_NOW.to_i64() + 9)
+    }
+}

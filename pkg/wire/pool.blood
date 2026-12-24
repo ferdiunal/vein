@@ -1,0 +1,141 @@
+/// Unused connections, and opening new ones.
+namespace wire
+
+/// The newest unused connection for `key` that is still open. The newest is the least likely to have been
+/// closed by the server meanwhile.
+priv fn take_idle(c: Client, key: str) -> Option<Conn> needs { Services } {
+    let limit = c.setup.with { s => s.pool_idle }
+    loop {
+        let newest: Option<Idle> = c.pool.with_mutex { mut idle =>
+            let best: Option<u64> = .None
+            for i in 0..idle.len_linear() {
+                let one = idle.view_linear()[i]
+                if one.key != key { continue }
+                if best is .Some(b) && idle.view_linear()[b].since >= one.since { continue }
+                best = .Some(i)
+            }
+            match best { .Some(i) => (move try idle.swap_remove(i)).ok(), .None => .None }
+        }
+        let .Some(Idle { conn, since, .. }) = move newest else { return .None }
+        if is_quiet(mut conn) && std.sys.Clock.now() < since + limit { return .Some(conn) }
+        close_conn(move conn)
+    }
+}
+
+/// Whether the server neither closed the connection nor spoke on it. What it says unasked is a goodbye, or
+/// worse, an answer to a question that was never put. Only TLS has things to say of its own.
+priv fn is_quiet(mut c: Conn) -> bool needs { Services } {
+    for _ in 0..DRAIN_STEPS {
+        match try pull(mut c) {
+            .Ok(.Busy) => {}
+            .Ok(.Blocked) => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Keeps a connection for the next request, and closes those that waited too long.
+priv fn put_back(c: Client, key: str, move conn: Conn) needs { Services } {
+    let limit = c.setup.with { s => s.pool_idle }
+    if limit == 0 { return close_conn(move conn) }
+    let old: Vec<Idle> = Vec.new_linear()
+    c.pool.with_mutex { mut idle =>
+        // Read under the lock. Otherwise another task could put back a connection from after `now` first.
+        let now = std.sys.Clock.now()
+        let i: u64 = 0
+        let oldest: u64 = 0
+        while i < idle.len_linear() {
+            let since = idle.view_linear()[i].since
+            if now < since + limit {
+                if since < idle.view_linear()[oldest].since { oldest = i }
+                i += 1
+                continue
+            }
+            let .Ok(one) = move try idle.swap_remove(i) else { break }
+            old.push_linear(move one)
+        }
+        if idle.len_linear() >= MAX_IDLE {
+            match move try idle.swap_remove(oldest) { .Ok(one) => old.push_linear(move one), .Err(_) => {} }
+        }
+        idle.push_linear(Idle { key: key.clone(), conn, since: now })
+    }
+    close_idle(move old)
+}
+
+priv fn close_idle(move idle: Vec<Idle>) needs { std.sys.Net, Native } {
+    idle.drain_with { move one =>
+        let Idle { conn, .. } = one
+        close_conn(move conn)
+    }
+}
+
+/// Opens a connection that reaches the server of `url`, through the proxy if there is one, and with TLS if
+/// the URL asks for it.
+priv fn connect(c: Client, url: std.url.Url, proxy: Option<Proxy>, mut w: Waiter) -> Conn needs { Services, Resolver } fails { Error } {
+    let (tls, keepalive, no_roots) = c.setup.with { s => (s.tls, s.keepalive, s.no_roots.clone()) }
+    let host = bare_host(url.host)
+    let conn = match proxy {
+        .Some(p) => connect_through(p, url, tls, keepalive, mut w)?
+        .None => new_conn(dial(resolve(host, mut w)?, port_of(url), keepalive, mut w)?)
+    }
+    if url.scheme != "https" { return conn }
+    match try start_tls(mut conn, tls, host, ALPN, mut w) {
+        .Ok(_) => conn
+        .Err(e) => {
+            close_conn(move conn)
+            if e.kind is .Tls && no_roots is .Some(why) {
+                fail error(.Tls, "${e.message} (the system's certificates could not be read: $why)")
+            }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn connect_through(p: Proxy, url: std.url.Url, tls: u64, keepalive: Option<std.time.Duration>, mut w: Waiter) -> Conn needs { Services, Resolver } fails { Error } {
+    let host = bare_host(url.host)
+    let by_name = p.scheme is .Socks4a | .Socks5h
+    // Looked up first, so that a refused name never causes a connection.
+    let targets: Vec<Target> = []
+    if p.scheme is .Http | .Https {
+        targets.push(.Name { host })
+    } else if by_name {
+        let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+        targets.push(match address { .Some(ip) => .Address { ip }, .None => .Name { host } })
+    } else {
+        for ip in interleave(resolve(host, mut w)?) {
+            if p.scheme is .Socks5 || ip.family() is .V4 { targets.push(.Address { ip }) }
+        }
+        if targets.is_empty() { fail error(.Name, "a SOCKS4 proxy needs an IPv4 address, and the host has none") }
+    }
+    let addresses = resolve(p.host, mut w)?
+    let problem: Option<Error> = .None
+    for target in targets {
+        let conn = new_conn(dial(addresses, p.port, keepalive, mut w)?)
+        match try agree_with(p, target, url, tls, mut conn, mut w) {
+            .Ok(_) => return conn
+            .Err(e) => {
+                unwatch_sockets(mut w)
+                close_conn(move conn)
+                if !(e.kind is .Proxy) { fail e.clone() }
+                if problem is .None { problem = .Some(e.clone()) }
+            }
+        }
+    }
+    fail problem ?? error(.Proxy, "the proxy found no way to the server")
+}
+
+/// Brings a new connection to a proxy to the point where the server can be spoken to.
+priv fn agree_with(p: Proxy, target: Target, url: std.url.Url, tls: u64, mut conn: Conn, mut w: Waiter) needs { Services } fails { Error } {
+    let port = port_of(url)
+    match p.scheme {
+        .Http | .Https => {
+            if p.scheme is .Https && (try start_tls(mut conn, tls, p.host, ALPN, mut w)) is .Err(e) {
+                fail while_doing("the https proxy", e)
+            }
+            if url.scheme == "https" { open_tunnel(mut conn, "${url.host}:$port", p.login, mut w)? }
+        }
+        .Socks4 | .Socks4a => open_socks4(mut conn, target, port, p.login, mut w)?
+        .Socks5 | .Socks5h => open_socks5(mut conn, target, port, p.login, mut w)?
+    }
+}

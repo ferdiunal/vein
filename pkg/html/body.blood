@@ -1,0 +1,297 @@
+/// The rules for tags in the body.
+namespace html
+
+priv fn insert(mut b: Builder, mut tag: Tag) -> Outcome {
+    let _ = insert_html(mut b, mut tag, true)
+    DONE
+}
+
+/// Inserts an element that never has content.
+priv fn insert_void(mut b: Builder, mut tag: Tag) -> Outcome {
+    let _ = insert_html(mut b, mut tag, false)
+    DONE
+}
+
+priv fn start_tag_in_body(mut b: Builder, mut tag: Tag) -> Outcome {
+    match tag.key {
+        T_HTML => {
+            if !is_open_anywhere(b, T_TEMPLATE) {
+                let root = b.open[0].node
+                add_missing_attributes(mut b.tree, root, tag.attrs, mut b.root_attributes)
+            }
+            DONE
+        }
+        T_BASE | T_BASEFONT | T_BGSOUND | T_LINK | T_META | T_NOFRAMES | T_SCRIPT | T_STYLE | T_TEMPLATE | T_TITLE =>
+            tag_in_head(mut b, mut tag)
+        T_BODY => {
+            if second_is_body(b) && !is_open_anywhere(b, T_TEMPLATE) {
+                b.frameset_ok = false
+                let body = b.open[1].node
+                add_missing_attributes(mut b.tree, body, tag.attrs, mut b.body_attributes)
+            }
+            DONE
+        }
+        T_FRAMESET => {
+            if !b.frameset_ok || !second_is_body(b) { return DONE }
+            b.tree.detach(b.open[1].node)
+            truncate_open(mut b, 1)
+            b.mode = .InFrameset
+            insert(mut b, mut tag)
+        }
+        T_ADDRESS | T_ARTICLE | T_ASIDE | T_BLOCKQUOTE | T_CENTER | T_DETAILS | T_DIALOG | T_DIR | T_DIV | T_DL
+            | T_FIELDSET | T_FIGCAPTION | T_FIGURE | T_FOOTER | T_HEADER | T_HGROUP | T_MAIN | T_MENU | T_NAV
+            | T_OL | T_P | T_SEARCH | T_SECTION | T_SUMMARY | T_UL => {
+            close_paragraph_in_button_scope(mut b)
+            insert(mut b, mut tag)
+        }
+        T_H1 | T_H2 | T_H3 | T_H4 | T_H5 | T_H6 => {
+            close_paragraph_in_button_scope(mut b)
+            if current_in(b, HEADING) { pop_open(mut b) }
+            insert(mut b, mut tag)
+        }
+        T_PRE | T_LISTING => {
+            close_paragraph_in_button_scope(mut b)
+            b.skip_newline = true
+            b.frameset_ok = false
+            insert(mut b, mut tag)
+        }
+        T_FORM => {
+            let in_template = is_open_anywhere(b, T_TEMPLATE)
+            if b.form is .Some(_) && !in_template { return DONE }
+            close_paragraph_in_button_scope(mut b)
+            let form = insert_html(mut b, mut tag, true)
+            if !in_template { b.form = .Some(form) }
+            DONE
+        }
+        T_LI | T_DD | T_DT => {
+            b.frameset_ok = false
+            close_list_item(mut b, tag.key)
+            close_paragraph_in_button_scope(mut b)
+            insert(mut b, mut tag)
+        }
+        T_PLAINTEXT => {
+            close_paragraph_in_button_scope(mut b)
+            let _ = insert_html(mut b, mut tag, true)
+            .Done(.Plaintext)
+        }
+        T_BUTTON => {
+            if in_scope(b, SCOPE, T_BUTTON) {
+                generate_implied_end_tags(mut b, IMPLIED_END)
+                close_named(mut b, T_BUTTON)
+            }
+            reconstruct_formatting(mut b)
+            b.frameset_ok = false
+            insert(mut b, mut tag)
+        }
+        T_A => {
+            close_open_link(mut b)
+            reconstruct_formatting(mut b)
+            insert_formatting_element(mut b, mut tag)
+            DONE
+        }
+        T_B | T_BIG | T_CODE | T_EM | T_FONT | T_I | T_S | T_SMALL | T_STRIKE | T_STRONG | T_TT | T_U => {
+            reconstruct_formatting(mut b)
+            insert_formatting_element(mut b, mut tag)
+            DONE
+        }
+        T_NOBR => {
+            reconstruct_formatting(mut b)
+            if in_scope(b, SCOPE, T_NOBR) {
+                adoption_agency(mut b, T_NOBR)
+                reconstruct_formatting(mut b)
+            }
+            insert_formatting_element(mut b, mut tag)
+            DONE
+        }
+        T_APPLET | T_MARQUEE | T_OBJECT => {
+            reconstruct_formatting(mut b)
+            let _ = insert_html(mut b, mut tag, true)
+            push_marker(mut b)
+            b.frameset_ok = false
+            DONE
+        }
+        T_TABLE => {
+            if !b.in_quirks_mode { close_paragraph_in_button_scope(mut b) }
+            b.frameset_ok = false
+            b.mode = .InTable
+            insert(mut b, mut tag)
+        }
+        T_AREA | T_BR | T_EMBED | T_IMG | T_KEYGEN | T_WBR => {
+            reconstruct_formatting(mut b)
+            b.frameset_ok = false
+            insert_void(mut b, mut tag)
+        }
+        T_INPUT => {
+            if in_scope(b, SCOPE, T_SELECT) { close_named(mut b, T_SELECT) }
+            reconstruct_formatting(mut b)
+            if !is_hidden_input(tag) { b.frameset_ok = false }
+            insert_void(mut b, mut tag)
+        }
+        T_PARAM | T_SOURCE | T_TRACK => insert_void(mut b, mut tag)
+        T_HR => {
+            close_paragraph_in_button_scope(mut b)
+            if in_scope(b, SCOPE, T_SELECT) { generate_implied_end_tags(mut b, IMPLIED_END) }
+            b.frameset_ok = false
+            insert_void(mut b, mut tag)
+        }
+        T_IMAGE => {
+            // "Don't ask", says the standard.
+            tag.key = T_IMG
+            tag.name = "img"
+            start_tag_in_body(mut b, mut tag)
+        }
+        T_TEXTAREA => {
+            b.skip_newline = true
+            b.frameset_ok = false
+            insert_with_text(mut b, mut tag, .Rcdata)
+        }
+        T_XMP => {
+            close_paragraph_in_button_scope(mut b)
+            reconstruct_formatting(mut b)
+            b.frameset_ok = false
+            insert_with_text(mut b, mut tag, .Rawtext)
+        }
+        T_IFRAME => {
+            b.frameset_ok = false
+            insert_with_text(mut b, mut tag, .Rawtext)
+        }
+        T_NOEMBED => insert_with_text(mut b, mut tag, .Rawtext)
+        T_SELECT => {
+            if b.context is .Some(context) && context.slot == html_slot(T_SELECT) { return DONE }
+            if in_scope(b, SCOPE, T_SELECT) {
+                close_named(mut b, T_SELECT)
+                return DONE
+            }
+            reconstruct_formatting(mut b)
+            b.frameset_ok = false
+            insert(mut b, mut tag)
+        }
+        T_OPTION | T_OPTGROUP => {
+            if in_scope(b, SCOPE, T_SELECT) {
+                if tag.key == T_OPTION {
+                    generate_implied_end_tags_except(mut b, T_OPTGROUP)
+                } else {
+                    generate_implied_end_tags(mut b, IMPLIED_END)
+                }
+            } else if current_is(b, T_OPTION) {
+                pop_open(mut b)
+            }
+            reconstruct_formatting(mut b)
+            insert(mut b, mut tag)
+        }
+        T_RB | T_RTC => {
+            if in_scope(b, SCOPE, T_RUBY) { generate_implied_end_tags(mut b, IMPLIED_END) }
+            insert(mut b, mut tag)
+        }
+        T_RP | T_RT => {
+            if in_scope(b, SCOPE, T_RUBY) { generate_implied_end_tags_except(mut b, T_RTC) }
+            insert(mut b, mut tag)
+        }
+        T_MATH => {
+            reconstruct_formatting(mut b)
+            insert_foreign(mut b, mut tag, .MathMl)
+        }
+        T_SVG => {
+            reconstruct_formatting(mut b)
+            insert_foreign(mut b, mut tag, .Svg)
+        }
+        T_CAPTION | T_COL | T_COLGROUP | T_FRAME | T_HEAD | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => DONE
+        T_NOSCRIPT if b.scripting => insert_with_text(mut b, mut tag, .Rawtext)
+        _ => {
+            reconstruct_formatting(mut b)
+            insert(mut b, mut tag)
+        }
+    }
+}
+
+priv fn end_tag_in_body(mut b: Builder, mut tag: Tag) -> Outcome {
+    match tag.key {
+        T_TEMPLATE => return tag_in_head(mut b, mut tag)
+        T_BODY => if in_scope(b, SCOPE, T_BODY) { b.mode = .AfterBody }
+        T_HTML => if in_scope(b, SCOPE, T_BODY) { return again_in(mut b, .AfterBody) }
+        T_ADDRESS | T_ARTICLE | T_ASIDE | T_BLOCKQUOTE | T_BUTTON | T_CENTER | T_DETAILS | T_DIALOG | T_DIR
+            | T_DIV | T_DL | T_FIELDSET | T_FIGCAPTION | T_FIGURE | T_FOOTER | T_HEADER | T_HGROUP | T_LISTING
+            | T_MAIN | T_MENU | T_NAV | T_OL | T_PRE | T_SEARCH | T_SECTION | T_SELECT | T_SUMMARY | T_UL => {
+            if in_scope(b, SCOPE, tag.key) {
+                generate_implied_end_tags(mut b, IMPLIED_END)
+                close_named(mut b, tag.key)
+            }
+        }
+        T_FORM => close_form(mut b)
+        T_P => {
+            if !in_scope(b, BUTTON_SCOPE, T_P) { let _ = insert_implied(mut b, T_P) }
+            close_paragraph(mut b)
+        }
+        T_LI | T_DD | T_DT => {
+            if in_scope(b, if tag.key == T_LI { LIST_SCOPE } else { SCOPE }, tag.key) {
+                generate_implied_end_tags_except(mut b, tag.key)
+                close_named(mut b, tag.key)
+            }
+        }
+        T_H1 | T_H2 | T_H3 | T_H4 | T_H5 | T_H6 => {
+            if any_in_scope(b, SCOPE, [T_H1, T_H2, T_H3, T_H4, T_H5, T_H6]) {
+                generate_implied_end_tags(mut b, IMPLIED_END)
+                close_nearest_in(mut b, HEADING)
+            }
+        }
+        T_A | T_B | T_BIG | T_CODE | T_EM | T_FONT | T_I | T_NOBR | T_S | T_SMALL | T_STRIKE | T_STRONG | T_TT
+            | T_U => adoption_agency(mut b, tag.key)
+        T_APPLET | T_MARQUEE | T_OBJECT => {
+            if in_scope(b, SCOPE, tag.key) {
+                generate_implied_end_tags(mut b, IMPLIED_END)
+                close_named(mut b, tag.key)
+                clear_formatting_to_marker(mut b)
+            }
+        }
+        T_BR => {
+            // `</br>` is read as `<br>`, without its attributes.
+            let br = Tag { name: "br", key: T_BR }
+            return start_tag_in_body(mut b, mut br)
+        }
+        _ => close_any(mut b, tag.key)
+    }
+    DONE
+}
+
+/// Whether the element below the root is the body. It is missing in a frameset and in a fragment.
+priv fn second_is_body(b: Builder) -> bool { b.open.len() > 1 && b.open[1].slot == html_slot(T_BODY) }
+
+/// Closes the list item a new `<li>`, `<dd>` or `<dt>` would otherwise be inside of. A list between
+/// them, or any other special element, keeps the old item open.
+priv fn close_list_item(mut b: Builder, key: u32) {
+    let item = if key == T_LI { T_LI }
+        else if last_open_named(b, T_DD) > last_open_named(b, T_DT) { T_DD }
+        else { T_DT }
+    if !is_within(b, LIST_BARRIER, last_open_named(b, item)) { return }
+    generate_implied_end_tags_except(mut b, item)
+    close_named(mut b, item)
+}
+
+/// Closes an `<a>` that is still open when another starts: links do not nest.
+priv fn close_open_link(mut b: Builder) {
+    let .Some(at) = last_formatting_named(b, T_A) else { return }
+    let link = b.formatting[at].node
+    adoption_agency(mut b, T_A)
+    if position_formatting(b, link) is .Some(left) { remove_formatting(mut b, left) }
+    remove_open(mut b, link, html_slot(T_A))
+}
+
+priv fn close_form(mut b: Builder) {
+    if is_open_anywhere(b, T_TEMPLATE) {
+        if !in_scope(b, SCOPE, T_FORM) { return }
+        generate_implied_end_tags(mut b, IMPLIED_END)
+        close_named(mut b, T_FORM)
+        return
+    }
+    let .Some(form) = b.form else { return }
+    b.form = .None
+    let .Some(at) = position_open(b, form, html_slot(T_FORM)) else { return }
+    if !is_within(b, SCOPE, at.to_u32() + 1) { return }
+    generate_implied_end_tags(mut b, IMPLIED_END)
+    // Only the form closes. What was opened inside it and is still open stays open.
+    remove_open(mut b, form, html_slot(T_FORM))
+}
+
+priv fn is_hidden_input(tag: Tag) -> bool {
+    match attribute(tag.attrs, "type") { .Some(v) => std.text.eq_ignore_ascii_case(v, "hidden"), .None => false }
+}

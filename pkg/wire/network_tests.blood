@@ -1,0 +1,250 @@
+/// Tests of finding a server: names, several addresses, and proxies.
+namespace wire
+
+test "the resolver decides about every host, and its refusal has a kind of its own" {
+    provide { TlsRig } {
+        let c = Client.open(Config {})?
+        defer Client.close(move c)
+        let cases = [
+            ("forbidden.test", "ErrorKind.Blocked: the policy forbids it"), ("127.0.0.9", "ErrorKind.Blocked: the policy forbids it"),
+            ("unknown.test", "ErrorKind.Name: no such name"), ("empty.test", "ErrorKind.Name: the host has no address"),
+        ]
+        for (host, want) in cases {
+            let (_, tries, _, problem) = outcome(c, get("http://$host:1/")?)
+            assert told(problem) == want && tries == 1
+        }
+        let through = Client.open(Config { proxy: .Some(Proxy.parse("http://forbidden.test:1")?) })?
+        defer Client.close(move through)
+        assert told(outcome(through, get("http://good.test/")?).3) == "ErrorKind.Blocked: the policy forbids it"
+    }
+}
+
+test "the system's resolver answers for names and addresses" {
+    provide { Rig } {
+        let w = new_waiter(.Some(std.time.seconds(5)), .None)?
+        defer close_waiter(move w)
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            for _ in 0..3 { assert (try lookup(host, mut w)) is .Ok(found) && !found.is_empty() }
+        }
+        assert (try lookup("127.0.0.1", mut w)) is .Ok(found) && found[0].text() == "127.0.0.1"
+        for host in ["", "a\0b", "not a host"] {
+            assert (try lookup(host, mut w)) is .Err(e) && !e.blocked && !e.message.is_empty()
+        }
+        let late = new_waiter(.Some(std.time.millis(0)), .None)?
+        defer close_waiter(move late)
+        assert (try resolve("localhost", mut late)) is .Err(e) && e.kind is .Timeout
+    }
+}
+
+priv fn six(last: u8) -> std.sys.IpAddr {
+    let octets: [u8; 16] = [0; 16]
+    octets[15] = last
+    .V6(std.sys.Ipv6Addr.from_octets(octets))
+}
+
+test "addresses take turns, starting with the kind of the best" {
+    let text = ""
+    for ip in interleave([six(1), six(2), six(3), local(1), local(2)]) { text.push("${ip.text()} ") }
+    for ip in interleave([local(1), local(2), six(1)]) { text.push("${ip.text()} ") }
+    assert text == "::1 127.0.0.1 ::2 127.0.0.2 ::3 127.0.0.1 ::1 127.0.0.2 "
+    assert interleave([]).is_empty()
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) } }
+
+test "an address that refuses costs nothing, and one that never answers a quarter of a second" {
+    provide { TlsRig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        // This listener takes one connection into its queue and nobody accepts it, so the next ones hang.
+        let stuck = std.sys.Net.listen(std.sys.SocketAddr.from_ip(local(2), s.port), std.sys.ListenOptions { backlog: 0 })?
+        defer std.sys.Net.close_quiet(move stuck)
+        let filling: Vec<std.os.Fd> = Vec.new_linear()
+        defer close_all(move filling)
+        for _ in 0..3 {
+            match move try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(local(2), s.port)) {
+                .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => filling.push_linear(move fd)
+                .Err(_) => {}
+            }
+        }
+        let heard = against(s.listener, one_each([HELLO, HELLO, HELLO])) {
+            for (host, least, most) in [("refused.test", 0u64, 100u64), ("six.test", 0, 100), ("stuck.test", 250, 450)] {
+                let start = std.sys.Clock.now()
+                let (status, tries, _, problem) = outcome(s.client, get("http://$host:${s.port}/")?)
+                assert told(problem) == "fine" && status == 200 && tries == 1
+                assert elapsed_ms(start) >= least && elapsed_ms(start) < most
+            }
+        }
+        assert heard.len() == 6
+    }
+}
+
+test "proxy settings are read, and refused without repeating them" {
+    let good = [
+        ("http://proxy.example:8080", "ProxyScheme.Http proxy.example 8080"), ("https://user:pass@[::1]:8443", "ProxyScheme.Https ::1 8443 user pass"),
+        ("socks5://127.0.0.1", "ProxyScheme.Socks5 127.0.0.1 1080"), ("socks5h://user:p@ss@127.0.0.1", "ProxyScheme.Socks5h 127.0.0.1 1080 user p@ss"),
+        ("socks4://me@h:9", "ProxyScheme.Socks4 h 9 me "), ("SOCKS4A://h", "ProxyScheme.Socks4a h 1080"),
+        (" proxy.example:8080 ", "ProxyScheme.Http proxy.example 8080"), ("us%65r:p%3Ass@proxy.example", "ProxyScheme.Http proxy.example 80 user p:ss"),
+        ("https://p", "ProxyScheme.Https p 443"),
+    ]
+    for (setting, want) in good {
+        let p = Proxy.parse(setting)?
+        let login = match p.login { .Some((user, password)) => " ${text_of(user)} ${text_of(password)}", .None => "" }
+        assert "${p.scheme} ${p.host} ${p.port}$login" == want
+    }
+    let long = "a"
+    for _ in 0..17 { long.push(long.clone()) }
+    let bad = [
+        "", "   ", "http://", "http://user:topsecret@:badport", "http://topsecret:badport", "ftp://user:topsecret@proxy.example:21",
+        "socks5://user:topsecret$long@h", "http://user:topsecret$long@h", "socks4://topsecret%00@h", "http://top%3Asecret:x@h",
+    ]
+    for setting in bad { assert (try Proxy.parse(setting)) is .Err(e) && !e.reason.is_empty() && !e.reason.contains("secret") }
+}
+
+/// Sends one request to `target` through a proxy that follows `acts`. No connection is kept, because the
+/// proxy goes on until the client hangs up.
+/// Returns what the proxy noted, with the outcome as its last entry.
+priv fn through(scheme: str, target: str, acts: Vec<Act>, config: Config) -> Vec<str> needs { Services, Resolver, std.sys.TlsRoots, std.tasks.Tasks } fails { Error, std.sys.IoError, std.Malformed, InvalidProxy } {
+    let s = set_stage(Config {})?
+    defer strike(move s)
+    let c = Client.open(Config { proxy: .Some(Proxy.parse("$scheme@127.0.0.1:${s.port}")?), pool_idle: std.time.millis(0), ..config.clone() })?
+    defer Client.close(move c)
+    let req = get(target)?
+    req.retry = false
+    let result = ""
+    let heard = against(s.listener, [acts.clone()]) {
+        let (status, _, body, problem) = outcome(c, req)
+        result = "$status $body ${told(problem)}"
+    }
+    heard.push(result)
+    heard
+}
+
+test "SOCKS proxies get the address or the name, as their scheme says" {
+    provide { TlsRig } {
+        let ok4: Vec<u8> = [0, 90, 0, 0, 0, 0, 0, 0]
+        let ok5: Vec<u8> = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        let host = "103 111 111 100 46 116 101 115 116"
+        let four = through("socks4://me:pw", "http://good.test:258/x", [.Want { bytes: 11 }, .Bytes { bytes: ok4.clone() }, .Hear, .Say { text: HELLO }], Config {})?
+        assert four[0] == "4 1 1 2 127 0 0 1 109 101 0"
+        assert four[1].starts_with("GET /x HTTP/1.1\r\nHost: good.test:258\r\n") && four[3] == "200 hello fine"
+        let four_a = through("socks4a://", "http://good.test:258/", [.Want { bytes: 19 }, .Bytes { bytes: ok4.clone() }, .Hear, .Say { text: HELLO }], Config {})?
+        assert four_a[0] == "4 1 1 2 0 0 0 1 0 $host 0" && four_a[3] == "200 hello fine"
+        let five = through("socks5://", "http://good.test:258/", [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 10 }, .Bytes { bytes: ok5.clone() }, .Hear, .Say { text: HELLO }], Config {})?
+        assert five[0] == "5 1 0" && five[1] == "5 1 0 1 127 0 0 1 1 2" && five[4] == "200 hello fine"
+        // Nobody here knows this name, only the proxy does. It answers with a name of its own, byte by byte.
+        let five_h = through("socks5h://us:p%40", "http://far.test:258/", [
+            .Want { bytes: 4 }, .Bytes { bytes: [5, 2] }, .Want { bytes: 7 }, .Bytes { bytes: [1, 0] }, .Want { bytes: 15 },
+            .Drip { text: "\u{5}\0\0\u{3}\u{4}name\0\0$HELLO", ms: 1 }, .Hear,
+        ], Config {})?
+        assert five_h[0] == "5 2 0 2" && five_h[1] == "1 2 117 115 2 112 64"
+        assert five_h[2] == "5 1 0 3 8 102 97 114 46 116 101 115 116 1 2" && five_h[5] == "200 hello fine"
+        let literal = through("socks5h://", "http://[::1]:258/", [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 22 }, .Bytes { bytes: ok5 }, .Hear, .Say { text: HELLO }], Config {})?
+        assert literal[1] == "5 1 0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 2" && literal[4] == "200 hello fine"
+    }
+}
+
+test "a SOCKS proxy that refuses, misbehaves or hangs up gives a clear error" {
+    provide { TlsRig } {
+        let cases: Vec<(str, Vec<Act>, str)> = [
+            ("socks4://", [.Want { bytes: 9 }, .Bytes { bytes: [0, 91, 0, 0, 0, 0, 0, 0] }], "the SOCKS proxy could not connect to the server"),
+            ("socks4://", [.Want { bytes: 9 }, .Bytes { bytes: [5, 0, 0, 0, 0, 0, 0, 0] }], "the proxy does not speak SOCKS4"),
+            ("socks5://", [.Want { bytes: 3 }, .Say { text: "HTTP/1.1 400 Bad\r\n\r\n" }], "the proxy does not speak SOCKS5"),
+            ("socks5://", [.Want { bytes: 3 }, .Bytes { bytes: [5, 255] }], "the SOCKS proxy wants a user name and a password"),
+            ("socks5://", [.Want { bytes: 3 }, .Bytes { bytes: [5, 2] }], "the SOCKS proxy wants a user name and a password"),
+            ("socks5://u:p", [.Want { bytes: 4 }, .Bytes { bytes: [5, 2] }, .Want { bytes: 5 }, .Bytes { bytes: [1, 1] }], "the SOCKS proxy did not accept the login"),
+            ("socks5://", [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 10 }, .Bytes { bytes: [5, 5, 0, 1] }], "the server refused the connection from the SOCKS proxy"),
+            ("socks5://", [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 10 }, .Bytes { bytes: [5, 0, 0, 9] }], "the SOCKS proxy sent an unknown kind of address"),
+        ]
+        for (scheme, acts, want) in cases {
+            let heard = through(scheme, "http://good.test/", acts.clone(), Config {})?
+            assert heard[heard.len() - 1] == "0  ErrorKind.Proxy: $want"
+        }
+        // SOCKS4 has no place for the IPv6 address that this name also has.
+        let gone = through("socks4://", "http://six.test/", [.Want { bytes: 9 }], Config {})?
+        assert gone[0] == "4 1 0 80 127 0 0 1 0" && gone[2] == "0  ErrorKind.Reset: the proxy closed the connection"
+        let six_only = through("socks4a://", "http://[::1]/", [], Config {})?
+        assert six_only[six_only.len() - 1] == "0  ErrorKind.Proxy: a SOCKS4 proxy cannot reach an IPv6 address"
+    }
+}
+
+test "an HTTP proxy gets the whole URL, and one connection to it serves every http site" {
+    provide { TlsRig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let c = Client.open(Config { proxy: .Some(Proxy.parse("http://us:pw@127.0.0.1:${s.port}")?) })?
+        defer Client.close(move c)
+        let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Hear, .Say { text: "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n" }]]) {
+            assert fetch(c, get("http://one.test/a?b")?)?.1 == "hello"
+            // Its answer goes to the caller, like any other.
+            assert fetch(c, get("http://two.test:81/")?)?.0 == 407
+        }
+        assert heard[0].starts_with("GET http://one.test/a?b HTTP/1.1\r\nHost: one.test\r\nConnection: keep-alive\r\nProxy-Authorization: Basic dXM6cHc=\r\n")
+        assert heard[1].starts_with("GET http://two.test:81/ HTTP/1.1\r\nHost: two.test:81\r\n")
+    }
+}
+
+test "https goes through every kind of proxy, and the proxy's login stays with the proxy" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "describe")?
+        defer stop_front(move f)
+        let target = "https://good.test:${f.port}/"
+        let there: Act = .Relay { port: f.port }
+        let port = "${f.port / 256} ${f.port % 256}"
+        let ok5: Vec<u8> = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        let done = "200 TLSv1.3 good.test http/1.1 fine"
+        let http = through("http://us:pw", target, [.Hear, .Say { text: "HTTP/1.0 200 Connection established\r\nVia: x\r\n\r\n" }, there.clone()], trusting()?)?
+        assert http[0] == "CONNECT good.test:${f.port} HTTP/1.1\r\nHost: good.test:${f.port}\r\nProxy-Authorization: Basic dXM6cHc=\r\n\r\n"
+        assert http[2] == done
+        let four = through("socks4://", target, [.Want { bytes: 9 }, .Bytes { bytes: [0, 90, 0, 0, 0, 0, 0, 0] }, there.clone()], trusting()?)?
+        assert four[0] == "4 1 $port 127 0 0 1 0" && four[2] == done
+        let four_a = through("socks4a://", target, [.Want { bytes: 19 }, .Bytes { bytes: [0, 90, 0, 0, 0, 0, 0, 0] }, there.clone()], trusting()?)?
+        assert four_a[2] == done
+        let five = through("socks5://", target, [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 10 }, .Bytes { bytes: ok5.clone() }, there.clone()], trusting()?)?
+        assert five[3] == done
+        let five_h = through("socks5h://", target, [.Want { bytes: 3 }, .Bytes { bytes: [5, 0] }, .Want { bytes: 16 }, .Bytes { bytes: ok5 }, there], trusting()?)?
+        assert five_h[3] == done
+    }
+}
+
+test "a proxy that will not open a tunnel gives a clear error" {
+    provide { TlsRig } {
+        let cases: Vec<(str, str)> = [
+            ("HTTP/1.1 407 Who?\r\n\r\n", "ErrorKind.Proxy: the proxy wants a user name and a password it accepts"),
+            ("HTTP/1.1 502 No\r\nContent-Length: 5\r\n\r\nsorry", "ErrorKind.Proxy: the proxy answered 502 instead of opening a tunnel"),
+            ("HTTP/1.1 200 OK\r\n\r\nfrom the proxy", "ErrorKind.Proxy: the proxy sent data before the tunnel was used"),
+            ("HTTP/1.1 200 OK\r\n", "ErrorKind.Reset: the proxy closed the connection"),
+            ("SSH-2.0-x\r\n", "ErrorKind.Protocol: the server does not speak HTTP/1"),
+        ]
+        for (answer, want) in cases {
+            let heard = through("http://", "https://good.test/", [.Hear, .Say { text: answer.clone() }], Config {})?
+            assert heard[heard.len() - 1] == "0  $want"
+        }
+    }
+}
+
+test "an https proxy is checked like a server, and TLS runs inside its TLS" {
+    provide { TlsRig } {
+        let target = start_front("good", 1, "describe")?
+        defer stop_front(move target)
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let f = start_front("good", s.port, "relay")?
+        defer stop_front(move f)
+        let c = Client.open(Config { proxy: .Some(Proxy.parse("https://us:pw@good.test:${f.port}")?), pool_idle: std.time.millis(0), ..trusting()? })?
+        defer Client.close(move c)
+        let opened = "HTTP/1.1 200 OK\r\n\r\n"
+        let script: Vec<Vec<Act>> = [[.Hear, .Say { text: HELLO }], [.Hear, .Say { text: opened }, .Relay { port: target.port }]]
+        let heard = against(s.listener, script) {
+            assert fetch(c, get("http://far.test/")?)?.1 == "hello"
+            let (_, _, body, problem) = outcome(c, get("https://good.test:${target.port}/")?)
+            assert told(problem) == "fine" && body == "TLSv1.3 good.test http/1.1"
+        }
+        assert heard[0].starts_with("GET http://far.test/ HTTP/1.1\r\nHost: far.test\r\nConnection: keep-alive\r\nProxy-Authorization: Basic dXM6cHc=\r\n")
+        assert heard[2].starts_with("CONNECT good.test:${target.port} HTTP/1.1\r\n")
+        let wrong = Client.open(Config { proxy: .Some(Proxy.parse("https://wrong.test:${f.port}")?), ..trusting()? })?
+        defer Client.close(move wrong)
+        let refusal = told(outcome(wrong, get("http://far.test/")?).3)
+        assert refusal.starts_with("ErrorKind.Tls: the https proxy: certificate refused: it is not valid for wrong.test")
+    }
+}

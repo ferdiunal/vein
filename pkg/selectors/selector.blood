@@ -1,0 +1,205 @@
+/// A parsed selector: the supported part of Selectors Level 4, plus `:host` and `::slotted()` from
+/// CSS Scoping.
+namespace selectors
+
+/// A comma-separated list of selectors, ready to match. [[parse_selector]] makes one.
+pub struct SelectorList { priv items: Vec<Complex> }
+
+/// Compounds joined by combinators, stored in matching order: the subject comes first, and
+/// `combinators[i]` leads from `compounds[i]` to `compounds[i + 1]`.
+priv struct Complex {
+    compounds: Vec<Compound>
+    combinators: Vec<Combinator>
+    specificity: Specificity
+}
+
+/// Simple selectors that must all match one element. An empty one is `*`, written or implied.
+priv struct Compound {
+    parts: Vec<Simple>
+    /// Only `:hover` and `:active`, outside any argument. In quirks mode this matches links alone.
+    only_pointer: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Combinator {
+    Descendant
+    Child
+    NextSibling
+    LaterSibling
+    /// From an element that `::slotted()` matched to the slot it is assigned to.
+    Slot
+}
+
+priv enum Simple {
+    /// An element name. HTML elements compare with `lower` and all others with `name`.
+    Type { name: str, lower: str }
+    /// The empty namespace prefix of `|name`.
+    NoNamespace
+    Id(str)
+    Class(str)
+    Attribute(AttributeTest)
+    State(ElementState)
+    Root
+    Empty
+    Scope
+    /// `:first-child`, `:last-child`, `:only-child` and their `-of-type` forms.
+    Edge { first: bool, last: bool, of_type: bool }
+    Nth(NthTest)
+    /// `:is()`, and `:where()` when `weightless`.
+    Is { arms: Vec<Complex>, weightless: bool }
+    Not(Vec<Complex>)
+    Has(Vec<Relative>)
+    Host(Option<Compound>)
+    Slotted(Compound)
+    /// Matches only the element whose `:has()` is being tested.
+    Anchor
+    /// What a selector that `:is()` or `:where()` forgave turns into. It matches nothing.
+    Never
+}
+
+/// The pseudo-classes that depend on the state of an element.
+@derive(Copy, Eq)
+priv enum ElementState {
+    Hover
+    Active
+    Focus
+    FocusVisible
+    FocusWithin
+    Enabled
+    Disabled
+    Checked
+    Link
+    Visited
+}
+
+priv struct AttributeTest {
+    /// `[*|name]`. Every other form means no namespace.
+    any_namespace: bool
+    name: str
+    lower: str
+    operator: AttributeOperator
+    value: str = ""
+    case: ValueCase = .Exact
+}
+
+@derive(Copy, Eq)
+priv enum AttributeOperator {
+    Exists
+    Equals
+    Includes
+    DashMatch
+    Prefix
+    Suffix
+    Substring
+}
+
+@derive(Copy, Eq)
+priv enum ValueCase {
+    Exact
+    Ignore
+    /// Ignored on HTML elements only, for the attributes the HTML standard lists.
+    IgnoreInHtml
+}
+
+/// Matches the elements whose position is `step * n + offset` for some `n >= 0`.
+priv struct NthTest {
+    step: i64
+    offset: i64
+    /// Counts from the last sibling.
+    from_end: bool
+    of_type: bool
+    /// Counts only siblings that match one of these, unless there are none.
+    of: Vec<Complex> = []
+}
+
+/// One argument of `:has()`. Its last compound is [[Simple.Anchor]], joined by the leading combinator.
+priv struct Relative {
+    selector: Complex
+    /// The subject is among or below the anchor's later siblings, not below the anchor itself.
+    beside: bool
+    /// The subject can lie deeper than the children, or than the siblings when `beside`.
+    deep: bool
+    /// How many later siblings can matter. `:has(+ a)` needs only one.
+    reach: u64
+}
+
+/// Counts of id selectors, of class-like selectors and of element-like selectors.
+@derive(Copy, Eq, Show)
+priv struct Specificity {
+    ids: u32 = 0
+    classes: u32 = 0
+    types: u32 = 0
+}
+
+priv const CLASS_LIKE: Specificity = Specificity { classes: 1 }
+priv const TYPE_LIKE: Specificity = Specificity { types: 1 }
+
+priv fn add(a: Specificity, b: Specificity) -> Specificity {
+    Specificity { ids: a.ids + b.ids, classes: a.classes + b.classes, types: a.types + b.types }
+}
+
+/// The three counts in ten bits each, so that comparing two results compares the specificities. A
+/// count stops at 1023 instead of carrying into the next one.
+priv fn packed(s: Specificity) -> u32 {
+    let most: u32 = 1023
+    (std.num.min(s.ids, most) << 20) | (std.num.min(s.classes, most) << 10) | std.num.min(s.types, most)
+}
+
+/// The greater of two, comparing ids first and types last.
+priv fn greater(a: Specificity, b: Specificity) -> Specificity {
+    if a.ids != b.ids { return if a.ids > b.ids { a } else { b } }
+    if a.classes != b.classes { return if a.classes > b.classes { a } else { b } }
+    if a.types > b.types { a } else { b }
+}
+
+/// The specificity of the most specific arm.
+priv fn greatest(arms: Vec<Complex>) -> Specificity {
+    let best = Specificity {}
+    for arm in arms { best = greater(best, arm.specificity) }
+    best
+}
+
+priv fn compound_specificity(c: Compound) -> Specificity {
+    let sum = Specificity {}
+    for part in c.parts { sum = add(sum, simple_specificity(part)) }
+    sum
+}
+
+priv fn simple_specificity(s: Simple) -> Specificity {
+    match s {
+        .Id(_) => Specificity { ids: 1 }
+        .Type { .. } => TYPE_LIKE
+        .Class(_) | .Attribute(_) | .State(_) | .Root | .Empty | .Scope | .Edge { .. } => CLASS_LIKE
+        .Nth(nth) => add(CLASS_LIKE, greatest(nth.of))
+        .Is { arms, weightless } => if weightless { Specificity {} } else { greatest(arms) }
+        .Not(arms) => greatest(arms)
+        .Has(relatives) => {
+            let best = Specificity {}
+            for r in relatives { best = greater(best, r.selector.specificity) }
+            best
+        }
+        .Host(argument) => match argument { .Some(c) => add(CLASS_LIKE, compound_specificity(c)), .None => CLASS_LIKE }
+        .Slotted(argument) => add(TYPE_LIKE, compound_specificity(argument))
+        .NoNamespace | .Anchor | .Never => Specificity {}
+    }
+}
+
+/// Whether a compound can match a shadow host from inside its own shadow tree.
+///
+/// The host is featureless there: only `:host` and `:host()` match it, alone or inside `:is()`,
+/// `:where()` and `:not()`. A compound that asks for anything else never does.
+priv fn names_host(c: Compound) -> bool {
+    let named = false
+    for part in c.parts {
+        match part {
+            .Host(_) => named = true
+            .Is { arms, .. } => {
+                if !arms.any({ arm => names_host(arm.compounds[0]) }) { return false }
+                named = true
+            }
+            .Not(arms) => if !arms.all({ arm => names_host(arm.compounds[0]) }) { return false }
+            _ => return false
+        }
+    }
+    named
+}

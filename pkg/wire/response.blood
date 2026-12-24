@@ -1,0 +1,60 @@
+/// A response whose body is still coming.
+namespace wire
+
+/// Close it, whether you read the body or not.
+pub linear struct Response {
+    pub status: u16
+    /// As the server sent them, so `Content-Encoding` is still there although the body is decoded.
+    pub headers: Headers
+    /// How many times the request was tried.
+    pub tries: u32
+    priv http: Http1
+    priv decoder: Decoder
+    /// Why no more of the body will come, kept until all that did come is handed over.
+    priv failure: Option<Error>
+    priv waiter: Waiter
+    /// Where the connection goes afterwards, and under which name.
+    priv home: Client
+    priv key: str
+}
+
+/// Decodes the next part of the body onto the end of `out`, and returns how many bytes that was. 0 is the end.
+///
+/// After a timeout, a cancellation or any other failure it first gives everything that arrived before, and
+/// fails when that is used up. So `out` always holds as much of the body as there was.
+pub fn Response.read(mut r: Response, mut out: Vec<u8>) -> u64 needs { Services } fails { Error } {
+    loop {
+        match try decode_some(mut r.decoder, mut out) {
+            .Ok(n) => {
+                if n > 0 { return n }
+                if r.decoder.ended {
+                    if r.failure is .Some(e) { fail with_tries(e, r.tries) }
+                    return 0
+                }
+            }
+            // A body that broke off is no fault of its compression.
+            .Err(e) => fail with_tries(r.failure ?? e.clone(), r.tries)
+        }
+        let piece: Vec<u8> = []
+        let more = try next_body(mut r.http, mut piece, mut r.waiter)
+        let fed = try feed_decoder(mut r.decoder, piece)
+        if fed is .Err(e) { r.failure = .Some(e.clone()) }
+        if more is .Err(e) { r.failure = .Some(e.clone()) }
+        if r.failure is .Some(_) || more is .Ok(false) { end_decoder_input(mut r.decoder) }
+    }
+}
+
+/// Reads to the end, onto the end of `out`. On failure `out` holds what came before it.
+pub fn Response.read_all(mut r: Response, mut out: Vec<u8>) needs { Services } fails { Error } {
+    while Response.read(mut r, mut out)? > 0 {}
+}
+
+/// Ends the response. If its body is complete, the connection can serve another request.
+pub fn Response.close(move r: Response) needs { Services } {
+    let Response { http, waiter, home, key, .. } = r
+    close_waiter(move waiter)
+    finish_http1(home, key, move http)
+    Client.close(move home)
+}
+
+priv fn with_tries(e: Error, tries: u32) -> Error { Error { tries, ..e.clone() } }

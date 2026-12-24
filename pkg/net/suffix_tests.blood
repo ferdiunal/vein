@@ -1,0 +1,102 @@
+/// Tests of the public suffix list, by the algorithm of publicsuffix.org as Chrome and Firefox read it.
+namespace net
+
+/// Checks both answers for `name`. `""` stands for no answer.
+priv fn check_suffix(name: str, suffix: str, domain: str) needs { std.test.Asserts } {
+    std.test.assert_eq_str("suffix of $name", (public_suffix(name) ?? "").to_owned(), suffix)
+    std.test.assert_eq_str("domain of $name", (registrable_domain(name) ?? "").to_owned(), domain)
+}
+
+test "the longest ordinary rule wins" {
+    check_suffix("com", "com", "")
+    check_suffix("example.com", "com", "example.com")
+    check_suffix("a.b.example.com", "com", "example.com")
+    check_suffix("www.example.co.uk", "co.uk", "example.co.uk")
+    check_suffix("co.uk", "co.uk", "")
+}
+
+test "private rules count like the others" {
+    check_suffix("github.io", "github.io", "")
+    check_suffix("a.alice.github.io", "github.io", "alice.github.io")
+    check_suffix("httpbin.org", "httpbin.org", "")
+    check_suffix("s3.amazonaws.com", "s3.amazonaws.com", "")
+    check_suffix("amazonaws.com", "com", "amazonaws.com")
+}
+
+test "a star covers its own name and each name below it, and exceptions do not count" {
+    check_suffix("ck", "ck", "")
+    check_suffix("shop.ck", "shop.ck", "")
+    check_suffix("a.b.shop.ck", "shop.ck", "b.shop.ck")
+    check_suffix("www.ck", "ck", "www.ck")
+    check_suffix("a.www.ck", "ck", "www.ck")
+    check_suffix("kawasaki.jp", "kawasaki.jp", "")
+    check_suffix("a.kawasaki.jp", "a.kawasaki.jp", "")
+    check_suffix("x.city.kawasaki.jp", "kawasaki.jp", "city.kawasaki.jp")
+}
+
+test "a star covers a name that longer rules pass through" {
+    check_suffix("a.futurecms.at", "a.futurecms.at", "")
+    check_suffix("ex.futurecms.at", "ex.futurecms.at", "")
+    check_suffix("a.ex.futurecms.at", "a.ex.futurecms.at", "")
+}
+
+test "the last label is the suffix of a name no rule knows" {
+    check_suffix("localhost", "localhost", "")
+    check_suffix("app.localhost", "localhost", "app.localhost")
+    check_suffix("a.b.example", "example", "b.example")
+}
+
+test "an address has no suffix" {
+    check_suffix("192.168.1.10", "", "")
+    check_suffix("[::1]", "", "")
+    check_suffix("[::ffff:1.2.3.4]", "", "")
+}
+
+test "a trailing dot stays" {
+    check_suffix("www.example.com.", "com.", "example.com.")
+    check_suffix("com.", "com.", "")
+    check_suffix("a..com", "com", ".com")
+    check_suffix(".com", "com", "")
+    check_suffix("com..", ".", "com..")
+    assert public_suffix("") is .None
+    assert public_suffix(".") is .Some(_)
+    assert is_public_suffix("com.")
+}
+
+test "letters are compared as they are" {
+    check_suffix("EXAMPLE.CO.UK", "UK", "CO.UK")
+    check_suffix("Example.com", "com", "Example.com")
+}
+
+test "names outside ASCII are known in both forms" {
+    check_suffix("www.食狮.公司.cn", "公司.cn", "食狮.公司.cn")
+    check_suffix("a.\u{d7a3}", "\u{d7a3}", "a.\u{d7a3}")
+    check_suffix("www.xn--85x722f.xn--55qx5d.cn", "xn--55qx5d.cn", "xn--85x722f.xn--55qx5d.cn")
+}
+
+test "every rule is found where it stands" {
+    let rules: [u8] = SUFFIXES
+    let count: u64 = 0
+    for line in SUFFIXES.lines() {
+        let name: str = line[..line.len() - 2]
+        let .Some(end) = find_name(rules, name) else { fail std.NotFound {} }
+        assert rules[end + 1] == line.byte(line.len() - 1)
+        let tag: str = line[line.len() - 1..]
+        assert is_public_suffix(name) == (tag != "-" && tag != "!" || !name.contains("."))
+        if tag != "-" { count += 1 }
+    }
+    assert count == 10_546
+}
+
+test "a hostile name costs one look at each end" {
+    provide { std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        let dots = std.text.repeat("a.", 1_000_000)
+        check_suffix("${dots}com", "com", "a.com")
+        assert public_suffix(std.text.repeat(".", 1_000_000)) is .Some(_)
+        assert public_suffix(std.text.repeat("a", 1_000_000)) is .Some(_)
+        for name in ["com i", "com\n", "\n", " ", "com i\nnet", "\0"] { std.test.assert_msg(public_suffix("a.$name") is .Some(_), name) }
+        check_suffix("a.com i", "com i", "a.com i")
+        assert std.sys.Clock.now() - started < 1_000_000_000
+    }
+}

@@ -1,0 +1,198 @@
+/// The encoders of the WHATWG Encoding Standard, for the characters above ASCII that a URL query can
+/// hold.
+namespace encoding
+
+priv struct Encoder {
+    encoding: Encoding
+    /// 1 + the pointer of each code point, or 0 for one that the encoding does not have. Plane 0 comes
+    /// first, and then plane 2, which only Big5 reaches.
+    pointers: Vec<u16>
+    /// The character set that ISO-2022-JP output is in.
+    mode: Mode = .Ascii
+}
+
+priv const PLANE: u64 = 0x10000
+
+priv fn new_encoder(encoding: Encoding) -> Encoder { Encoder { encoding, pointers: pointers_of(encoding) } }
+
+/// Turns the index of an encoding around. That costs one pass over the index, whatever the length of
+/// the text, where looking up each character in the index would cost a pass for each.
+priv fn pointers_of(encoding: Encoding) -> Vec<u16> {
+    let index = match encoding {
+        .Gbk | .Gb18030 => GB18030
+        .Big5 => BIG5
+        .EucJp | .Iso2022Jp | .ShiftJis => JIS0208
+        .EucKr => EUC_KR
+        _ => {
+            let .Some(row) = single_byte_row(encoding) else { return [] }
+            Index { first: SINGLE_BYTE.first + row, rows: 1, width: SINGLE_BYTE.width }
+        }
+    }
+    let planes: u64 = if encoding is .Big5 { 2 } else { 1 }
+    let pointers: Vec<u16> = Vec.filled(PLANE * planes, 0)
+    let cells: Vec<u32> = []
+    for row in 0..index.rows { unpack_row(index.first + row, index.width, mut cells) }
+    for pointer in 0..cells.len() {
+        let c = cells[pointer]
+        if c == 0 || is_decode_only(encoding, pointer) { continue }
+        let place = pointer_place(c)
+        if pointers[place] == 0 || (encoding is .Big5 && takes_last_pointer(c)) {
+            pointers[place] = (pointer + 1).to_u16()
+        }
+    }
+    pointers
+}
+
+priv fn pointer_place(c: u32) -> u64 { if c < 0x10000 { c.to_u64() } else { c.to_u64() - PLANE } }
+
+/// The parts of an index that the standard decodes but never writes: the Hong Kong rows of Big5, and
+/// in Shift_JIS the characters that NEC repeated from IBM's own rows.
+priv fn is_decode_only(encoding: Encoding, pointer: u64) -> bool {
+    match encoding {
+        .Big5 => pointer < (0xa1 - 0x81) * 157
+        .ShiftJis => pointer >= 8272 && pointer <= 8835
+        _ => false
+    }
+}
+
+/// Six characters are twice in index Big5, and the standard writes them from the last place.
+priv fn takes_last_pointer(c: u32) -> bool {
+    c == 0x2550 || c == 0x255e || c == 0x2561 || c == 0x256a || c == 0x5341 || c == 0x5345
+}
+
+priv fn pointer_of(e: Encoder, c: u32) -> Option<u64> {
+    if c >= 0x10000 && (c < 0x20000 || c >= 0x30000) { return .None }
+    let place = pointer_place(c)
+    if place >= e.pointers.len() || e.pointers[place] == 0 { return .None }
+    .Some(e.pointers[place].to_u64() - 1)
+}
+
+/// Appends what `c` is in the encoding, and answers false when it has no form there. `c` is above
+/// ASCII. ISO-2022-JP may write an escape sequence first, even for a character that it does not have.
+priv fn encode(mut e: Encoder, c: u32, mut out: std.bytes.Bytes) -> bool {
+    match e.encoding {
+        .Gbk | .Gb18030 => encode_gb18030(e, c, mut out)
+        .Big5 => {
+            let .Some(p) = pointer_of(e, c) else { return false }
+            push_pair(p / 157 + 0x81, p % 157 + (if p % 157 < 0x3f { 0x40 } else { 0x62 }), mut out)
+            true
+        }
+        .EucKr => {
+            let .Some(p) = pointer_of(e, c) else { return false }
+            push_pair(p / 190 + 0x81, p % 190 + 0x41, mut out)
+            true
+        }
+        .EucJp => encode_euc_jp(e, c, mut out)
+        .ShiftJis => encode_shift_jis(e, c, mut out)
+        .Iso2022Jp => encode_iso_2022_jp(mut e, c, mut out)
+        .XUserDefined => {
+            if c < 0xf780 || c > 0xf7ff { return false }
+            out.push_byte((c - 0xf780 + 0x80).to_u8())
+            true
+        }
+        _ => {
+            let .Some(p) = pointer_of(e, c) else { return false }
+            out.push_byte((p + 0x80).to_u8())
+            true
+        }
+    }
+}
+
+/// The end of the text. ISO-2022-JP goes back to ASCII, so that what comes after it stays readable.
+priv fn finish_encoding(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if !(e.mode is .Ascii) { switch_mode(mut e, .Ascii, mut out) }
+}
+
+priv fn push_pair(lead: u64, trail: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(lead.to_u8())
+    out.push_byte(trail.to_u8())
+}
+
+/// The three encodings of index jis0208 write a minus sign as its full-width form.
+priv fn jis0208_pointer(e: Encoder, c: u32) -> Option<u64> { pointer_of(e, if c == 0x2212 { 0xff0d } else { c }) }
+
+/// The half-width katakana.
+priv fn is_half_width(c: u32) -> bool { c >= 0xff61 && c <= 0xff9f }
+
+priv fn encode_euc_jp(e: Encoder, c: u32, mut out: std.bytes.Bytes) -> bool {
+    if c == 0xa5 { out.push_byte('\\') }
+    else if c == 0x203e { out.push_byte('~') }
+    else if is_half_width(c) { push_pair(0x8e, (c - 0xff61).to_u64() + 0xa1, mut out) }
+    else {
+        let .Some(p) = jis0208_pointer(e, c) else { return false }
+        push_pair(p / 94 + 0xa1, p % 94 + 0xa1, mut out)
+    }
+    true
+}
+
+priv fn encode_shift_jis(e: Encoder, c: u32, mut out: std.bytes.Bytes) -> bool {
+    if c == 0x80 { out.push_byte(0x80) }
+    else if c == 0xa5 { out.push_byte('\\') }
+    else if c == 0x203e { out.push_byte('~') }
+    else if is_half_width(c) { out.push_byte((c - 0xff61 + 0xa1).to_u8()) }
+    else {
+        let .Some(p) = jis0208_pointer(e, c) else { return false }
+        let row = p / 188
+        let column = p % 188
+        let lead = row + (if row < 0x1f { 0x81 } else { 0xc1 })
+        push_pair(lead, column + (if column < 0x3f { 0x40 } else { 0x41 }), mut out)
+    }
+    true
+}
+
+priv fn encode_iso_2022_jp(mut e: Encoder, c: u32, mut out: std.bytes.Bytes) -> bool {
+    if c == 0xa5 || c == 0x203e {
+        if !(e.mode is .Roman) { switch_mode(mut e, .Roman, mut out) }
+        out.push_byte(if c == 0xa5 { '\\' } else { '~' })
+        return true
+    }
+    let .Some(p) = jis0208_pointer(e, if is_half_width(c) { KATAKANA[c - 0xff61].to_u32() } else { c }) else {
+        if e.mode is .Lead { switch_mode(mut e, .Ascii, mut out) }
+        return false
+    }
+    if !(e.mode is .Lead) { switch_mode(mut e, .Lead, mut out) }
+    push_pair(p / 94 + 0x21, p % 94 + 0x21, mut out)
+    true
+}
+
+priv fn switch_mode(mut e: Encoder, mode: Mode, mut out: std.bytes.Bytes) {
+    e.mode = mode
+    out.push_byte(ESCAPE)
+    out.push_str(match mode { .Lead => "$$B", .Roman => "(J", _ => "(B" })
+}
+
+/// GB18030-2022 gave the bytes of these private use characters to standard characters. They decode to
+/// those now, and the encoder still writes the same bytes for the old characters.
+priv const GB18030_PRIVATE: [(u32, u16); 18] = [
+    (0xe78d, 0xa6d9), (0xe78e, 0xa6da), (0xe78f, 0xa6db), (0xe790, 0xa6dc), (0xe791, 0xa6dd),
+    (0xe792, 0xa6de), (0xe793, 0xa6df), (0xe794, 0xa6ec), (0xe795, 0xa6ed), (0xe796, 0xa6f3),
+    (0xe81e, 0xfe59), (0xe826, 0xfe61), (0xe82b, 0xfe66), (0xe82c, 0xfe67), (0xe832, 0xfe6d),
+    (0xe843, 0xfe7e), (0xe854, 0xfe90), (0xe864, 0xfea0),
+]
+
+priv fn encode_gb18030(e: Encoder, c: u32, mut out: std.bytes.Bytes) -> bool {
+    let is_gbk = e.encoding is .Gbk
+    // 0xA3 0xA0 decodes to U+3000 and not to U+E5E5, so nothing can stand for U+E5E5.
+    if c == 0xe5e5 { return false }
+    if is_gbk && c == 0x20ac {
+        out.push_byte(0x80)
+        return true
+    }
+    if c >= 0xe78d && c <= 0xe864 {
+        for row in GB18030_PRIVATE {
+            if row.0 == c {
+                out.push_u16_be(row.1)
+                return true
+            }
+        }
+    }
+    if pointer_of(e, c) is .Some(p) {
+        push_pair(p / 190 + 0x81, p % 190 + (if p % 190 < 0x3f { 0x40 } else { 0x41 }), mut out)
+        return true
+    }
+    if is_gbk { return false }
+    let p = gb18030_pointer(c).to_u64()
+    push_pair(p / 12600 + 0x81, p / 1260 % 10 + 0x30, mut out)
+    push_pair(p / 10 % 126 + 0x81, p % 10 + 0x30, mut out)
+    true
+}

@@ -1,0 +1,283 @@
+/// Tests of requests that go wrong: retries, deadlines, cancelling, and servers that break off.
+namespace wire
+
+/// Sends a request and reads the body. Returns the status, the tries, all of the body that came, and what
+/// went wrong.
+priv fn outcome(c: Client, req: Request) -> (u16, u32, str, Option<Error>) needs { Services, Resolver } {
+    match move try c.send(req) {
+        .Ok(r) => {
+            let body: Vec<u8> = []
+            let result = try r.read_all(mut body)
+            let (status, tries) = (r.status, r.tries)
+            r.close()
+            (status, tries, text_of(body), match result { .Ok(_) => .None, .Err(e) => .Some(e.clone()) })
+        }
+        .Err(e) => (0, e.tries, "", .Some(e))
+    }
+}
+
+priv fn later(after: str) -> str { "HTTP/1.1 503 Busy\r\nConnection: close\r\nRetry-After: $after\r\nContent-Length: 0\r\n\r\n" }
+
+priv fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+test "an overloaded server gets a safe request twice more" {
+    provide { Rig } {
+        for status in ["502", "503", "504"] {
+            let s = set_stage(Config {})?
+            defer strike(move s)
+            let busy = "HTTP/1.1 $status Busy\r\nContent-Length: 4\r\n\r\nbusy"
+            let heard = against(s.listener, [[.Hear, .Say { text: busy.clone() }, .Hear, .Say { text: busy.clone() }], [.Hear, .Say { text: HELLO }]]) {
+                let start = std.sys.Clock.now()
+                let (got, tries, body, problem) = outcome(s.client, get(url(s, "/"))?)
+                assert got == 200 && tries == 3 && body == "hello" && problem is .None
+                // The first pause is at least 125 ms, the second 250.
+                assert elapsed_ms(start) >= 375 && elapsed_ms(start) < 900
+            }
+            assert heard.len() == 5
+        }
+    }
+}
+
+test "after three tries the caller gets the last answer" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, one_each([BUSY, BUSY, BUSY])) {
+            let (status, tries, body, problem) = outcome(s.client, get(url(s, "/"))?)
+            assert status == 503 && tries == 3 && body == "busy" && problem is .None
+        }
+        assert heard.len() == 6
+    }
+}
+
+test "what must not be repeated is sent once" {
+    provide { Rig } {
+        let post = Request.new("POST", std.url.parse("http://x/")?)
+        let get_with_body = Request.new("GET", std.url.parse("http://x/")?)
+        get_with_body.body = std.bytes.of_str("q")
+        let once = Request.new("GET", std.url.parse("http://x/")?)
+        once.retry = false
+        for req in [post, get_with_body, once, Request.new("DELETE", std.url.parse("http://x/")?)] {
+            for answer in [BUSY, ""] {
+                let s = set_stage(Config {})?
+                defer strike(move s)
+                let heard = against(s.listener, one_each([answer.clone()])) {
+                    let (status, tries, _, problem) = outcome(s.client, Request { url: std.url.parse(url(s, "/"))?, ..req.clone() })
+                    assert tries == 1
+                    if answer.is_empty() { assert problem is .Some(e) && e.kind is .Reset } else { assert status == 503 }
+                }
+                assert heard.len() == 2
+            }
+        }
+    }
+}
+
+test "a connection lost before the answer is tried again, one lost during it is not" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, [[], [.Hear], [.Hear, .Say { text: HELLO }], [.Hear, .Say { text: "HTTP/1.1 200 OK\r\nA" }], [.Hear, .Say { text: "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart" }]]) {
+            let (status, tries, _, _) = outcome(s.client, get(url(s, "/"))?)
+            assert status == 200 && tries == 3
+            // A new client, so that no connection is left over.
+            let c = Client.open(Config {})?
+            defer Client.close(move c)
+            let (none, once, _, lost) = outcome(c, get(url(s, "/"))?)
+            assert none == 0 && once == 1 && lost is .Some(e) && e.kind is .Protocol
+            let (_, _, body, cut) = outcome(c, get(url(s, "/"))?)
+            assert body == "part" && cut is .Some(e) && e.kind is .Protocol
+            assert cut is .Some(e) && e.message == "the connection closed before the whole body came"
+        }
+        assert heard.len() == 9
+    }
+}
+
+test "Retry-After sets the pause, and a long one is left to the caller" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, one_each([later("0"), later("1"), HELLO, later("3600"), later("Fri, 31 Dec 2100 23:59:59 GMT"), later("Sun, 06 Nov 1994 08:49:37 GMT"), HELLO])) {
+            let start = std.sys.Clock.now()
+            let (status, tries, _, _) = outcome(s.client, get(url(s, "/"))?)
+            assert status == 200 && tries == 3 && elapsed_ms(start) >= 1000 && elapsed_ms(start) < 1900
+            for _ in 0..2 {
+                let (busy, once, _, _) = outcome(s.client, get(url(s, "/"))?)
+                assert busy == 503 && once == 1
+            }
+            let again = std.sys.Clock.now()
+            assert outcome(s.client, get(url(s, "/"))?).1 == 2 && elapsed_ms(again) < 100
+        }
+        assert heard.len() == 14
+    }
+}
+
+test "a pause that would outlast the deadline is not begun" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, one_each([BUSY])) {
+            let req = get(url(s, "/"))?
+            req.timeout = .Some(std.time.millis(100))
+            let start = std.sys.Clock.now()
+            let (status, tries, body, _) = outcome(s.client, req)
+            assert status == 503 && tries == 1 && body == "busy" && elapsed_ms(start) < 100
+        }
+        assert heard.len() == 2
+    }
+}
+
+test "http dates are read exactly" {
+    assert http_date("Sun, 06 Nov 1994 08:49:37 GMT") is .Some(t) && t.ns == 784_111_777_000_000_000
+    for wrong in ["", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun, 32 Nov 1994 08:49:37 GMT", "Sun, 06 Nix 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 CET", "Sun, 06 Nov 1994 8:49:037 GMT"] {
+        assert http_date(wrong) is .None
+    }
+}
+
+test "no value of Retry-After traps" {
+    provide { std.sys.Clock.Live } {
+        let values: Vec<str> = ["", "0", "-1", "1.5", "+5", "18446744073709551615", "18446744073709551616", "99999999999999999999999999", "soon", "caf"]
+        for year in ["0000", "0001", "1600", "1677", "1678", "1700", "1969", "1970", "2261", "2262", "2263", "9999", "-001", "20 6", "abcd"] {
+            for day in ["01 Jan", "31 Dec", "30 Feb", "00 Jan", "99 Dec"] {
+                for time in ["00:00:00", "23:59:59", "23:59:60", "24:00:00", "99:99:99", "        "] { values.push("Mon, $day $year $time GMT") }
+            }
+        }
+        for value in values {
+            let h = Headers.new()
+            h.append("Retry-After", value)?
+            let wait = retry_after(h)
+            if value.contains(" 1700 0") && value.contains("01 Jan") { assert wait == .Some(0) }
+        }
+    }
+}
+
+test "nobody listens" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        let free = s.port
+        let Stage { listener, client, .. } = s
+        std.sys.Net.close_quiet(move listener)
+        defer Client.close(move client)
+        let (_, tries, _, problem) = outcome(client, get("http://127.0.0.1:$free/")?)
+        assert tries == 3 && problem is .Some(e) && e.kind is .Connect && e.message.starts_with("cannot connect: ")
+    }
+}
+
+test "one deadline covers a silent server, a dripping one, and the body" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let drip = "HTTP/1.1 200 OK\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let heard = against(s.listener, [[.Hear, .Listen], [.Hear, .Say { text: "HTTP/1.1 200 OK\r\n\r\nfirst " }, .Wait { ms: 50 }, .Say { text: "half" }, .Listen], [.Hear, .Drip { text: drip, ms: 5 }]]) {
+            for want in ["", "first half", ""] {
+                let req = get(url(s, "/"))?
+                req.timeout = .Some(std.time.millis(200))
+                let start = std.sys.Clock.now()
+                let (_, _, body, problem) = outcome(s.client, req)
+                assert body == want && problem is .Some(e) && e.kind is .Timeout && e.message == "the request took too long"
+                assert elapsed_ms(start) >= 199 && elapsed_ms(start) < 300
+            }
+        }
+        assert heard.len() == 6
+    }
+}
+
+test "a body cut by the deadline is decoded as far as it came, in every encoding" {
+    provide { Rig } {
+        let want = page()
+        let bodies: Vec<(str, Vec<u8>)> = [("gzip", GZIP.to_vec()), ("deflate", ZLIB.to_vec()), ("br", BROTLI.to_vec())]
+        for (name, packed) in bodies {
+            let s = set_stage(Config {})?
+            defer strike(move s)
+            let half = packed.view_of()[..packed.len() - 10].to_vec()
+            let heard = against(s.listener, [[.Hear, .Say { text: "HTTP/1.1 200 OK\r\nContent-Encoding: $name\r\nContent-Length: ${packed.len()}\r\n\r\n" }, .Bytes { bytes: half }, .Listen]]) {
+                let req = get(url(s, "/"))?
+                req.timeout = .Some(std.time.millis(100))
+                let (_, _, body, problem) = outcome(s.client, req)
+                assert problem is .Some(e) && e.kind is .Timeout
+                assert body.len() > want.len() / 2 && want.starts_with(body)
+            }
+            assert heard.len() == 2
+        }
+    }
+}
+
+test "the limit on the body holds, and gives what it allows" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let heard = against(s.listener, one_each([HELLO, HELLO])) {
+            let req = get(url(s, "/"))?
+            req.max_body = 4
+            let (_, _, body, problem) = outcome(s.client, req)
+            assert body == "hell" && problem is .Some(e) && e.kind is .TooLarge
+            req.max_body = 5
+            let c = Client.open(Config {})?
+            defer Client.close(move c)
+            assert outcome(c, req).3 is .None
+        }
+        assert heard.len() == 4
+    }
+}
+
+priv fn cancel_soon(c: Cancel) needs { Native, std.sys.Net, std.sys.Clock } {
+    let own = c.share()
+    std.sys.Clock.sleep(std.time.millis(80))
+    own.cancel()
+    Cancel.close(move own)
+}
+
+test "another task can cancel a request while it waits and while its body comes" {
+    provide { Rig } {
+        for before in ["", "HTTP/1.1 200 OK\r\n\r\npart"] {
+            let s = set_stage(Config {})?
+            defer strike(move s)
+            let heard = against(s.listener, [[.Hear, .Say { text: before.clone() }, .Listen]]) {
+                let cancel = Cancel.new()?
+                defer Cancel.close(move cancel)
+                let start = std.sys.Clock.now()
+                scope {
+                    let target = get(url(s, "/"))?
+                    let stopper = fork { cancel_soon(cancel) }
+                    let body: Vec<u8> = []
+                    let kind: Option<ErrorKind> = .None
+                    match move try s.client.send_with(target, cancel) {
+                        .Ok(r) => {
+                            if (try r.read_all(mut body)) is .Err(e) { kind = .Some(e.kind) }
+                            r.close()
+                        }
+                        .Err(e) => kind = .Some(e.kind)
+                    }
+                    assert kind == .Some(.Cancelled) && text_of(body) == if before.is_empty() { "" } else { "part" }
+                    std.tasks.Task.join_ok(move stopper)
+                }
+                assert elapsed_ms(start) >= 79 && elapsed_ms(start) < 160
+                // It stays cancelled.
+                match move try s.client.send_with(get(url(s, "/"))?, cancel) {
+                    .Ok(r) => { r.close(); assert false }
+                    .Err(e) => assert e.kind is .Cancelled
+                }
+            }
+            assert heard.len() == 2
+        }
+    }
+}
+
+test "a long upload arrives whole, and an early refusal of one is heard" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let big = ""
+        for i in 0..400_000 { big.push("$i,") }
+        let early: Vec<Act> = [.Say { text: "HTTP/1.1 413 Too much\r\nContent-Length: 2\r\n\r\nno" }, .Wait { ms: 100 }]
+        let heard = against(s.listener, [[.Hear, .Say { text: HELLO }], early]) {
+            let req = Request.new("PUT", std.url.parse(url(s, "/"))?)
+            req.body = std.bytes.of_str(big)
+            assert fetch(s.client, req)?.1 == "hello"
+            // Longer than any socket buffer, and the server never reads it.
+            req.body = Vec.zeroed_u8(30_000_000)
+            let (status, _, body, _) = outcome(s.client, req)
+            assert status == 413 && body == "no"
+        }
+        assert heard[0].ends_with("\r\n\r\n$big")
+    }
+}

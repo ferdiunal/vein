@@ -1,0 +1,6 @@
+/// Cookies, `robots.txt`, blocklists and the public suffix list.
+Package {
+    name: "net"
+    caps: [.Clock, .Fs, .Random]
+    test_caps: [.Env, .Scheduler]
+}

@@ -1,0 +1,295 @@
+/// V8 for Blood: isolates, contexts, values, scripts and callbacks.
+///
+/// ```
+/// provide { v8.Native } {
+///     let iso = v8.Isolate.open(0)
+///     defer iso.close()
+///     let js = iso.new_context()
+///     let sum = js.scope { => js.run("1 + 1", "sum.js") }
+/// }
+/// ```
+///
+/// A [[Value]] is valid only inside the [[Js.scope]] it was made in. Keep one longer with [[Global]].
+/// An isolate belongs to one thread at a time; only a [[Stopper]] may be used from another.
+///
+/// Build an engine that runs untrusted pages as a shared library (`--emit cdylib`). There a trap
+/// inside a callback returns `undefined` to the script. In an ordinary program it ends the process.
+namespace v8
+
+pub shareable extern service Native {
+    priv fn version() -> std.ffi.CStr = "bv8_version";
+    priv fn init(threads: i32) = "bv8_init";
+    priv fn isolate_new(max_heap_bytes: u64) -> u64 = "bv8_isolate_new";
+    priv fn isolate_free(iso: u64) = "bv8_isolate_free";
+    priv fn terminate(iso: u64) = "bv8_terminate";
+    priv fn cancel_terminate(iso: u64) = "bv8_cancel_terminate";
+    priv fn take_heap_limit_hit(iso: u64) -> bool = "bv8_take_heap_limit_hit";
+    priv fn scope_open(iso: u64) -> u64 = "bv8_scope_open";
+    priv fn scope_close(slot: u64) = "bv8_scope_close";
+    priv fn context_new(iso: u64) -> u64 = "bv8_context_new";
+    priv fn context_enter(ctx: u64) = "bv8_context_enter";
+    priv fn context_exit(ctx: u64) = "bv8_context_exit";
+    priv fn context_global(ctx: u64) -> u64 = "bv8_context_global";
+    priv fn current_context(iso: u64) -> u64 = "bv8_current_context";
+    priv fn run(iso: u64, ctx: u64, source: u64, name: u64, compile_only: bool, mut out: u64) -> i32 = "bv8_run";
+    priv fn call(iso: u64, ctx: u64, function: u64, self_value: u64, args: [u64], mut out: u64) -> i32 = "bv8_call";
+    priv fn run_microtasks(iso: u64) = "bv8_run_microtasks";
+    priv fn undefined(iso: u64) -> u64 = "bv8_undefined";
+    priv fn null(iso: u64) -> u64 = "bv8_null";
+    priv fn bool_new(iso: u64, v: bool) -> u64 = "bv8_bool";
+    priv fn number_new(iso: u64, v: f64) -> u64 = "bv8_number";
+    priv fn string_new(iso: u64, utf8: [u8]) -> u64 = "bv8_string";
+    priv fn object_new(iso: u64) -> u64 = "bv8_object";
+    priv fn kind(v: u64) -> i32 = "bv8_kind";
+    priv fn is_true(iso: u64, v: u64) -> bool = "bv8_is_true";
+    priv fn number_of(v: u64) -> f64 = "bv8_number_of";
+    priv fn to_string(iso: u64, ctx: u64, v: u64) -> u64 = "bv8_to_string";
+    priv fn string_len(iso: u64, v: u64) -> u64 = "bv8_string_len";
+    priv fn string_write(iso: u64, v: u64, mut out: [u8]) -> u64 = "bv8_string_write";
+    priv fn get(iso: u64, ctx: u64, object: u64, key: u64) -> u64 = "bv8_get";
+    priv fn set(iso: u64, ctx: u64, object: u64, key: u64, v: u64) -> bool = "bv8_set";
+    priv fn function_new(iso: u64, ctx: u64, callback: std.ffi.CFn<fn(u64, u64) -> ()>, data: u64) -> u64 = "bv8_function";
+    priv fn info_isolate(info: u64) -> u64 = "bv8_info_isolate";
+    priv fn info_len(info: u64) -> i32 = "bv8_info_len";
+    priv fn info_arg(info: u64, i: i32) -> u64 = "bv8_info_arg";
+    priv fn info_this(info: u64) -> u64 = "bv8_info_this";
+    priv fn info_return(info: u64, v: u64) = "bv8_info_return";
+    priv fn throw_type_error(iso: u64, message: u64) = "bv8_throw_type_error";
+    priv fn global_new(iso: u64, v: u64) -> u64 = "bv8_global_new";
+    priv fn global_get(iso: u64, g: u64) -> u64 = "bv8_global_get";
+    priv fn global_free(g: u64) = "bv8_global_free";
+    priv fn used_heap(iso: u64) -> u64 = "bv8_used_heap";
+}
+
+pub fn version() -> str needs { Native } { Native.version().to_str() ?? "" }
+
+/// One JavaScript heap. Close it when done; closing frees every value it holds.
+pub linear struct Isolate { priv raw: u64 }
+
+/// Starts V8 if this is the first isolate. A script that passes `max_heap_bytes` is stopped and
+/// reported as [[Outcome.Terminated]]; 0 keeps V8's own limit.
+pub fn Isolate.open(max_heap_bytes: u64) -> Isolate needs { Native } {
+    Native.init(0)
+    Isolate { raw: Native.isolate_new(max_heap_bytes) }
+}
+
+pub fn Isolate.close(move iso: Isolate) needs { Native } {
+    let Isolate { raw } = iso
+    Native.isolate_free(raw)
+}
+
+/// Stops an isolate's running script. This is the only handle another thread may use, and it must
+/// not outlive the isolate.
+@derive(Copy)
+pub struct Stopper { priv iso: u64 }
+
+pub fn Isolate.stopper(iso: Isolate) -> Stopper { Stopper { iso: iso.raw } }
+
+pub fn Stopper.stop(s: Stopper) needs { Native } { Native.terminate(s.iso) }
+
+/// Lets scripts run again after a stop.
+pub fn Isolate.resume(iso: Isolate) needs { Native } { Native.cancel_terminate(iso.raw) }
+
+/// Whether the heap limit stopped a script since the last call. The limit was raised to let the
+/// script unwind, and this puts it back.
+pub fn Isolate.take_heap_limit_hit(iso: Isolate) -> bool needs { Native } { Native.take_heap_limit_hit(iso.raw) }
+
+pub fn Isolate.used_heap(iso: Isolate) -> u64 needs { Native } { Native.used_heap(iso.raw) }
+
+/// A context with its own global object, kept alive until [[Realm.close]].
+pub linear struct Realm {
+    priv iso: u64
+    priv global: u64
+}
+
+pub fn Isolate.new_realm(iso: Isolate) -> Realm needs { Native } {
+    let slot = Native.scope_open(iso.raw)
+    let global = Native.global_new(iso.raw, Native.context_new(iso.raw))
+    Native.scope_close(slot)
+    Realm { iso: iso.raw, global }
+}
+
+pub fn Realm.close(move realm: Realm) needs { Native } {
+    let Realm { global, .. } = realm
+    Native.global_free(global)
+}
+
+/// An entered context. Everything that touches JavaScript goes through one.
+@derive(Copy)
+pub struct Js {
+    priv iso: u64
+    priv ctx: u64
+}
+
+/// Runs `body` inside the realm. Values made in it end with it.
+pub fn Realm.enter<R: ?Discard>(realm: Realm, body: Js -> R from { body } fails E) -> R needs { Native } fails E {
+    let slot = Native.scope_open(realm.iso)
+    defer Native.scope_close(slot)
+    let ctx = Native.global_get(realm.iso, realm.global)
+    Native.context_enter(ctx)
+    defer Native.context_exit(ctx)
+    body(Js { iso: realm.iso, ctx })?
+}
+
+/// Runs `body` in a nested scope, so a loop does not pile up values.
+pub fn Js.scope<R: ?Discard>(js: Js, body: () -> R from { body } fails E) -> R needs { Native } fails E {
+    let slot = Native.scope_open(js.iso)
+    defer Native.scope_close(slot)
+    body()?
+}
+
+/// A JavaScript value, valid until the scope it was made in ends.
+@derive(Copy)
+pub struct Value { priv raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Undefined, Null, Bool, Number, String, Function, Array, Object, Other }
+
+pub fn Value.kind(v: Value) -> Kind needs { Native } {
+    match Native.kind(v.raw) {
+        0 => .Undefined
+        1 => .Null
+        2 => .Bool
+        3 => .Number
+        4 => .String
+        5 => .Function
+        6 => .Array
+        7 => .Object
+        _ => .Other
+    }
+}
+
+/// How a script or a call ended.
+@derive(Copy)
+pub enum Outcome {
+    Value(Value)
+    /// It threw this, or did not compile.
+    Threw(Value)
+    /// A [[Stopper]] or the heap limit ended it. Call [[Isolate.resume]] before running more.
+    Terminated
+}
+
+priv fn outcome(code: i32, raw: u64) -> Outcome {
+    match code {
+        0 => .Value(Value { raw })
+        1 => .Threw(Value { raw })
+        _ => .Terminated
+    }
+}
+
+/// Runs a classic script. `name` appears in stack traces.
+pub fn Js.run(js: Js, source: str, name: str) -> Outcome needs { Native } { run_or_compile(js, source, name, false) }
+
+/// Compiles without running: `Value(undefined)`, or `Threw` with the syntax error.
+pub fn Js.check_syntax(js: Js, source: str, name: str) -> Outcome needs { Native } { run_or_compile(js, source, name, true) }
+
+priv fn run_or_compile(js: Js, source: str, name: str, compile_only: bool) -> Outcome needs { Native } {
+    let out: u64 = 0
+    let code = Native.run(js.iso, js.ctx, js.string(source).raw, js.string(name).raw, compile_only, mut out)
+    outcome(code, out)
+}
+
+/// Calls `function` with `this` as its receiver.
+pub fn Js.call(js: Js, function: Value, this: Value, args: [Value]) -> Outcome needs { Native } {
+    if !(function.kind() is .Function) { return .Threw(js.string("not a function")) }
+    let raw: Vec<u64> = []
+    for a in args { raw.push(a.raw) }
+    let out: u64 = 0
+    let code = Native.call(js.iso, js.ctx, function.raw, this.raw, raw, mut out)
+    outcome(code, out)
+}
+
+/// Runs the promise reactions that are ready. V8 never runs them by itself here.
+pub fn Js.run_microtasks(js: Js) needs { Native } { Native.run_microtasks(js.iso) }
+
+pub fn Js.global(js: Js) -> Value needs { Native } { Value { raw: Native.context_global(js.ctx) } }
+pub fn Js.undefined(js: Js) -> Value needs { Native } { Value { raw: Native.undefined(js.iso) } }
+pub fn Js.null(js: Js) -> Value needs { Native } { Value { raw: Native.null(js.iso) } }
+pub fn Js.bool(js: Js, v: bool) -> Value needs { Native } { Value { raw: Native.bool_new(js.iso, v) } }
+pub fn Js.number(js: Js, v: f64) -> Value needs { Native } { Value { raw: Native.number_new(js.iso, v) } }
+pub fn Js.object(js: Js) -> Value needs { Native } { Value { raw: Native.object_new(js.iso) } }
+
+/// The text as a JavaScript string, or the empty string when it is longer than V8 allows (about
+/// 536 million characters).
+pub fn Js.string(js: Js, text: str) -> Value needs { Native } {
+    let raw = Native.string_new(js.iso, text)
+    if raw != 0 { Value { raw } } else { Value { raw: Native.string_new(js.iso, "") } }
+}
+
+pub fn Js.is_truthy(js: Js, v: Value) -> bool needs { Native } { Native.is_true(js.iso, v.raw) }
+
+/// The number, or `None` when the value is not already one. Runs no script.
+pub fn Value.as_number(v: Value) -> Option<f64> needs { Native } {
+    if v.kind() is .Number { .Some(Native.number_of(v.raw)) } else { .None }
+}
+
+/// `String(v)`. This can run the page's `toString`; `None` means that threw. A lone surrogate becomes
+/// U+FFFD.
+pub fn Js.to_text(js: Js, v: Value) -> Option<str> needs { Native } {
+    let s = Native.to_string(js.iso, js.ctx, v.raw)
+    if s == 0 { return .None }
+    let bytes = Vec.zeroed_u8(Native.string_len(js.iso, s))
+    let written = Native.string_write(js.iso, s, mut bytes.view_of_mut())
+    bytes.truncate(written)
+    match try bytes.into_str() { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// `object[key]`, or `None` when `object` is not an object or its getter threw.
+pub fn Js.get(js: Js, object: Value, key: str) -> Option<Value> needs { Native } {
+    if !is_object(object) { return .None }
+    let raw = Native.get(js.iso, js.ctx, object.raw, js.string(key).raw)
+    if raw == 0 { .None } else { .Some(Value { raw }) }
+}
+
+/// Whether `object[key] = v` worked.
+pub fn Js.set(js: Js, object: Value, key: str, v: Value) -> bool needs { Native } {
+    is_object(object) && Native.set(js.iso, js.ctx, object.raw, js.string(key).raw, v.raw)
+}
+
+priv fn is_object(v: Value) -> bool needs { Native } { v.kind() is .Function | .Array | .Object }
+
+/// A function whose body is Blood. Declare the callback with `@c_fn`, and wrap its first argument
+/// with [[Call.from_raw]]. `data` comes back as its second argument.
+pub fn Js.function(js: Js, callback: std.ffi.CFn<fn(u64, u64) -> ()>, data: u64) -> Value needs { Native } {
+    Value { raw: Native.function_new(js.iso, js.ctx, callback, data) }
+}
+
+/// One call from JavaScript into Blood, valid only while the callback runs.
+@derive(Copy)
+pub struct Call { priv info: u64 }
+
+/// Wraps the first argument V8 passed to a callback. Any other number is undefined behaviour.
+pub fn Call.from_raw(info: u64) -> Call needs { std.Unsafe } { Call { info } }
+
+pub fn Call.js(c: Call) -> Js needs { Native } {
+    let iso = Native.info_isolate(c.info)
+    Js { iso, ctx: Native.current_context(iso) }
+}
+
+pub fn Call.len(c: Call) -> u64 needs { Native } { Native.info_len(c.info).to_u64() }
+
+/// Argument `i`, or `undefined` past the last one, as in JavaScript.
+pub fn Call.arg(c: Call, i: u64) -> Value needs { Native } { Value { raw: Native.info_arg(c.info, i.to_i32()) } }
+
+pub fn Call.this(c: Call) -> Value needs { Native } { Value { raw: Native.info_this(c.info) } }
+
+/// Sets what the call returns. A callback that never does returns `undefined`.
+pub fn Call.finish(c: Call, v: Value) needs { Native } { Native.info_return(c.info, v.raw) }
+
+/// Makes the call throw a `TypeError`. Return from the callback right after.
+pub fn Call.throw_type_error(c: Call, message: str) needs { Native } {
+    let js = c.js()
+    Native.throw_type_error(js.iso, js.string(message).raw)
+}
+
+/// A value kept past its scope, until it is closed.
+pub linear struct Global { priv raw: u64 }
+
+pub fn Js.keep(js: Js, v: Value) -> Global needs { Native } { Global { raw: Native.global_new(js.iso, v.raw) } }
+
+pub fn Js.open(js: Js, g: Global) -> Value needs { Native } { Value { raw: Native.global_get(js.iso, g.raw) } }
+
+pub fn Global.close(move g: Global) needs { Native } {
+    let Global { raw } = g
+    Native.global_free(raw)
+}

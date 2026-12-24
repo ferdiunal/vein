@@ -1,0 +1,153 @@
+/// Requests, and the exact bytes they become.
+///
+/// `Host` comes first, as RFC 9110 advises, then `Connection` and `Content-Length`, as Chrome writes them,
+/// then the caller's own headers in their order.
+namespace wire
+
+pub struct Request {
+    /// Sent as it is, so `get` is not `GET`.
+    pub method: str
+    pub url: std.url.Url
+    /// `Content-Length` and `Transfer-Encoding` in here are not sent: this package measures the body itself,
+    /// because a wrong length would let the body start a request of its own.
+    pub headers: Headers
+    pub body: Vec<u8> = []
+    /// For everything: finding the address, connecting, every try, and reading the body to its end.
+    pub timeout: Option<std.time.Duration> = .Some(std.time.Duration { ns: 30_000_000_000 })
+    /// The most that the decoded body may have, in bytes.
+    pub max_body: u64 = 104_857_600
+    /// Whether to send a `GET`, `HEAD` or `OPTIONS` without a body up to twice more when the connection
+    /// fails or the server is overloaded.
+    pub retry: bool = true
+}
+
+/// A request without a body. Credentials in the URL become an `Authorization` header.
+pub fn Request.new(method: str, url: std.url.Url) -> Request {
+    let headers = Headers.new()
+    if !url.userinfo.is_empty() {
+        let auth = basic_auth(percent_decode(url.username()), percent_decode(url.password()))
+        push_field(mut headers, "Authorization", std.bytes.of_str(auth))
+    }
+    Request { method: method.clone(), url: url.clone(), headers }
+}
+
+priv fn basic_auth(user: [u8], password: [u8]) -> str {
+    let both = user.to_vec()
+    both.push(':')
+    both.push_bytes(password)
+    let text = "Basic "
+    std.enc.push_base64(mut text, both, both.len(), .Standard)
+    text
+}
+
+/// Decodes `%XX`. An escape that is not one stays as it is, as in browsers.
+priv fn percent_decode(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() {
+            if hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
+                out.push((high * 16 + low).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Refuses what cannot go on the wire. Anyone can write the fields of a URL, so this keeps a line break in
+/// one from starting a header of its own.
+priv fn check_request(req: Request) fails { Error } {
+    let url = req.url
+    if url.scheme != "http" && url.scheme != "https" { fail error(.Invalid, "only http and https URLs can be requested") }
+    if url.host.is_empty() || !is_plain(url.host, "/?#@\\") { fail error(.Invalid, "the URL has no usable host") }
+    if !url.path.starts_with("/") || !is_plain(url.path, "?#") || !is_plain(url.query ?? "", "#") {
+        fail error(.Invalid, "the URL has a character that cannot be sent")
+    }
+    if !is_token_text(std.bytes.of_str(req.method)) || req.method == "CONNECT" { fail error(.Invalid, "the method cannot be sent") }
+}
+
+/// Whether `s` is visible ASCII without any of `except`.
+priv fn is_plain(s: str, except: str) -> bool {
+    let bad = std.bytes.of_str(except)
+    for b in std.bytes.of_str(s) {
+        if b <= ' ' || b >= 127 || bad.view_of().find_byte(0, bad.len(), b) < bad.len() { return false }
+    }
+    true
+}
+
+/// Whether sending it twice does no harm.
+priv fn is_repeatable(req: Request) -> bool {
+    (req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS") && req.body.is_empty()
+}
+
+/// Builds the request line and the headers. `proxy` is set when an HTTP proxy gets the request itself and
+/// not a tunnel. It then needs the whole URL.
+priv fn build_head(req: Request, proxy: Option<Proxy>) -> Vec<u8> {
+    let url = req.url
+    let head = std.bytes.of_str(req.method)
+    head.push(' ')
+    if proxy is .Some(_) { head.push_str("${url.scheme}://${authority(url)}") }
+    head.push_str(url.path)
+    if url.query is .Some(q) {
+        head.push('?')
+        head.push_str(q)
+    }
+    head.push_str(" HTTP/1.1\r\n")
+
+    let h = req.headers.clone()
+    push_first(mut head, mut h, "Host", authority(url))
+    push_first(mut head, mut h, "Connection", "keep-alive")
+    h.remove("content-length")
+    h.remove("transfer-encoding")
+    let len = req.body.len()
+    // Servers may wait for a body after these methods, so they are told that none comes.
+    if len > 0 || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        push_line(mut head, "Content-Length", std.bytes.of_str("$len"))
+    }
+    if proxy is .Some(p) && p.scheme is .Http | .Https && p.login is .Some((user, password)) {
+        push_first(mut head, mut h, "Proxy-Authorization", basic_auth(user, password))
+    }
+    h.for_each { name, value => push_line(mut head, name, value) }
+    if !h.contains("accept") { push_line(mut head, "Accept", b"*/*") }
+    if !h.contains("accept-encoding") {
+        // A part of a compressed body cannot be decoded alone, so browsers ask for a plain one.
+        let offer = if h.contains("range") { "identity" } else { ACCEPT_ENCODING }
+        push_line(mut head, "Accept-Encoding", std.bytes.of_str(offer))
+    }
+    head.push_str("\r\n")
+    head
+}
+
+/// Writes the caller's fields named `name` now, or else one with the value `usual`.
+priv fn push_first(mut head: Vec<u8>, mut h: Headers, name: str, usual: str) {
+    if !h.contains(name) { return push_line(mut head, name, std.bytes.of_str(usual)) }
+    for value in h.values(name) { push_line(mut head, name, value) }
+    h.remove(name)
+}
+
+priv fn push_line(mut head: Vec<u8>, name: str, value: [u8]) {
+    head.push_str(name)
+    head.push_str(": ")
+    head.push_bytes(value)
+    head.push_str("\r\n")
+}
+
+/// `host` or `host:port`, without the scheme's own port.
+priv fn authority(url: std.url.Url) -> str {
+    if url.port is .Some(p) && p != default_port(url.scheme) { return "${url.host}:$p" }
+    url.host.clone()
+}
+
+priv fn default_port(scheme: str) -> u16 { if scheme == "https" { 443 } else { 80 } }
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? default_port(url.scheme) }
+
+/// The host as TLS and name lookups want it: no brackets around an IPv6 address.
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}

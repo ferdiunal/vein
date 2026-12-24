@@ -1,0 +1,235 @@
+/// The DOM arena: every node of a document, its shadow trees and its detached subtrees.
+///
+/// A method that can change the tree, or fill one of its caches, takes `mut t`.
+namespace dom
+
+pub struct DomTree {
+    priv nodes: Vec<Node>
+    priv free_list: Vec<u32> = []
+    /// Identities of reused slots. A slot that was never reused has generation 0 and no entry.
+    priv reused: Map<NodeId, u64>
+    priv next_generation: u64 = 0
+    /// Scripts that end of file left already started. The state follows the node, not its markup.
+    priv started_scripts: Set<NodeId>
+    priv incomplete_document: bool = false
+    priv document: NodeId
+    /// Keyed with a per-tree secret: a page chooses its own ids and tag names.
+    priv id_index: std.SecureMap<str, NodeId>
+    /// Every element local name this arena has ever allocated. It only grows, so a name missing here
+    /// cannot be in the tree, and a selector can skip scanning for it.
+    priv element_names: std.SecureMap<str, ()>
+    priv hash_key: std.crypto.SipKey
+    priv form_states: Map<NodeId, FormControlState>
+    /// Only parser-associated controls outside their form's subtree need an entry.
+    priv parser_form_owners: Map<NodeId, NodeId>
+    priv form_ids: Map<NodeId, std.SecureMap<str, NodeId>>
+    priv form_lists: Map<NodeId, Vec<NodeId>>
+    priv form_generation: u64 = 0
+    priv form_watched: bool = false
+    priv sheets: Map<NodeId, ExternalStylesheet>
+    priv font_owners: Set<NodeId>
+    priv sheet_generation: u64 = 0
+    priv hovered: Option<NodeId> = .None
+    priv focused: Option<NodeId> = .None
+    /// Shadow roots are arena nodes with their own child list, kept outside the ordinary parent
+    /// links so a light-tree walk never enters a shadow tree by accident.
+    priv shadow_roots: Map<NodeId, ShadowRoot>
+    priv shadow_by_host: Map<NodeId, NodeId>
+    /// Parsing a full document allows declarative shadow roots; parsing a fragment does not.
+    priv declarative_shadow: bool = false
+    /// In quirks mode CSS class and id selectors ignore ASCII case.
+    priv quirks: bool = false
+    priv mutations: u64 = 0
+    /// The last parser parent and child with their depths. Any other tree change clears it.
+    priv depth_cache: Option<DepthPair> = .None
+}
+
+@derive(Copy, Eq)
+pub struct DepthPair {
+    pub parent: NodeId
+    pub parent_depth: u64
+    pub child: NodeId
+    pub child_depth: u64
+}
+
+/// An empty document whose string indexes use a fixed key. Use [[DomTree.with_key]] for a page from
+/// the network, so it cannot choose ids that collide.
+pub fn DomTree.new() -> DomTree { DomTree.with_key(std.crypto.SipKey.from_bytes([0; 16])) }
+
+pub fn DomTree.with_key(key: std.crypto.SipKey) -> DomTree {
+    let document = NodeId.new(0)
+    DomTree {
+        nodes: [Node { id: document, connected: true, data: .Document }],
+        reused: Map.new(),
+        started_scripts: Set.new(),
+        document,
+        id_index: std.SecureMap.with_key(key),
+        element_names: std.SecureMap.with_key(key),
+        hash_key: key,
+        form_states: Map.new(),
+        parser_form_owners: Map.new(),
+        form_ids: Map.new(),
+        form_lists: Map.new(),
+        sheets: Map.new(),
+        font_owners: Set.new(),
+        shadow_roots: Map.new(),
+        shadow_by_host: Map.new(),
+    }
+}
+
+pub fn DomTree.document(t: DomTree) -> NodeId { t.document }
+
+/// Counts every edit, including native ones that do not pass through JavaScript.
+pub fn DomTree.mutation_generation(t: DomTree) -> u64 { t.mutations }
+
+priv fn touch(mut t: DomTree) { t.mutations = t.mutations.wrapping_add(1) }
+
+/// The node in this slot, or `None` when the id is out of range or freed.
+pub fn DomTree.node(t: DomTree, id: NodeId) -> Option<view Node> {
+    let i = id.index()
+    if i < t.nodes.len() && t.nodes[i].live { .Some(t.nodes[i]) } else { .None }
+}
+
+pub fn DomTree.contains(t: DomTree, id: NodeId) -> bool {
+    let i = id.index()
+    i < t.nodes.len() && t.nodes[i].live
+}
+
+priv fn parent_of(t: DomTree, id: NodeId) -> Option<NodeId> {
+    match t.node(id) { .Some(n) => n.parent, .None => .None }
+}
+
+/// Live nodes, attached or not.
+pub fn DomTree.len(t: DomTree) -> u64 { t.nodes.len() - t.free_list.len() }
+
+pub fn DomTree.is_empty(t: DomTree) -> bool { t.len() <= 1 }
+
+/// Slots, live and freed. A well-formed walk visits at most this many nodes, so every walk here
+/// stops at this count instead of spinning on a corrupted tree.
+pub fn DomTree.node_slot_count(t: DomTree) -> u64 { t.nodes.len() }
+
+pub fn DomTree.set_quirks(mut t: DomTree, quirks: bool) {
+    touch(mut t)
+    t.quirks = quirks
+}
+
+pub fn DomTree.is_quirks(t: DomTree) -> bool { t.quirks }
+
+/// Whether end of file inside the script's text left it already started, even before a JavaScript
+/// realm exists.
+pub fn DomTree.parser_script_already_started(t: DomTree, id: NodeId) -> bool { t.started_scripts.contains(id) }
+
+pub fn DomTree.has_parser_started_scripts(t: DomTree) -> bool { !t.started_scripts.is_empty() }
+
+pub fn DomTree.mark_parser_script_started(mut t: DomTree, id: NodeId) {
+    touch(mut t)
+    let _ = t.started_scripts.insert(id)
+}
+
+pub fn DomTree.is_document_incomplete(t: DomTree) -> bool { t.incomplete_document }
+
+pub fn DomTree.mark_document_incomplete(mut t: DomTree, incomplete: bool) {
+    touch(mut t)
+    t.incomplete_document = incomplete
+}
+
+pub fn DomTree.set_allow_declarative_shadow_roots(mut t: DomTree, allow: bool) {
+    touch(mut t)
+    t.declarative_shadow = allow
+}
+
+pub fn DomTree.allows_declarative_shadow_roots(t: DomTree) -> bool { t.declarative_shadow }
+
+pub fn DomTree.parser_depth_cache(t: DomTree) -> Option<DepthPair> { t.depth_cache }
+
+pub fn DomTree.set_parser_depth_cache(mut t: DomTree, pair: Option<DepthPair>) { t.depth_cache = pair }
+
+/// Whether an element with this local name was ever allocated here. `false` is exact; `true` may
+/// refer to a detached or freed node.
+pub fn DomTree.may_contain_element_named(t: DomTree, local: str) -> bool { t.element_names.contains_str(local) }
+
+/// Allocates a detached node.
+pub fn DomTree.new_node(mut t: DomTree, move data: NodeData) -> NodeId {
+    touch(mut t)
+    let id = match t.free_list.try_pop() {
+        .Some(slot) => {
+            t.next_generation = std.num.max(t.next_generation.wrapping_add(1), 1)
+            t.reused.insert(NodeId.new(slot), t.next_generation)
+            NodeId.new(slot)
+        }
+        .None => NodeId.new(t.nodes.len().to_u32())
+    }
+    index_new_element(mut t, id, data)
+    let node = Node { id, data: move data }
+    if id.index() < t.nodes.len() { t.nodes[id.index()] = move node } else { t.nodes.push(move node) }
+    id
+}
+
+priv fn index_new_element(mut t: DomTree, id: NodeId, data: NodeData) {
+    match data {
+        .Element(e) => {
+            if !t.element_names.contains_str(e.name.local) { t.element_names.insert(e.name.local.clone(), ()) }
+            for a in e.attrs {
+                if a.name.local != "id" { continue }
+                // Keep the first element created with an id. Parse order is document order, so
+                // `getElementById` finds the first of several duplicates, as the spec asks.
+                if !t.id_index.contains_str(a.value) { t.id_index.insert(a.value.clone(), id) }
+                break
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The identity of this allocation of the slot, or `None` when the slot is empty.
+pub fn DomTree.node_allocation_generation(t: DomTree, id: NodeId) -> Option<u64> {
+    if !t.contains(id) { return .None }
+    .Some(t.reused.lookup(id) ?? 0)
+}
+
+@derive(Eq)
+priv struct FormOwnershipKey {
+    tag: Option<QualName>
+    id: Option<str>
+    form: Option<str>
+    connected: bool
+    links: [Option<NodeId>; 5]
+}
+
+priv fn owned_attribute(n: Node, name: str) -> Option<str> {
+    match n.get_attribute(name) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+priv fn form_ownership_key(n: Node) -> FormOwnershipKey {
+    FormOwnershipKey {
+        tag: match n.as_element() { .Some(name) => .Some(name.to_owned()), .None => .None },
+        id: owned_attribute(n, "id"),
+        form: owned_attribute(n, "form"),
+        connected: n.connected,
+        links: [n.parent, n.first_child, n.last_child, n.prev_sibling, n.next_sibling],
+    }
+}
+
+/// Runs `edit` on a node and invalidates whatever the edit made stale. Returns `false` when there is
+/// no such node.
+pub fn DomTree.with_node_mut(mut t: DomTree, id: NodeId, edit: (mut Node) -> ()) -> bool {
+    t.depth_cache = .None
+    touch(mut t)
+    if !t.contains(id) { return false }
+    let i = id.index()
+    if t.nodes[i].is_text() { invalidate_cssom_source(mut t, id) }
+    let cached = t.form_watched || !t.form_ids.is_empty() || !t.form_lists.is_empty()
+    let old_key: Option<FormOwnershipKey> = if cached { .Some(form_ownership_key(t.nodes[i])) } else { .None }
+    let has_owner = t.parser_form_owners.contains(id)
+    let old_form: Option<str> = if has_owner { owned_attribute(t.nodes[i], "form") } else { .None }
+    edit(mut t.nodes[i])
+    if has_owner && owned_attribute(t.nodes[i], "form") != old_form { let _ = t.parser_form_owners.remove(id) }
+    if old_key is .Some(key) && form_ownership_key(t.nodes[i]) != key { invalidate_form_caches(mut t) }
+    true
+}
+
+pub fn DomTree.update_id_index(mut t: DomTree, id: NodeId, old_id: Option<str>, new_id: Option<str>) {
+    touch(mut t)
+    if old_id is .Some(old) { let _ = t.id_index.remove(old) }
+    if new_id is .Some(new) { t.id_index.insert(new.clone(), id) }
+}

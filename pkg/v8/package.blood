@@ -1,0 +1,14 @@
+/// V8, the C++ JavaScript engine, behind a C interface of our own (`shim.cc`).
+Package {
+    name: "v8"
+    caps: []
+    test_caps: [.Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["bv8_*", "v8_test_*"]
+        linux: Link {
+            c_sources: ["shim.cc"]
+            c_flags: ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["v8", "v8_libplatform", "stdc++"]
+        }
+    }
+}

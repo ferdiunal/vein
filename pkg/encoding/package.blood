@@ -1,0 +1,5 @@
+/// The WHATWG Encoding Standard, and finding out which encoding a response has.
+Package {
+    name: "encoding"
+    caps: []
+}

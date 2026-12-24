@@ -1,0 +1,16 @@
+/// An HTTP client: it moves requests and responses over TCP and TLS, and knows no policy. Redirects,
+/// cookies and caching belong to its caller.
+Package {
+    name: "wire"
+    caps: [.Net, .Clock, .Fs]
+    test_caps: [.Scheduler, .Process]
+    deps: [Dep { name: "brotli" }]
+    ffi: Ffi {
+        symbols: ["vwire_*"]
+        linux: Link {
+            c_sources: ["shim.c", "lookup.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

@@ -1,0 +1,49 @@
+/// One response turned into a page, and what a crawler or a test wants to know about it.
+namespace e2e
+
+pub struct Response {
+    pub status: str = ""
+    pub content_type: str = ""
+    pub coding: str = ""
+    pub cookies: Vec<str> = []
+    pub body: Vec<u8> = []
+}
+
+/// A decoded body may take this much. A page never needs it, and a small hostile body cannot pass it.
+priv const MAX_PAGE: u64 = 64 << 20
+
+/// The body without its content coding, or `None` when it is damaged or too large.
+priv fn plain_body(r: Response) -> Option<Vec<u8>> {
+    match r.coding {
+        "" | "identity" => .Some(r.body.clone())
+        "br" => try brotli.decompress(r.body, MAX_PAGE)
+        "gzip" => try std.compress.gzip.decompress(r.body, MAX_PAGE)
+        _ => .None
+    }
+}
+
+/// The page in a response: content coding, character encoding, then the HTML parser.
+pub fn open_page(r: Response) -> Option<dom.DomTree> {
+    let .Some(bytes) = plain_body(r) else { return .None }
+    let content_type: Option<str> = if r.content_type == "" { .None } else { .Some(r.content_type.clone()) }
+    .Some(html.parse_html(encoding.decode_response(bytes, content_type)))
+}
+
+/// The text of the first element that matches, without the white space around it. "" without one.
+pub fn text_of(t: dom.DomTree, selector: str) -> str {
+    let found: Option<Option<dom.NodeId>> = try selectors.query_selector(t, selector)
+    match found { .Some(.Some(id)) => t.text_content(id).trim(), _ => "" }
+}
+
+/// How many elements match. Zero for a selector that does not parse.
+pub fn count_of(t: dom.DomTree, selector: str) -> u64 {
+    let found: Option<Vec<dom.NodeId>> = try selectors.query_selector_all(t, selector)
+    match found { .Some(all) => all.len(), .None => 0 }
+}
+
+pub fn attribute_of(t: dom.DomTree, selector: str, name: str) -> str {
+    let found: Option<Option<dom.NodeId>> = try selectors.query_selector(t, selector)
+    let .Some(.Some(id)) = found else { return "" }
+    let .Some(n) = t.node(id) else { return "" }
+    match n.get_attribute(name) { .Some(v) => v.to_owned(), .None => "" }
+}

@@ -1,0 +1,231 @@
+/// These run real V8. The first test pins the engine: a different V8 is a different browser.
+namespace v8
+
+priv extern service TestCallbacks {
+    @c_symbol("v8_test_add")
+    fn add() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("v8_test_throw")
+    fn thrower() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("v8_test_reenter")
+    fn reenter() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+}
+
+/// `add(a, b)` returns `a + b + data`.
+@c_fn("v8_test_add")
+pub fn test_add(info: u64, data: u64) {
+    provide { std.Unsafe, Native } {
+        let c = Call.from_raw(info)
+        let a = c.arg(0).as_number() ?? 0.0
+        let b = c.arg(1).as_number() ?? 0.0
+        c.finish(c.js().number(a + b + data.to_f64()))
+    }
+}
+
+@c_fn("v8_test_throw")
+pub fn test_throw(info: u64, data: u64) {
+    provide { std.Unsafe, Native } { Call.from_raw(info).throw_type_error("no ${data}") }
+}
+
+/// Calls its first argument, as `addEventListener` and friends do.
+@c_fn("v8_test_reenter")
+pub fn test_reenter(info: u64, data: u64) {
+    provide { std.Unsafe, Native } {
+        let c = Call.from_raw(info)
+        match c.js().call(c.arg(0), c.this(), [c.js().number(data.to_f64())]) {
+            .Value(v) => c.finish(v)
+            .Threw(_) => c.finish(c.js().string("threw"))
+            .Terminated => {}
+        }
+    }
+}
+
+/// The outcome as text, so one assertion shows a value, an exception or a stop.
+priv fn show(js: Js, o: Outcome) -> str needs { Native } {
+    match o {
+        .Value(v) => js.to_text(v) ?? "?"
+        .Threw(e) => "threw ${js.to_text(e) ?? "?"}"
+        .Terminated => "terminated"
+    }
+}
+
+priv fn eval(js: Js, source: str) -> str needs { Native } { show(js, js.run(source, "test.js")) }
+
+priv fn with_js(body: Js -> () fails E) needs { Native } fails E {
+    let iso = Isolate.open(0)
+    defer Isolate.close(move iso)
+    let realm = iso.new_realm()
+    defer Realm.close(move realm)
+    realm.enter(body)?
+}
+
+test "this is V8 13.6" {
+    provide { Native } { assert version().starts_with("13.6.") }
+}
+
+test "scripts return values, throw, and fail to compile" {
+    provide { Native } {
+        with_js { js =>
+            assert eval(js, "1 + 1") == "2"
+            assert eval(js, "throw new RangeError('x')") == "threw RangeError: x"
+            assert eval(js, "let let = 1").starts_with("threw SyntaxError")
+            assert js.check_syntax("throw 1", "a.js") is .Value(_)
+            assert js.check_syntax("(", "a.js") is .Threw(_)
+            assert eval(js, "globalThis.x = 5; x") == "5"
+        }
+    }
+}
+
+test "text survives the trip both ways" {
+    provide { Native } {
+        with_js { js =>
+            for text in ["", "abc", "ğüşıöç", "a\0b", "😀", std.text.repeat("ü", 100_000)] {
+                assert (js.to_text(js.string(text)) ?? "none") == text
+            }
+            // Half a surrogate pair is legal in JavaScript and has no UTF-8 form.
+            assert eval(js, "'a\\ud800b'") == "a\u{fffd}b"
+            assert js.to_text(js.object()) is .Some(_)
+            assert eval(js, "({ toString() { throw 1 } })") == "?"
+        }
+    }
+}
+
+test "kinds, numbers and properties" {
+    provide { Native } {
+        with_js { js =>
+            assert js.undefined().kind() == .Undefined && js.null().kind() == .Null
+            assert js.bool(true).kind() == .Bool && js.object().kind() == .Object
+            assert js.number(1.5).as_number() == Option<f64>.Some(1.5)
+            assert js.string("1.5").as_number() is .None
+            let o = js.object()
+            assert js.set(o, "answer", js.number(42.0))
+            assert match js.get(o, "answer") { .Some(v) => v.as_number() == Option<f64>.Some(42.0), .None => false }
+            assert match js.get(o, "missing") { .Some(v) => v.kind() is .Undefined, .None => false }
+            assert js.get(js.undefined(), "x") is .None
+            assert !js.set(js.number(1.0), "x", js.null())
+        }
+    }
+}
+
+test "JavaScript calls Blood, with data, errors and calls back in" {
+    provide { Native, TestCallbacks } {
+        with_js { js =>
+            let g = js.global()
+            assert js.set(g, "add", js.function(TestCallbacks.add(), 100))
+            assert js.set(g, "fails", js.function(TestCallbacks.thrower(), 7))
+            assert js.set(g, "reenter", js.function(TestCallbacks.reenter(), 3))
+            assert eval(js, "add(40, 2)") == "142"
+            assert eval(js, "add()") == "100"
+            assert eval(js, "try { fails() } catch (e) { e instanceof TypeError && e.message }") == "no 7"
+            assert eval(js, "reenter(n => n * 2)") == "6"
+            assert eval(js, "reenter(() => { throw 1 })") == "threw"
+            assert eval(js, "reenter(1)") == "threw"
+            assert eval(js, "let s = 0; for (let i = 0; i < 100000; i++) s = add(s, -99); s") == "100000"
+        }
+    }
+}
+
+test "promise reactions run only when asked" {
+    provide { Native } {
+        with_js { js =>
+            assert eval(js, "globalThis.done = false; Promise.resolve().then(() => { done = true }); done") == "false"
+            assert eval(js, "done") == "false"
+            js.run_microtasks()
+            assert eval(js, "done") == "true"
+        }
+    }
+}
+
+priv fn stop_after(s: Stopper, ms: u64) needs { Native, std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+    s.stop()
+}
+
+/// What a script returns when another thread stops it after `ms`.
+priv fn stopped_after(source: str, ms: u64) -> str needs { Native, std.tasks.Tasks } {
+    let iso = Isolate.open(0)
+    let realm = iso.new_realm()
+    let stopper = iso.stopper()
+    let ended = scope {
+        let t = fork { stop_after(stopper, ms) }
+        let text = realm.enter { js => eval(js, source) }
+        let _ = t.join()
+        text
+    }
+    iso.resume()
+    let after = realm.enter { js => eval(js, "6 * 7") }
+    realm.close()
+    iso.close()
+    "$ended, then $after"
+}
+
+/// Each of these can end up in a different V8 compiler. The first two could not be stopped before
+/// `--no-use-osr`. Endless recursion that catches its own stack overflow still cannot be, whatever
+/// the setting; only a deadline on the whole process ends it.
+test "endless scripts of every shape can be stopped" {
+    provide { Native, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for source in [
+            "const k = []; while (true) k.push(new Array(1000).fill(1.5))",
+            "while (true) new Array(1000).fill(0)",
+            "const a = new Array(1000); while (true) a.fill(1.5)",
+            "while (true) {}",
+            "let s = 0; for (;;) s += [1, 2, 3].indexOf(3)",
+            "const m = new Map(); let i = 0; for (;;) m.set(i++ & 1023, i)",
+            "for (;;) JSON.stringify({ a: 1 })",
+            "for (;;) [3, 1, 2].sort()",
+            "(function () { for (;;) [1, 2, 3].map(x => x + 1) })()",
+            "(function () { const u = new Uint8Array(4096); for (;;) u.fill(1) })()",
+            "(function () { for (;;) /a+b/.test('aaaaaaaac') })()",
+        ] {
+            std.test.assert_eq(source, stopped_after(source, 250), "terminated, then 42")
+        }
+    }
+}
+
+test "a script that fills the heap is stopped, not the process" {
+    provide { Native } {
+        let iso = Isolate.open(32 << 20)
+        let realm = iso.new_realm()
+        let hog = "const keep = []; while (true) keep.push(new Array(1000).fill(1.5))"
+        assert realm.enter({ js => eval(js, hog) }) == "terminated"
+        assert iso.take_heap_limit_hit() && !iso.take_heap_limit_hit()
+        iso.resume()
+        assert realm.enter({ js => eval(js, "'alive'") }) == "alive"
+        realm.close()
+        iso.close()
+    }
+}
+
+test "realms are separate, and a kept value outlives its scope" {
+    provide { Native } {
+        let iso = Isolate.open(0)
+        let a = iso.new_realm()
+        let b = iso.new_realm()
+        assert a.enter({ js => eval(js, "globalThis.secret = 1; typeof secret") }) == "number"
+        assert b.enter({ js => eval(js, "typeof secret") }) == "undefined"
+        let kept = a.enter { js =>
+            match js.run("({ n: 9 })", "t.js") { .Value(v) => js.keep(v), _ => js.keep(js.null()) }
+        }
+        let n = a.enter { js => match js.get(js.open(kept), "n") { .Some(v) => v.as_number() ?? 0.0, .None => 0.0 } }
+        assert n == 9.0
+        kept.close()
+        a.close()
+        b.close()
+        iso.close()
+    }
+}
+
+test "scopes release their values" {
+    provide { Native } {
+        let iso = Isolate.open(64 << 20)
+        let realm = iso.new_realm()
+        // 2 GB of strings in all. Without the inner scope this would hit the 64 MB limit.
+        let text = std.text.repeat("x", 100_000)
+        let ok = realm.enter { js =>
+            for _ in 0..20_000 { js.scope { => let _ = js.string(text) } }
+            eval(js, "'ok'")
+        }
+        assert ok == "ok"
+        realm.close()
+        iso.close()
+    }
+}

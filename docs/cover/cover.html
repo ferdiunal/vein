@@ -1,0 +1,165 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vein</title>
+<style>
+  html, body { margin: 0; background: #dfe2e3 }
+  main { position: relative; width: 1280px; height: 640px; overflow: hidden; color: #11161a }
+  canvas { position: absolute; inset: 0; width: 1280px; height: 640px }
+  h1 { position: absolute; left: 66px; top: 168px; margin: 0; font: 700 196px/1 'Nimbus Sans', Helvetica, Arial, sans-serif; letter-spacing: -7px }
+  p { position: absolute; margin: 0; white-space: nowrap }
+  .slogan { left: 79px; top: 360px; font: 400 27px/1.3 'Nimbus Sans', Helvetica, Arial, sans-serif; letter-spacing: -.2px }
+  .note { font: 400 16px/1.5 'Adwaita Mono', 'DejaVu Sans Mono', monospace }
+  .hit { color: #b80d28; font-weight: 600 }
+</style>
+<main>
+  <canvas width="2560" height="1280"></canvas>
+  <h1>Vein</h1>
+  <p class="slogan">written in Blood, flows like a vein</p>
+  <p class="note hit" id="hit">a[title="Blood"]</p>
+</main>
+<script>
+const tree = "TREE"
+const film = document.querySelector('canvas').getContext('2d', { willReadFrequently: true })
+const c = film
+c.scale(2, 2)
+
+// The same picture every time.
+let seed = 7
+const random = () => ((seed = (seed * 48271) % 2147483647) / 2147483647)
+
+// The film: brighter in the middle, darker where less light came through.
+const light = c.createRadialGradient(840, 300, 60, 840, 320, 780)
+light.addColorStop(0, '#f1f3f3'); light.addColorStop(.55, '#dfe2e3'); light.addColorStop(1, '#b9bfc2')
+c.fillStyle = light
+c.fillRect(0, 0, 1280, 640)
+
+// One place for every leaf, spread evenly over the shape of an organ.
+const inside = (x, y) => {
+  const u = (x - 868) / 372, v = (y - 318) / 288, a = Math.atan2(v, u)
+  return Math.hypot(u, v) < .93 + .05 * Math.sin(3 * a + 1) + .035 * Math.sin(7 * a) - .16 * Math.exp(-(((Math.abs(a) - Math.PI) / .3) ** 2))
+}
+const places = []
+{
+  const step = Math.sqrt((Math.PI * 372 * 288 * .84) / tree.leaves)
+  for (let y = 0; y < 640; y += step) for (let x = 440; x < 1280; x += step) {
+    const px = x + (random() - .5) * step * 1.1, py = y + (random() - .5) * step * 1.1
+    if (inside(px, py)) places.push([px, py])
+  }
+}
+
+const vessels = []
+const radius = (leaves) => .33 * Math.cbrt(leaves)
+const middle = (set) => {
+  let x = 0, y = 0
+  for (const p of set) { x += p[0]; y += p[1] }
+  return [x / set.length, y / set.length]
+}
+
+// Gives the subtrees in `list` the places in `set`. Vessels only ever part in two, across their direction.
+function grow(from, heading, list, set) {
+  while (list.length === 1 && list[0].children) list = list[0].children
+  if (!set.length) return
+  const leaves = list.reduce((n, t) => n + t.leaves, 0)
+  const hit = list.some((t) => t.hit)
+  const [mx, my] = middle(set)
+  if (list.length === 1) return void vessels.push({ from, heading, to: set[0], leaves, hit, end: true })
+  const far = Math.hypot(mx - from[0], my - from[1])
+  const share = leaves > 400 ? .34 : .46
+  const to = [from[0] + (mx - from[0]) * share, from[1] + (my - from[1]) * share]
+  let ax = mx - from[0], ay = my - from[1]
+  // With the place in the middle of its leaves, any direction would do. Take the long one.
+  if (far < 6) { const xs = set.map((p) => p[0]), ys = set.map((p) => p[1]); Math.max(...xs) - Math.min(...xs) > Math.max(...ys) - Math.min(...ys) ? ([ax, ay] = [0, 1]) : ([ax, ay] = [1, 0]) }
+  // A long strip is cut across its length. Otherwise its vessels would all run side by side.
+  const span = (ux, uy) => { let lo = Infinity, hi = -Infinity; for (const p of set) { const d = p[0] * ux + p[1] * uy; lo = Math.min(lo, d); hi = Math.max(hi, d) } return hi - lo }
+  const size = Math.hypot(ax, ay) || 1
+  if (span(ax / size, ay / size) > 1.9 * span(-ay / size, ax / size)) [ax, ay] = [-ay, ax]
+  const next = [to[0] - from[0], to[1] - from[1]]
+  vessels.push({ from, heading, to, leaves, hit })
+  // Two parts with about the same number of leaves.
+  let left = 0, cut = 0
+  while (cut < list.length - 1 && (cut === 0 || left + list[cut].leaves / 2 < leaves / 2)) left += list[cut++].leaves
+  const order = [...set].sort((p, q) => (p[0] * -ay + p[1] * ax) - (q[0] * -ay + q[1] * ax))
+  let parts = [list.slice(0, cut), list.slice(cut)]
+  // The red vessel keeps to the upper right, so that it ends at the rim and its label has room.
+  if (hit) {
+    const outward = ([x, y]) => x * .55 - y
+    const red = parts[0].some((t) => t.hit) ? 0 : 1
+    const n = Math.round((order.length * left) / leaves)
+    const sides = [middle(order.slice(0, Math.max(1, n))), middle(order.slice(Math.min(order.length - 1, n)))]
+    if (outward(sides[red]) < outward(sides[1 - red])) { parts = [parts[1], parts[0]]; left = leaves - left }
+  }
+  const at = Math.max(1, Math.min(order.length - 1, Math.round((order.length * left) / leaves)))
+  grow(to, next, parts[0], order.slice(0, at))
+  grow(to, next, parts[1], order.slice(at))
+}
+const START = [528, 452]
+grow(START, [60, -14], [tree], places)
+
+// A vessel leaves in the direction of the one before it and bends towards its end.
+function trace(v) {
+  const [x0, y0] = v.from, [x1, y1] = v.to, d = Math.hypot(x1 - x0, y1 - y0), h = Math.hypot(...v.heading) || 1
+  const bx = x0 + (v.heading[0] / h) * d * .42, by = y0 + (v.heading[1] / h) * d * .42
+  const wave = (random() - .5) * d * .12, nx = -(y1 - y0) / (d || 1), ny = (x1 - x0) / (d || 1)
+  const line = []
+  const steps = Math.max(4, Math.ceil(d / 5))
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, a = (1 - t) ** 2, b = 2 * t * (1 - t), s = wave * Math.sin(t * Math.PI * 2)
+    line.push([a * x0 + b * bx + t * t * x1 + nx * s, a * y0 + b * by + t * t * y1 + ny * s])
+  }
+  return line
+}
+for (const v of vessels) v.line = trace(v)
+
+function draw(v, color, more = 0, c = film) {
+  c.strokeStyle = color
+  c.lineCap = 'round'
+  const r = radius(v.leaves), thin = v.end ? r * .55 : r * .93
+  for (let i = 1; i < v.line.length; i++) {
+    c.lineWidth = 2 * (r + (thin - r) * (i / v.line.length)) + more
+    c.beginPath(); c.moveTo(...v.line[i - 1]); c.lineTo(...v.line[i]); c.stroke()
+  }
+}
+
+// The catheter: one line from the edge of the film to where the tree starts, under the name.
+const catheter = []
+for (let i = 0; i <= 80; i++) { const t = i / 80; catheter.push([-10 + t * 538, 452 + 9 * Math.sin(t * 5.2) * (1 - t)]) }
+const trunk = { line: catheter, leaves: tree.leaves, hit: true }
+
+vessels.sort((a, b) => a.leaves - b.leaves)
+c.globalCompositeOperation = 'multiply'
+// Shadows: drawn once on a sheet of their own, then blurred as a whole.
+function shadow(blur, least, color, more, strength) {
+  const sheet = new OffscreenCanvas(2560, 1280).getContext('2d')
+  sheet.scale(2, 2)
+  for (const v of vessels) if (v.leaves > least) draw(v, color, more, sheet)
+  c.save()
+  c.setTransform(1, 0, 0, 1, 0, 0)
+  c.filter = `blur(${blur * 2}px)`
+  c.globalAlpha = strength
+  c.drawImage(sheet.canvas, 0, 0)
+  c.restore()
+}
+shadow(24, 12, '#4a5a64', 14, .5)
+shadow(3, 60, '#141c22', 2, .45)
+// Thin vessels hold less of the dye.
+for (const v of vessels) draw(v, `rgba(17,23,27,${Math.min(.94, .4 + .12 * Math.cbrt(v.leaves))})`)
+
+c.globalCompositeOperation = 'source-over'
+const path = [trunk, ...vessels.filter((v) => v.hit).sort((a, b) => b.leaves - a.leaves)]
+for (const v of path) {
+  const width = Math.max(1.5, radius(v.leaves))
+  c.strokeStyle = '#c40f2c'; c.lineCap = 'round'; c.lineJoin = 'round'; c.lineWidth = width * 2
+  c.beginPath(); v.line.forEach((p, i) => (i ? c.lineTo(...p) : c.moveTo(...p))); c.stroke()
+}
+const [ex, ey] = path[path.length - 1].to
+c.fillStyle = '#c40f2c'; c.beginPath(); c.arc(ex, ey, 4, 0, 7); c.fill()
+c.lineWidth = 2; c.beginPath(); c.arc(ex, ey, 12, 0, 7); c.stroke()
+const label = document.querySelector('#hit')
+label.style.left = `${ex + 24}px`; label.style.top = `${ey - 13}px`
+
+// Grain.
+const grain = c.getImageData(0, 0, 2560, 1280)
+for (let i = 0; i < grain.data.length; i += 4) { const n = (random() - .5) * 11; grain.data[i] += n; grain.data[i + 1] += n; grain.data[i + 2] += n }
+c.putImageData(grain, 0, 0)
+document.title = `${vessels.length} vessels, end at ${ex | 0},${ey | 0}`
+</script>

@@ -1,0 +1,83 @@
+/// Advice for whoever runs Vein, when the SSRF guard blocks their own local service.
+namespace net
+
+priv const PRIVATE_NETWORK_HINT: str = "Local/private network access is blocked by the SSRF guard. For your own local services, start Vein with --allow-private-network or set VEIN_ALLOW_PRIVATE_NETWORK=1."
+
+/// The hint to show beside `error`, or `.None`. It changes no permission, so the command line, MCP and
+/// the DevTools protocol can all show it.
+///
+/// It looks at the address that was refused and never at the URL the user asked for, because a
+/// redirect can lead elsewhere. Cloud metadata and other special ranges get no advice on how to reach
+/// them.
+pub fn private_network_error_hint(error: str) -> Option<str> {
+    let text: view str = error
+    let blocked = false
+    loop {
+        if text.starts_with("Network error: ") {
+            text = text["Network error: ".len()..]
+        } else if text.starts_with("Request blocked: ") {
+            blocked = true
+            text = text["Request blocked: ".len()..]
+        } else {
+            break
+        }
+    }
+    if strip_both(text, "Access to localhost domain '", "' is not allowed") is .Some(domain) {
+        let is_local = domain.eq_ignore_ascii_case("localhost") || is_below(domain, "localhost")
+        return if is_local { .Some(PRIVATE_NETWORK_HINT) } else { .None }
+    }
+    match refused_address(text, blocked) {
+        .Some(ip) => if is_local_address(ip) { .Some(PRIVATE_NETWORK_HINT) } else { .None }
+        .None => .None
+    }
+}
+
+/// The address the guard refused.
+priv fn refused_address(text: str, blocked: bool) -> Option<std.sys.IpAddr> {
+    let ipv4: str = "Access to private/internal IP address "
+    let ipv6: str = "Access to private/internal IPv6 address "
+    if text.starts_with(ipv4) { return parse_address(strip_both(text, ipv4, " is not allowed")) }
+    if text.starts_with(ipv6) { return parse_address(strip_both(text, ipv6, " is not allowed")) }
+    if !blocked { return .None }
+    // A refusal by the resolver comes with the whole chain of transport errors, so read the last one.
+    let .Some(refusal) = after_last(text, "SSRF blocked: '") else { return .None }
+    parse_address(after_last(refusal, "' resolves to forbidden address "))
+}
+
+priv fn parse_address(text: Option<view str>) -> Option<std.sys.IpAddr> {
+    let .Some(address) = text else { return .None }
+    try std.sys.IpAddr.parse_bytes(address)
+}
+
+/// What is left of `text` without `start` and `end`, or `.None` when it lacks one of them.
+priv fn strip_both(text: str, start: str, end: str) -> Option<view str> from { text } {
+    if text.len() < start.len() + end.len() || !text.starts_with(start) || !text.ends_with(end) { return .None }
+    .Some(text[start.len()..text.len() - end.len()])
+}
+
+priv fn after_last(text: str, mark: str) -> Option<view str> from { text } {
+    let at: Option<u64> = try text.rfind(mark)
+    match at { .Some(i) => .Some(text[i + mark.len()..]), .None => .None }
+}
+
+priv fn is_local_address(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_local_v4(v4.octets())
+        .V6(v6) => {
+            let o = v6.octets()
+            // AWS keeps its IPv6 metadata service at fd00:ec2::254, inside the unique-local range.
+            let metadata: [u8; 16] = [0xfd, 0, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54]
+            if o == metadata { return false }
+            if v6 == std.sys.Ipv6Addr.LOCALHOST || (o[0] & 0xfe) == 0xfc { return true }
+            // ::ffff:a.b.c.d and ::a.b.c.d stand for an IPv4 address.
+            for i in 0..10u64 { if o[i] != 0 { return false } }
+            let is_v4 = o[10] == 0 && o[11] == 0 || o[10] == 0xff && o[11] == 0xff
+            is_v4 && is_local_v4([o[12], o[13], o[14], o[15]])
+        }
+    }
+}
+
+/// Loopback, or private in the sense of RFC 1918.
+priv fn is_local_v4(o: [u8; 4]) -> bool {
+    o[0] == 127 || o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168)
+}

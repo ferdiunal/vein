@@ -1,0 +1,50 @@
+/// What can go wrong with a request.
+namespace wire
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The request, the proxy setting or a certificate of the caller's is unusable. Nothing was sent.
+    Invalid
+    /// The [[Resolver]] refused the host.
+    Blocked
+    /// The host's name has no address.
+    Name
+    /// No server or proxy answered at any address.
+    Connect
+    /// The server's certificate was refused, or the TLS handshake failed.
+    Tls
+    /// The proxy would not open a way to the server.
+    Proxy
+    /// The connection ended before the first byte of a response.
+    Reset
+    /// The response broke off, or is not valid HTTP.
+    Protocol
+    /// The body arrived, but its compression is damaged.
+    Decode
+    /// The deadline passed.
+    Timeout
+    /// A [[Cancel]], or the end of the task's scope, stopped the request.
+    Cancelled
+    /// The decoded body is longer than the caller allows.
+    TooLarge
+}
+
+pub struct Error {
+    pub kind: ErrorKind
+    /// One line for a person, with the cause in it. It never holds a URL or a credential.
+    pub message: str
+    /// How many times the request was tried.
+    pub tries: u32 = 1
+}
+
+impl Show for Error {
+    fn show(e: Error, mut s: str) { s.push(e.message) }
+}
+
+priv fn error(kind: ErrorKind, message: str) -> Error { Error { kind, message: message.clone() } }
+
+/// Says what was being done when `e` happened.
+priv fn while_doing(what: str, e: Error) -> Error { Error { message: "$what: ${e.message}", ..e.clone() } }
+
+/// `Connection refused`, from an I/O error.
+priv fn io_text(e: std.sys.IoError) -> str { e.kind.message() }

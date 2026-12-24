@@ -1,0 +1,285 @@
+/// The rules for tags before, inside, between and after the head and the body, in a template, and in a
+/// frameset.
+namespace html
+
+/// The "anything else" step of the modes before the body: opens or closes what the token leaves out,
+/// and goes on to the next mode.
+priv fn imply(mut b: Builder) -> Outcome {
+    match b.mode {
+        .Initial => leave_initial(mut b)
+        .BeforeHtml => {
+            create_root(mut b, [])
+            again_in(mut b, .BeforeHead)
+        }
+        .BeforeHead => {
+            b.head = .Some(insert_implied(mut b, T_HEAD))
+            again_in(mut b, .InHead)
+        }
+        .InHead => {
+            pop_open(mut b)
+            again_in(mut b, .AfterHead)
+        }
+        .InHeadNoscript => {
+            pop_open(mut b)
+            again_in(mut b, .InHead)
+        }
+        _ => {
+            let _ = insert_implied(mut b, T_BODY)
+            again_in(mut b, .InBody)
+        }
+    }
+}
+
+/// A page without a doctype is in quirks mode.
+priv fn leave_initial(mut b: Builder) -> Outcome {
+    if !b.srcdoc {
+        b.in_quirks_mode = true
+        b.tree.set_quirks(true)
+    }
+    again_in(mut b, .BeforeHtml)
+}
+
+/// Whether an end tag means the document has moved on, so what is missing before it is opened.
+priv fn is_document_end_tag(key: u32) -> bool {
+    match key { T_BODY | T_HTML | T_BR => true, _ => false }
+}
+
+priv fn tag_before_html(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.start && tag.key == T_HTML {
+        create_root(mut b, std.mem.take(mut tag.attrs))
+        b.mode = .BeforeHead
+        return DONE
+    }
+    if tag.start || tag.key == T_HEAD || is_document_end_tag(tag.key) { imply(mut b) } else { DONE }
+}
+
+priv fn tag_before_head(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.start && tag.key == T_HTML { return start_tag_in_body(mut b, mut tag) }
+    if tag.start && tag.key == T_HEAD {
+        b.head = .Some(insert_html(mut b, mut tag, true))
+        b.mode = .InHead
+        return DONE
+    }
+    if tag.start || tag.key == T_HEAD || is_document_end_tag(tag.key) { imply(mut b) } else { DONE }
+}
+
+priv fn tag_in_head(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        return match tag.key {
+            T_HEAD => {
+                pop_open(mut b)
+                b.mode = .AfterHead
+                DONE
+            }
+            T_TEMPLATE => {
+                if is_open_anywhere(b, T_TEMPLATE) {
+                    generate_implied_end_tags(mut b, IMPLIED_END_ALL)
+                    close_named(mut b, T_TEMPLATE)
+                    leave_template(mut b)
+                }
+                DONE
+            }
+            _ => if is_document_end_tag(tag.key) { imply(mut b) } else { DONE }
+        }
+    }
+    match tag.key {
+        T_HTML => start_tag_in_body(mut b, mut tag)
+        T_BASE | T_BASEFONT | T_BGSOUND | T_LINK | T_META => {
+            let next: Next = if names_encoding(tag.attrs) { .Restart } else { .Continue }
+            let _ = insert_html(mut b, mut tag, false)
+            .Done(next)
+        }
+        T_TITLE => insert_with_text(mut b, mut tag, .Rcdata)
+        T_NOFRAMES | T_STYLE => insert_with_text(mut b, mut tag, .Rawtext)
+        T_NOSCRIPT => {
+            if b.scripting { return insert_with_text(mut b, mut tag, .Rawtext) }
+            let _ = insert_html(mut b, mut tag, true)
+            b.mode = .InHeadNoscript
+            DONE
+        }
+        T_SCRIPT => insert_with_text(mut b, mut tag, .Script)
+        T_TEMPLATE => open_template(mut b, mut tag)
+        T_HEAD => DONE
+        _ => imply(mut b)
+    }
+}
+
+/// Opens a `<template>`. With a `shadowrootmode` its contents become the shadow root of the current
+/// element instead, when the DOM allows that.
+priv fn open_template(mut b: Builder, mut tag: Tag) -> Outcome {
+    push_marker(mut b)
+    b.frameset_ok = false
+    b.mode = .InTemplate
+    b.template_modes.push(.InTemplate)
+    let mode = shadow_root_mode(tag.attrs)
+    let parent = match place_below(mut b, current(b)) { .LastChildOf(p) => p, .BeforeTable { table, .. } => table }
+    if mode is .Some(_) && b.open.len() > 1 && allows_declarative_shadow_root(b.tree, parent) {
+        let host = current(b).node
+        let template = create_element(mut b.tree, dom.QualName.html("template"), tag.attrs.clone())
+        if attach_declarative_shadow(mut b.tree, host, template, mode) {
+            push_open(mut b, html_entry(template, T_TEMPLATE))
+            return DONE
+        }
+    }
+    let _ = insert_html(mut b, mut tag, true)
+    DONE
+}
+
+/// What is left to do once a template is off the stack.
+priv fn leave_template(mut b: Builder) {
+    clear_formatting_to_marker(mut b)
+    let _ = b.template_modes.try_pop()
+    b.mode = reset_mode(b)
+}
+
+priv fn tag_in_head_noscript(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        return match tag.key {
+            T_NOSCRIPT => {
+                pop_open(mut b)
+                b.mode = .InHead
+                DONE
+            }
+            T_BR => imply(mut b)
+            _ => DONE
+        }
+    }
+    match tag.key {
+        T_HTML => start_tag_in_body(mut b, mut tag)
+        T_BASEFONT | T_BGSOUND | T_LINK | T_META | T_NOFRAMES | T_STYLE => tag_in_head(mut b, mut tag)
+        T_HEAD | T_NOSCRIPT => DONE
+        _ => imply(mut b)
+    }
+}
+
+priv fn tag_after_head(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        if tag.key == T_TEMPLATE { return tag_in_head(mut b, mut tag) }
+        return if is_document_end_tag(tag.key) { imply(mut b) } else { DONE }
+    }
+    match tag.key {
+        T_HTML => start_tag_in_body(mut b, mut tag)
+        T_BODY => {
+            let _ = insert_html(mut b, mut tag, true)
+            b.frameset_ok = false
+            b.mode = .InBody
+            DONE
+        }
+        T_FRAMESET => {
+            let _ = insert_html(mut b, mut tag, true)
+            b.mode = .InFrameset
+            DONE
+        }
+        T_BASE | T_BASEFONT | T_BGSOUND | T_LINK | T_META | T_NOFRAMES | T_SCRIPT | T_STYLE | T_TEMPLATE | T_TITLE => {
+            // These belong in the head even now, so it is opened again for one element.
+            let .Some(head) = b.head else { return DONE }
+            push_open(mut b, html_entry(head, T_HEAD))
+            let outcome = tag_in_head(mut b, mut tag)
+            remove_open(mut b, head, html_slot(T_HEAD))
+            outcome
+        }
+        T_HEAD => DONE
+        _ => imply(mut b)
+    }
+}
+
+/// Inside `<title>`, `<style>`, `<script>` and the like only the matching end tag arrives.
+priv fn tag_in_text(mut b: Builder, tag: Tag) -> Outcome {
+    pop_open(mut b)
+    b.mode = b.return_mode
+    .Done(if tag.key == T_SCRIPT { .Restart } else { .Continue })
+}
+
+priv fn tag_in_template(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start { return if tag.key == T_TEMPLATE { tag_in_head(mut b, mut tag) } else { DONE } }
+    let mode: Mode = match tag.key {
+        T_BASE | T_BASEFONT | T_BGSOUND | T_LINK | T_META | T_NOFRAMES | T_SCRIPT | T_STYLE | T_TEMPLATE | T_TITLE =>
+            return tag_in_head(mut b, mut tag)
+        T_CAPTION | T_COLGROUP | T_TBODY | T_TFOOT | T_THEAD => .InTable
+        T_COL => .InColumnGroup
+        T_TR => .InTableBody
+        T_TD | T_TH => .InRow
+        _ => .InBody
+    }
+    let _ = b.template_modes.try_pop()
+    b.template_modes.push(mode)
+    again_in(mut b, mode)
+}
+
+priv fn tag_after_body(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.key != T_HTML { return again_in(mut b, .InBody) }
+    if tag.start { return start_tag_in_body(mut b, mut tag) }
+    if b.context is .None { b.mode = .AfterAfterBody }
+    DONE
+}
+
+priv fn tag_in_frameset(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        if tag.key == T_FRAMESET && b.open.len() > 1 {
+            pop_open(mut b)
+            if b.context is .None && !current_is(b, T_FRAMESET) { b.mode = .AfterFrameset }
+        }
+        return DONE
+    }
+    match tag.key {
+        T_HTML => start_tag_in_body(mut b, mut tag)
+        T_FRAMESET => {
+            let _ = insert_html(mut b, mut tag, true)
+            DONE
+        }
+        T_FRAME => {
+            let _ = insert_html(mut b, mut tag, false)
+            DONE
+        }
+        T_NOFRAMES => tag_in_head(mut b, mut tag)
+        _ => DONE
+    }
+}
+
+priv fn tag_after_frameset(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.key == T_HTML && !tag.start {
+        b.mode = .AfterAfterFrameset
+        return DONE
+    }
+    if tag.key == T_HTML { return start_tag_in_body(mut b, mut tag) }
+    if tag.start && tag.key == T_NOFRAMES { tag_in_head(mut b, mut tag) } else { DONE }
+}
+
+/// Whether a head element's attributes name an encoding, which makes html5ever start its tokenizer
+/// again. The text here is decoded already, so nothing else comes of it.
+priv fn names_encoding(attrs: Vec<dom.Attribute>) -> bool {
+    if attribute(attrs, "charset") is .Some(_) { return true }
+    let .Some(kind) = attribute(attrs, "http-equiv") else { return false }
+    let .Some(content) = attribute(attrs, "content") else { return false }
+    std.text.eq_ignore_ascii_case(kind, "content-type") && has_charset(content)
+}
+
+priv fn attribute(attrs: Vec<dom.Attribute>, name: str) -> Option<view str> {
+    for i in 0..attrs.len() {
+        if attrs[i].name.local == name && attrs[i].name.ns is .None { return .Some(attrs[i].value) }
+    }
+    .None
+}
+
+/// Whether "extracting a character encoding from a meta element" finds a value after `charset=`.
+priv fn has_charset(content: str) -> bool {
+    let d: [u8] = content
+    let i: u64 = 0
+    loop {
+        let found = try std.text.find_fold_from(content, "charset", i)
+        let .Ok(at) = found else { return false }
+        i = skip_space(d, at + 7)
+        if i < d.len() && d[i] == '=' { break }
+    }
+    i = skip_space(d, i + 1)
+    if i >= d.len() { return false }
+    // A quoted value must also end.
+    if d[i] != '"' && d[i] != '\'' { return true }
+    std.bytes.find_byte(d, i + 1, d.len(), d[i]) < d.len()
+}
+
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    i
+}

@@ -1,0 +1,237 @@
+/// Moving nodes: append, insert, detach and remove, with the guards that keep the tree acyclic.
+///
+/// The guards are load-bearing. A cyclic reparent used to make every later walk loop forever and
+/// hang the engine on real sites.
+namespace dom
+
+// These skip a neighbour that does not exist, so a corrupted link cannot stop the page.
+
+priv fn set_next(mut t: DomTree, at: Option<NodeId>, to: Option<NodeId>) {
+    if at is .Some(id) && t.contains(id) { t.nodes[id.index()].next_sibling = to }
+}
+
+priv fn set_prev(mut t: DomTree, at: Option<NodeId>, to: Option<NodeId>) {
+    if at is .Some(id) && t.contains(id) { t.nodes[id.index()].prev_sibling = to }
+}
+
+priv fn set_first(mut t: DomTree, at: Option<NodeId>, to: Option<NodeId>) {
+    if at is .Some(id) && t.contains(id) { t.nodes[id.index()].first_child = to }
+}
+
+priv fn set_last(mut t: DomTree, at: Option<NodeId>, to: Option<NodeId>) {
+    if at is .Some(id) && t.contains(id) { t.nodes[id.index()].last_child = to }
+}
+
+/// Appends `child` to `parent`, moving it from wherever it was. Does nothing when the DOM would
+/// raise `HierarchyRequestError`.
+pub fn DomTree.append_child(mut t: DomTree, parent: NodeId, child: NodeId) {
+    t.depth_cache = .None
+    if parent == child || !t.contains(parent) || !t.contains(child) { return }
+    // A shadow root is never an ordinary child. Moving a host below its own root would make a cycle
+    // even though the root's parent is empty, so the walk follows root-to-host edges too.
+    if t.is_shadow_root(child) || would_create_host_including_cycle(t, parent, child) { return }
+    let parent_connected = t.nodes[parent.index()].connected
+    let child_connected = t.nodes[child.index()].connected
+    detach_for_reparent(mut t, child, child_connected && !parent_connected)
+
+    touch(mut t)
+    invalidate_cssom_source(mut t, parent)
+    let old_last = t.nodes[parent.index()].last_child
+    t.nodes[child.index()].parent = .Some(parent)
+    t.nodes[child.index()].prev_sibling = old_last
+    t.nodes[child.index()].next_sibling = .None
+    set_next(mut t, old_last, .Some(child))
+    if t.nodes[parent.index()].first_child is .None { t.nodes[parent.index()].first_child = .Some(child) }
+    t.nodes[parent.index()].last_child = .Some(child)
+    if parent_connected && !child_connected { set_subtree_connected(mut t, child, true) }
+}
+
+/// Inserts `node` just before `existing`. Inserting a node before itself does nothing.
+pub fn DomTree.insert_before(mut t: DomTree, existing: NodeId, node: NodeId) {
+    t.depth_cache = .None
+    if existing == node { return }
+    let .Some(parent) = parent_of(t, existing) else { return }
+    if !t.contains(node) || t.is_shadow_root(node) || would_create_host_including_cycle(t, parent, node) { return }
+    let parent_connected = t.is_connected(parent)
+    let was_connected = t.is_connected(node)
+    detach_for_reparent(mut t, node, was_connected && !parent_connected)
+
+    // Read this after detaching. When `node` was already just before `existing`, the old value is
+    // `node` itself, and using it would link the node to itself and hang every later sibling walk.
+    let prev = t.nodes[existing.index()].prev_sibling
+    touch(mut t)
+    t.nodes[node.index()].parent = .Some(parent)
+    t.nodes[node.index()].prev_sibling = prev
+    t.nodes[node.index()].next_sibling = .Some(existing)
+    invalidate_cssom_source(mut t, parent)
+    t.nodes[existing.index()].prev_sibling = .Some(node)
+    if prev is .None { set_first(mut t, .Some(parent), .Some(node)) } else { set_next(mut t, prev, .Some(node)) }
+    if parent_connected && !was_connected { set_subtree_connected(mut t, node, true) }
+}
+
+/// Takes a node out of its parent. The node and its subtree stay allocated.
+pub fn DomTree.detach(mut t: DomTree, id: NodeId) { detach_for_reparent(mut t, id, true) }
+
+priv fn detach_for_reparent(mut t: DomTree, id: NodeId, disconnect: bool) {
+    t.depth_cache = .None
+    invalidate_form_caches(mut t)
+    touch(mut t)
+    // The document and shadow roots have no ordinary parent, so light-tree calls cannot detach them.
+    if id == t.document || t.is_shadow_root(id) || !t.contains(id) { return }
+    let i = id.index()
+    let parent = t.nodes[i].parent
+    let prev = t.nodes[i].prev_sibling
+    let next = t.nodes[i].next_sibling
+    invalidate_cssom_source(mut t, id)
+    if parent is .Some(_) && !t.parser_form_owners.is_empty() {
+        for entry in t.parser_form_owners.entries() {
+            if t.is_inclusive_ancestor(id, entry.0) || t.is_inclusive_ancestor(id, entry.1) {
+                let _ = t.parser_form_owners.remove(entry.0)
+            }
+        }
+    }
+    if disconnect && t.nodes[i].connected {
+        if t.focused is .Some(f) && t.is_inclusive_ancestor(id, f) { t.focused = .None }
+        set_subtree_connected(mut t, id, false)
+    }
+    if prev is .None { set_first(mut t, parent, next) } else { set_next(mut t, prev, next) }
+    if next is .None { set_last(mut t, parent, prev) } else { set_prev(mut t, next, prev) }
+    t.nodes[i].parent = .None
+    t.nodes[i].prev_sibling = .None
+    t.nodes[i].next_sibling = .None
+}
+
+/// Detaches a node and drops its subtree's ids from the id index. The nodes stay allocated, because
+/// JavaScript may still hold their wrappers.
+pub fn DomTree.remove_child(mut t: DomTree, id: NodeId) {
+    let ids: Vec<str> = []
+    push_id_of(t, id, mut ids)
+    for d in t.descendants(id) { push_id_of(t, d, mut ids) }
+    t.detach(id)
+    touch(mut t)
+    for name in ids { let _ = t.id_index.remove(name) }
+}
+
+priv fn push_id_of(t: DomTree, id: NodeId, mut ids: Vec<str>) {
+    if t.node(id) is .Some(n) && n.get_attribute("id") is .Some(v) { ids.push(v.to_owned()) }
+}
+
+/// Frees a node, its subtree and every shadow tree a host in it owns. Freeing an id twice, or one
+/// that never existed, does nothing: a slot on the free list twice would be handed to two nodes.
+pub fn DomTree.remove(mut t: DomTree, id: NodeId) {
+    let doomed = inclusive_owned_subtrees(t, id)
+    if doomed.is_empty() { return }
+    t.detach(id)
+    touch(mut t)
+    let ids: Vec<str> = []
+    for d in doomed { push_id_of(t, d, mut ids) }
+    for name in ids { let _ = t.id_index.remove(name) }
+
+    // Clear both directions before freeing any slot, or a reused id could inherit an old host.
+    for d in doomed {
+        if t.shadow_roots.remove(d) is .Some(root) && t.shadow_by_host.lookup(root.host) == .Some(d) {
+            let _ = t.shadow_by_host.remove(root.host)
+        }
+        if t.shadow_by_host.remove(d) is .Some(root) { let _ = t.shadow_roots.remove(root) }
+    }
+    if !t.parser_form_owners.is_empty() {
+        let freed: Set<NodeId> = Set.new()
+        for d in doomed { let _ = freed.insert(d) }
+        t.parser_form_owners.retain { control, form => !freed.contains(control) && !freed.contains(form) }
+    }
+    for d in doomed {
+        let _ = t.form_states.remove(d)
+        let _ = t.started_scripts.remove(d)
+        t.nodes[d.index()] = Node { id: d, data: .Document, live: false }
+        t.free_list.push(d.raw)
+    }
+}
+
+/// The subtree at `id` plus every shadow tree owned by a host in it. Only freeing uses this; an
+/// ordinary walk stays in one tree and never follows host edges.
+priv fn inclusive_owned_subtrees(t: DomTree, id: NodeId) -> Vec<NodeId> {
+    let result: Vec<NodeId> = []
+    let seen: Set<NodeId> = Set.new()
+    let stack: Vec<NodeId> = [id]
+    while stack.try_pop() is .Some(current) {
+        if !t.contains(current) || !seen.insert(current) { continue }
+        result.push(current)
+        if t.shadow_by_host.lookup(current) is .Some(root) { stack.push(root) }
+        let kids = t.children(current)
+        kids.reverse()
+        stack.append_copy(kids)
+    }
+    result
+}
+
+priv fn set_subtree_connected(mut t: DomTree, root: NodeId, connected: bool) {
+    // Most insertions are fresh leaves, which need no traversal state.
+    if t.nodes[root.index()].first_child is .None && !t.shadow_by_host.contains(root) {
+        if !connected { let _ = clear_cssom(mut t, root) }
+        t.nodes[root.index()].connected = connected
+        return
+    }
+    let stack: Vec<NodeId> = [root]
+    let seen: Set<NodeId> = Set.new()
+    while stack.try_pop() is .Some(id) {
+        if !seen.insert(id) || !t.contains(id) { continue }
+        if !connected { let _ = clear_cssom(mut t, id) }
+        t.nodes[id.index()].connected = connected
+        if t.shadow_by_host.lookup(id) is .Some(shadow) { stack.push(shadow) }
+        stack.append_copy(t.children(id))
+    }
+}
+
+/// Whether `ancestor` is `node` or above it, through ordinary parent links only.
+pub fn DomTree.is_inclusive_ancestor(t: DomTree, ancestor: NodeId, node: NodeId) -> bool {
+    let current: Option<NodeId> = .Some(node)
+    for _ in 0..=t.nodes.len() {
+        let .Some(id) = current else { return false }
+        if id == ancestor { return true }
+        current = parent_of(t, id)
+    }
+    false
+}
+
+/// Whether `node` is in `descendants(ancestor)`, answered by walking up from `node`.
+pub fn DomTree.is_descendant(t: DomTree, ancestor: NodeId, node: NodeId) -> bool {
+    t.contains(ancestor) && node != ancestor && t.is_inclusive_ancestor(ancestor, node)
+}
+
+/// The DOM pre-insertion check that stops a node from entering its own subtree, crossing from a
+/// shadow root to its host.
+pub fn DomTree.is_host_including_inclusive_ancestor(t: DomTree, ancestor: NodeId, node: NodeId) -> bool {
+    ancestor == node || would_create_host_including_cycle(t, node, ancestor)
+}
+
+priv fn would_create_host_including_cycle(t: DomTree, parent: NodeId, child: NodeId) -> bool {
+    // A leaf that hosts nothing cannot be an ancestor. Frameworks append thousands of fresh leaves,
+    // and walking up for each would make building a deep chain quadratic.
+    let has_children = match t.node(child) { .Some(n) => n.first_child is .Some(_), .None => false }
+    if !has_children && !t.shadow_by_host.contains(child) { return false }
+    let current: Option<NodeId> = .Some(parent)
+    for _ in 0..=t.nodes.len() {
+        let .Some(id) = current else { return false }
+        if id == child { return true }
+        current = host_including_parent(t, id)
+    }
+    // Longer than the arena: the tree is already corrupt, so refuse the change.
+    true
+}
+
+priv fn host_including_parent(t: DomTree, id: NodeId) -> Option<NodeId> {
+    if parent_of(t, id) is .Some(p) { return .Some(p) }
+    match t.shadow_roots.lookup(id) { .Some(root) => .Some(root.host), .None => .None }
+}
+
+/// Appends text to `parent`, extending its last child when that is already a text node.
+pub fn DomTree.append_text(mut t: DomTree, parent: NodeId, text: str) {
+    let last: Option<NodeId> = match t.node(parent) { .Some(n) => n.last_child, .None => .None }
+    if last is .Some(l) && t.contains(l) && t.nodes[l.index()].is_text() {
+        touch(mut t)
+        let _ = t.nodes[l.index()].push_text(text)
+        return
+    }
+    let id = t.new_node(.Text(text.clone()))
+    t.append_child(parent, id)
+}

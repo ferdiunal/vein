@@ -1,0 +1,230 @@
+/// Where an HTTP/1 response body ends, and which received bytes belong to it.
+namespace wire
+
+/// Limits on the whole body. What they cover never reaches the caller's own limit, so without these a
+/// server could send it forever.
+priv const MAX_CHUNK_EXTENSIONS: u64 = 16_384
+priv const MAX_TRAILER_BYTES: u64 = 16_384
+priv const MAX_TRAILER_FIELDS: u64 = 100
+
+@derive(Copy, Eq, Show)
+priv enum Framing {
+    Empty
+    Length { bytes: u64 }
+    Chunked
+    /// Everything until the server closes the connection.
+    UntilClose
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Start, Size, SizeBlank, Extension, SizeLf, Data, DataCr, DataLf, Trailer, TrailerLf, EndCr, EndLf }
+
+priv struct Framer {
+    framing: Framing
+    /// Bytes left in the body, or in the current chunk.
+    left: u64
+    phase: Phase
+    extensions: u64
+    trailer: Vec<u8>
+    trailer_fields: u64
+    done: bool
+}
+
+/// `used` bytes were taken. `len` bytes at `from` in them are body.
+@derive(Copy)
+priv struct Piece {
+    used: u64
+    from: u64
+    len: u64
+}
+
+/// Decides how the body of `head` is framed, the response to a `method` request.
+priv fn framing_of(head: Head, method: str) -> Framing fails { Error } {
+    let s = head.status
+    if s == 101 || s == 204 || s == 304 || method == "HEAD" { return .Empty }
+    if head.headers.contains("transfer-encoding") {
+        // HTTP/1.0 has no such header, so a server that sends one cannot be trusted about where it ends.
+        if head.old { fail protocol("an HTTP/1.0 response has a Transfer-Encoding") }
+        return if is_chunked(head.headers) { .Chunked } else { .UntilClose }
+    }
+    if !head.headers.contains("content-length") { return .UntilClose }
+    let .Some(bytes) = content_length(head.headers) else { fail protocol("the response has conflicting or malformed lengths") }
+    if bytes == 0 { .Empty } else { .Length { bytes } }
+}
+
+/// Whether `chunked` is the last encoding.
+priv fn is_chunked(headers: Headers) -> bool {
+    let values = headers.values("transfer-encoding")
+    if values.len() == 0 { return false }
+    let .Some(text) = value_text(values[values.len() - 1]) else { return false }
+    let parts = text.split(",")
+    parts.len() > 0 && std.text.eq_ignore_ascii_case(parts[parts.len() - 1].trim(), "chunked")
+}
+
+/// The one length that every Content-Length value gives, or `None` when there is none or they differ.
+priv fn content_length(headers: Headers) -> Option<u64> {
+    let found: Option<u64> = .None
+    for value in headers.values("content-length") {
+        let .Some(text) = value_text(value) else { return .None }
+        for part in text.split(",") {
+            let .Some(n) = digits(part.trim()) else { return .None }
+            if found is .Some(m) && m != n { return .None }
+            found = .Some(n)
+        }
+    }
+    found
+}
+
+/// Only digits: a sign would mean different things to different servers.
+priv fn digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_digit(b) { return .None }
+    }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+priv fn new_framer(framing: Framing) -> Framer {
+    let left = match framing { .Length { bytes } => bytes, _ => 0 }
+    Framer {
+        framing, left, phase: .Start, extensions: 0, trailer: [], trailer_fields: 0, done: framing is .Empty,
+    }
+}
+
+/// Takes bytes from the front of `data` up to the end of one piece of body, or all of them.
+priv fn next_piece(mut f: Framer, data: [u8]) -> Piece fails { Error } {
+    if f.done { return Piece { used: 0, from: 0, len: 0 } }
+    match f.framing {
+        .Empty => Piece { used: 0, from: 0, len: 0 }
+        .UntilClose => Piece { used: data.len(), from: 0, len: data.len() }
+        .Length { .. } => {
+            let len = std.num.min(f.left, data.len())
+            f.left -= len
+            f.done = f.left == 0
+            Piece { used: len, from: 0, len }
+        }
+        .Chunked => next_chunk_piece(mut f, data)?
+    }
+}
+
+priv fn next_chunk_piece(mut f: Framer, data: [u8]) -> Piece fails { Error } {
+    let at: u64 = 0
+    while at < data.len() && !f.done {
+        if f.phase is .Data {
+            let len = std.num.min(f.left, data.len() - at)
+            f.left -= len
+            if f.left == 0 { f.phase = .DataCr }
+            return Piece { used: at + len, from: at, len }
+        }
+        f.phase = chunk_byte(mut f, data[at])?
+        at += 1
+    }
+    Piece { used: at, from: at, len: 0 }
+}
+
+/// Moves over one byte that is not chunk data.
+priv fn chunk_byte(mut f: Framer, b: u8) -> Phase fails { Error } {
+    match f.phase {
+        .Start => {
+            let .Some(digit) = hex_digit(b) else { fail chunk_error("a chunk has no size") }
+            f.left = digit
+            .Size
+        }
+        .Size => {
+            if hex_digit(b) is .Some(digit) {
+                if f.left > std.u64.MAX / 16 { fail chunk_error("a chunk size is too large") }
+                f.left = f.left * 16 + digit
+                return .Size
+            }
+            after_size(b, "a chunk size is malformed")?
+        }
+        .SizeBlank => after_size(b, "a chunk size is malformed")?
+        .Extension => {
+            if b == '\r' { return .SizeLf }
+            if b == '\n' { fail chunk_error("a chunk extension has a line feed") }
+            f.extensions += 1
+            if f.extensions >= MAX_CHUNK_EXTENSIONS { fail chunk_error("the chunk extensions are too long") }
+            .Extension
+        }
+        .SizeLf => {
+            expect_byte(b, '\n', "a chunk size line does not end")?
+            if f.left == 0 { .EndCr } else { .Data }
+        }
+        .DataCr => { expect_byte(b, '\r', "a chunk is longer than its size")?; .DataLf }
+        .DataLf => { expect_byte(b, '\n', "a chunk is longer than its size")?; .Start }
+        .Trailer => {
+            push_trailer(mut f, b)?
+            if b == '\r' { .TrailerLf } else { .Trailer }
+        }
+        .TrailerLf => {
+            expect_byte(b, '\n', "a trailer line does not end")?
+            if f.trailer_fields >= MAX_TRAILER_FIELDS { fail chunk_error("there are too many trailers") }
+            f.trailer_fields += 1
+            push_trailer(mut f, b)?
+            .EndCr
+        }
+        .EndCr => {
+            if b == '\r' { return .EndLf }
+            push_trailer(mut f, b)?
+            .Trailer
+        }
+        .EndLf => {
+            expect_byte(b, '\n', "the body does not end properly")?
+            check_trailer(f.trailer)?
+            f.done = true
+            .EndLf
+        }
+        .Data => .Data
+    }
+}
+
+/// What may follow the digits of a chunk size.
+priv fn after_size(b: u8, complaint: str) -> Phase fails { Error } {
+    match b {
+        ' ' | '\t' => .SizeBlank
+        ';' => .Extension
+        '\r' => .SizeLf
+        _ => fail chunk_error(complaint)
+    }
+}
+
+priv fn expect_byte(b: u8, want: u8, complaint: str) fails { Error } {
+    if b != want { fail chunk_error(complaint) }
+}
+
+priv fn push_trailer(mut f: Framer, b: u8) fails { Error } {
+    f.trailer.push(b)
+    if f.trailer.len() >= MAX_TRAILER_BYTES { fail chunk_error("the trailers are too long") }
+}
+
+/// Nobody reads trailers here, but a malformed one still fails the body.
+priv fn check_trailer(trailer: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < trailer.len() {
+        let end = trailer.find_byte(at, trailer.len(), '\n')
+        let line = if end > at && trailer[end - 1] == '\r' { trailer[at..end - 1] } else { trailer[at..end] }
+        // A bare line feed got here as part of a line. An empty line ends the trailer.
+        if line.len() == 0 { return }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == line.len() || !is_token_text(line[..colon]) { fail chunk_error("a trailer is malformed") }
+        for b in line[colon + 1..] {
+            if !is_field_byte(b) { fail chunk_error("a trailer is malformed") }
+        }
+        at = end + 1
+    }
+}
+
+/// The server closed the connection. That ends some bodies and breaks the others.
+priv fn end_framing(mut f: Framer) fails { Error } {
+    if !f.done && !(f.framing is .UntilClose) { fail protocol("the connection closed before the whole body came") }
+    f.done = true
+}
+
+priv fn chunk_error(message: str) -> Error { error(.Protocol, message) }
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if std.text.is_ascii_digit(b) { return .Some((b - '0').to_u64()) }
+    let low = std.text.ascii_lower(b)
+    if low >= 'a' && low <= 'f' { .Some((low - 'a').to_u64() + 10) } else { .None }
+}

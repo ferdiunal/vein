@@ -1,0 +1,287 @@
+/// Tests one element against one selector, from the subject leftwards.
+///
+/// Nothing here recurses with the depth of the tree. Only selectors nested in selectors do, and
+/// [[MAX_NESTING]] bounds those.
+namespace selectors
+
+/// What a selector is matched against besides the element.
+priv struct Context {
+    /// What `:scope` means. Without it, `:scope` is `:root`.
+    scope: Option<dom.NodeId> = .None
+    /// The host whose shadow tree the selector comes from. Without it, `:host` and `::slotted()`
+    /// match nothing.
+    host: Option<dom.NodeId> = .None
+    /// The element whose `:has()` is being tested.
+    anchor: Option<dom.NodeId> = .None
+    /// Where a search for the current anchor has already climbed from, and at which combinator. Only
+    /// one `:has()` is ever being tested, because it cannot contain itself.
+    climbed: Set<(dom.NodeId, u64)>
+    /// Classes and ids ignore ASCII case in quirks mode.
+    quirks: bool
+    positions: Positions
+}
+
+priv fn context(t: dom.DomTree) -> Context { Context { climbed: Set.new(), quirks: t.is_quirks(), positions: Positions.new(t) } }
+
+/// An element, or a shadow host as its own shadow tree sees it. There the host is featureless: it
+/// stands above the tree's top elements, but only `:host` matches it.
+@derive(Copy)
+priv struct Place {
+    node: dom.NodeId
+    featureless: bool = false
+}
+
+/// The combinator a search is at, and the last candidate it tried.
+@derive(Copy)
+priv struct Search {
+    at: u64
+    place: Place
+}
+
+/// Whether `selector` matches with `subject` as its subject.
+///
+/// A combinator that offers several candidates takes the nearest one that matches. When a later
+/// compound then fails, only two searches can still change the outcome:
+///
+/// - the last search among ancestors. An earlier one would only move to a higher element, which has
+///   fewer ancestors to offer, so running out of ancestors ends the match.
+/// - the last search among earlier siblings, by the same reasoning until siblings run out, and only
+///   until a step up, because siblings share their parent.
+///
+/// Remembering those two takes no stack, and each search only ever moves on.
+///
+/// `ceiling` is set for a relative selector, to the node its search must not pass. Only the last
+/// compound can match there, because every other one stands for an element below it.
+priv fn matches_complex(
+    t: dom.DomTree, mut cx: Context, selector: Complex, subject: Place, ceiling: Option<dom.NodeId>,
+) -> bool {
+    if !matches_compound(t, mut cx, selector.compounds[0], subject) { return false }
+    let climb: Option<Search> = .None
+    let slide: Option<Search> = .None
+    let at: u64 = 0
+    let place = subject
+    while at < selector.combinators.len() {
+        let combinator = selector.combinators[at]
+        // `:has()` stops at the first match, so whoever climbed from here before found nothing above.
+        let is_relative = ceiling is .Some(_)
+        if is_relative && combinator is .Descendant && !cx.climbed.insert((place.node, at)) { return false }
+        let next = step(t, cx, combinator, place)
+        if next is .None || combinator is .Descendant | .Child { slide = .None }
+        if next is .Some(candidate) {
+            // Both searches only lead higher, so this is as final as running out of ancestors.
+            let is_last = at + 1 == selector.combinators.len()
+            if ceiling == .Some(candidate.node) && !is_last { return false }
+            if combinator is .Descendant { climb = .Some(Search { at, place: candidate }) }
+            if combinator is .LaterSibling { slide = .Some(Search { at, place: candidate }) }
+            if matches_compound(t, mut cx, selector.compounds[at + 1], candidate) {
+                at += 1
+                place = candidate
+                continue
+            }
+        } else if combinator is .Descendant {
+            return false
+        }
+        let .Some(search) = (if slide is .Some(_) { slide } else { climb }) else { return false }
+        at = search.at
+        place = search.place
+    }
+    true
+}
+
+/// The nearest candidate on the far side of a combinator.
+priv fn step(t: dom.DomTree, cx: Context, combinator: Combinator, from: Place) -> Option<Place> {
+    // A host has no parent and no siblings in the shadow tree it is the top of.
+    if from.featureless { return .None }
+    let node = match combinator {
+        .Descendant | .Child => {
+            if parent_element(t, from.node) is .Some(parent) { return .Some(Place { node: parent }) }
+            if !parent_node_is_shadow_root(t, from.node) { return .None }
+            return match containing_shadow_host(t, from.node) {
+                .Some(host) => .Some(Place { node: host, featureless: true })
+                .None => .None
+            }
+        }
+        .NextSibling | .LaterSibling => prev_sibling_element(t, from.node)
+        .Slot => slot_in_scope(t, cx, from.node)
+    }
+    match node { .Some(n) => .Some(Place { node: n }), .None => .None }
+}
+
+/// The slot of the current shadow tree that shows `id`. A slot can itself be a child of another host
+/// and be shown by a slot there, so this follows assignments until it reaches the right tree.
+priv fn slot_in_scope(t: dom.DomTree, cx: Context, id: dom.NodeId) -> Option<dom.NodeId> {
+    let .Some(host) = cx.host else { return .None }
+    let slot = t.assigned_slot(id)
+    while slot is .Some(s) {
+        if containing_shadow_host(t, s) == .Some(host) { return slot }
+        slot = t.assigned_slot(s)
+    }
+    .None
+}
+
+priv fn matches_compound(t: dom.DomTree, mut cx: Context, compound: Compound, place: Place) -> bool {
+    if place.featureless && !names_host(compound) { return false }
+    // The :active and :hover quirk of the Quirks Mode Standard. Old pages write `:hover` for links,
+    // and would otherwise light up every element under the pointer.
+    if cx.quirks && compound.only_pointer && !has_state(t, place.node, .Link) { return false }
+    for part in compound.parts {
+        if !matches_simple(t, mut cx, part, place) { return false }
+    }
+    true
+}
+
+priv fn matches_any(t: dom.DomTree, mut cx: Context, arms: Vec<Complex>, place: Place) -> bool {
+    for arm in arms {
+        if matches_complex(t, mut cx, arm, place, .None) { return true }
+    }
+    false
+}
+
+priv fn matches_simple(t: dom.DomTree, mut cx: Context, part: Simple, place: Place) -> bool {
+    let id = place.node
+    let .Some(n) = t.node(id) else { return false }
+    match part {
+        .Type { name, lower } => match n.as_element() {
+            .Some(own) => if own.ns is .Html { own.local == lower } else { own.local == name }
+            .None => false
+        }
+        .NoNamespace => match n.as_element() { .Some(own) => own.ns is .None, .None => false }
+        .Id(want) => match n.get_attribute("id") { .Some(own) => equals(own, want, cx.quirks), .None => false }
+        .Class(want) => has_class(n, want, cx.quirks)
+        .Attribute(rule) => attribute_matches(n, rule)
+        .State(state) => has_state(t, id, state)
+        .Root => is_root(t, id)
+        .Empty => has_no_content(t, id)
+        .Scope => match cx.scope { .Some(scope) => id == scope, .None => is_root(t, id) }
+        .Edge { first, last, of_type } => {
+            (!first || is_outermost(t, id, false, of_type)) && (!last || is_outermost(t, id, true, of_type))
+        }
+        .Nth(nth) => matches_nth(t, mut cx, nth, id)
+        .Is { arms, .. } => matches_any(t, mut cx, arms, place)
+        .Not(arms) => !matches_any(t, mut cx, arms, place)
+        .Has(relatives) => matches_has(t, mut cx, relatives, id)
+        // Seen from outside its shadow tree, as the parent of its light children, the host is no `:host`.
+        .Host(argument) => place.featureless && cx.host == .Some(id) && match argument {
+            .Some(own) => matches_outside(t, mut cx, own, id)
+            .None => true
+        }
+        // A slot is replaced by what it shows, so it is never itself shown in one.
+        .Slotted(argument) => !t.is_html_slot_element(id) && matches_compound(t, mut cx, argument, place)
+        .Anchor => cx.anchor == .Some(id)
+        .Never => false
+    }
+}
+
+/// Matches the argument of `:host()` against the host as the tree around it sees it, features and all.
+priv fn matches_outside(t: dom.DomTree, mut cx: Context, compound: Compound, host: dom.NodeId) -> bool {
+    let scope = cx.host
+    cx.host = .None
+    let matched = matches_compound(t, mut cx, compound, Place { node: host })
+    cx.host = scope
+    matched
+}
+
+/// Whether no sibling element comes before `id`, or after it when `last`. With `of_type`, only
+/// elements of the same type count.
+priv fn is_outermost(t: dom.DomTree, id: dom.NodeId, last: bool, of_type: bool) -> bool {
+    let near = sibling_element(t, id, last)
+    while near is .Some(s) {
+        if !of_type || is_same_type(t, s, id) { return false }
+        near = sibling_element(t, s, last)
+    }
+    true
+}
+
+priv fn matches_nth(t: dom.DomTree, mut cx: Context, nth: NthTest, id: dom.NodeId) -> bool {
+    let position: i64 = if nth.of.is_empty() {
+        cx.positions.find(t, id, nth.from_end, nth.of_type)
+    } else {
+        // Only siblings that match the list have a position, so `id` must match it too.
+        if !matches_any(t, mut cx, nth.of, Place { node: id }) { return false }
+        position_of(t, mut cx, nth, id)
+    }
+    let distance = position - nth.offset
+    if nth.step == 0 { distance == 0 } else { distance % nth.step == 0 && distance / nth.step >= 0 }
+}
+
+priv fn position_of(t: dom.DomTree, mut cx: Context, nth: NthTest, id: dom.NodeId) -> i64 {
+    let position: i64 = 1
+    let near = sibling_element(t, id, nth.from_end)
+    while near is .Some(s) {
+        if matches_any(t, mut cx, nth.of, Place { node: s }) { position += 1 }
+        near = sibling_element(t, s, nth.from_end)
+    }
+    position
+}
+
+/// Positions among siblings, remembered so that `:nth-child()` over a long list counts it once, not
+/// once for each item. They hold for one tree until it next changes.
+priv struct Positions {
+    /// From the start, from the end, then the same two among elements of one type.
+    known: [Map<dom.NodeId, i64>; 4]
+    generation: u64
+}
+
+priv fn Positions.new(t: dom.DomTree) -> Positions {
+    Positions { known: [Map.new(), Map.new(), Map.new(), Map.new()], generation: t.mutation_generation() }
+}
+
+priv fn Positions.find(mut p: Positions, t: dom.DomTree, id: dom.NodeId, from_end: bool, of_type: bool) -> i64 {
+    let kind: u64 = (if from_end { 1 } else { 0 }) + (if of_type { 2 } else { 0 })
+    if p.known[kind].lookup(id) is .Some(position) { return position }
+    // Go to where counting begins, then number every sibling this kind counts.
+    let edge = id
+    while sibling_element(t, edge, from_end) is .Some(s) { edge = s }
+    let position: i64 = 0
+    let near: Option<dom.NodeId> = .Some(edge)
+    while near is .Some(s) {
+        if !of_type || is_same_type(t, s, id) {
+            position += 1
+            p.known[kind].insert(s, position)
+        }
+        near = sibling_element(t, s, !from_end)
+    }
+    p.known[kind].lookup(id) ?? 0
+}
+
+priv fn matches_has(t: dom.DomTree, mut cx: Context, relatives: Vec<Relative>, anchor: dom.NodeId) -> bool {
+    let outer = cx.anchor
+    cx.anchor = .Some(anchor)
+    let found = for relative in relatives {
+        if has_relative(t, mut cx, relative, anchor) { break true }
+    } else { false }
+    cx.anchor = outer
+    found
+}
+
+priv fn has_relative(t: dom.DomTree, mut cx: Context, relative: Relative, anchor: dom.NodeId) -> bool {
+    cx.climbed.clear()
+    let .Some(n) = t.node(anchor) else { return false }
+    // Beside the anchor, a search leaves the siblings' subtrees at the parent they share with it.
+    let ceiling: Option<dom.NodeId> = if relative.beside { n.parent } else { .Some(anchor) }
+    if !relative.beside && relative.deep { return has_below(t, mut cx, relative.selector, anchor, ceiling) }
+    let near = if relative.beside { next_sibling_element(t, anchor) } else { first_element_child(t, anchor) }
+    let left = relative.reach
+    while near is .Some(candidate) {
+        if relative.beside && left == 0 { return false }
+        left = left.saturating_sub(1)
+        let found = if relative.deep {
+            has_below(t, mut cx, relative.selector, candidate, ceiling)
+        } else {
+            matches_complex(t, mut cx, relative.selector, Place { node: candidate }, ceiling)
+        }
+        if found { return true }
+        near = next_sibling_element(t, candidate)
+    }
+    false
+}
+
+priv fn has_below(
+    t: dom.DomTree, mut cx: Context, selector: Complex, root: dom.NodeId, ceiling: Option<dom.NodeId>,
+) -> bool {
+    let walk = t.walk(root)
+    while walk.next(t) is .Some(id) {
+        if is_element(t, id) && matches_complex(t, mut cx, selector, Place { node: id }, ceiling) { return true }
+    }
+    false
+}

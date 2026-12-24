@@ -1,0 +1,209 @@
+/// Reading the tree: children, subtrees, ancestors, id lookup and text.
+///
+/// The mutation guards keep the tree acyclic. Each walk is still capped at the arena's size, so a
+/// corrupted link ends the walk instead of hanging the page.
+namespace dom
+
+pub fn DomTree.children(t: DomTree, id: NodeId) -> Vec<NodeId> {
+    let result: Vec<NodeId> = []
+    let current: Option<NodeId> = match t.node(id) { .Some(n) => n.first_child, .None => .None }
+    while current is .Some(child) {
+        result.push(child)
+        if result.len() > t.nodes.len() { break }
+        current = match t.node(child) { .Some(n) => n.next_sibling, .None => .None }
+    }
+    result
+}
+
+/// The first child that `matches`, without building a child list.
+pub fn DomTree.find_child(t: DomTree, parent: NodeId, matches: Node -> bool) -> Option<NodeId> {
+    t.find_child_from_edge(parent, false, matches)
+}
+
+pub fn DomTree.element_child_from_edge(t: DomTree, parent: NodeId, last: bool) -> Option<NodeId> {
+    t.find_child_from_edge(parent, last, { n => n.is_element() })
+}
+
+/// The first child that `matches`, from the start of the child list, or from its end when `last`.
+pub fn DomTree.find_child_from_edge(t: DomTree, parent: NodeId, last: bool, matches: Node -> bool) -> Option<NodeId> {
+    let current: Option<NodeId> = match t.node(parent) {
+        .Some(n) => if last { n.last_child } else { n.first_child }
+        .None => .None
+    }
+    for _ in 0..t.nodes.len() {
+        let .Some(id) = current else { return .None }
+        let .Some(n) = t.node(id) else { return .None }
+        if matches(n) { return .Some(id) }
+        current = if last { n.prev_sibling } else { n.next_sibling }
+    }
+    .None
+}
+
+/// A preorder walk over the nodes below one node. It keeps only the deferred siblings on the path
+/// to the current node, and borrows the tree for one step at a time.
+///
+/// ```
+/// let walk = t.walk(root)
+/// while walk.next(t) is .Some(id) { .. }
+/// ```
+pub struct Walk {
+    priv upcoming: Option<NodeId>
+    priv siblings: Vec<NodeId> = []
+    priv remaining: u64
+}
+
+pub fn DomTree.walk(t: DomTree, id: NodeId) -> Walk {
+    Walk {
+        upcoming: match t.node(id) { .Some(n) => n.first_child, .None => .None },
+        remaining: t.nodes.len(),
+    }
+}
+
+pub fn Walk.next(mut w: Walk, t: DomTree) -> Option<NodeId> {
+    let .Some(current) = w.upcoming else { return .None }
+    w.upcoming = .None
+    if w.remaining == 0 {
+        w.siblings.clear()
+        return .None
+    }
+    w.remaining -= 1
+    let child: Option<NodeId> = match t.node(current) { .Some(n) => n.first_child, .None => .None }
+    let sibling: Option<NodeId> = match t.node(current) { .Some(n) => n.next_sibling, .None => .None }
+    if child is .Some(_) {
+        if sibling is .Some(s) { w.siblings.push(s) }
+        w.upcoming = child
+    } else if sibling is .Some(_) {
+        w.upcoming = sibling
+    } else {
+        w.upcoming = w.siblings.try_pop()
+    }
+    .Some(current)
+}
+
+/// Every node below `id` in document order. Shadow trees are separate and never included.
+pub fn DomTree.descendants(t: DomTree, id: NodeId) -> Vec<NodeId> {
+    let result: Vec<NodeId> = []
+    let w = t.walk(id)
+    // One more than a valid subtree can hold, which is where the walk gives up on a cycle.
+    w.remaining += 1
+    while w.next(t) is .Some(d) { result.push(d) }
+    result
+}
+
+/// Every node above `id`, nearest first.
+pub fn DomTree.ancestors(t: DomTree, id: NodeId) -> Vec<NodeId> {
+    let result: Vec<NodeId> = []
+    let current = parent_of(t, id)
+    while current is .Some(p) {
+        result.push(p)
+        if result.len() > t.nodes.len() { break }
+        current = parent_of(t, p)
+    }
+    result
+}
+
+/// The node after `current` in document order, without leaving `root`'s subtree.
+pub fn DomTree.next_in_subtree(t: DomTree, root: NodeId, current: NodeId) -> Option<NodeId> {
+    let .Some(n) = t.node(current) else { return .None }
+    if n.first_child is .Some(child) { return .Some(child) }
+    t.next_after_subtree(root, current)
+}
+
+/// The node after everything below `current`, without leaving `root`'s subtree. This is what
+/// `NodeFilter.FILTER_REJECT` needs: it rejects a node and its descendants.
+pub fn DomTree.next_after_subtree(t: DomTree, root: NodeId, current: NodeId) -> Option<NodeId> {
+    let id = current
+    for _ in 0..=t.nodes.len() {
+        if id == root { return .None }
+        let .Some(n) = t.node(id) else { return .None }
+        if n.next_sibling is .Some(s) { return .Some(s) }
+        let .Some(p) = n.parent else { return .None }
+        id = p
+    }
+    .None
+}
+
+/// The node before `current` in document order. `root` has no predecessor in its own subtree, but
+/// can be one: a `NodeIterator` can return its root.
+pub fn DomTree.prev_in_subtree(t: DomTree, root: NodeId, current: NodeId) -> Option<NodeId> {
+    if current == root { return .None }
+    let .Some(n) = t.node(current) else { return .None }
+    let .Some(prev) = n.prev_sibling else { return n.parent }
+    let id = prev
+    for _ in 0..=t.nodes.len() {
+        let .Some(p) = t.node(id) else { return .None }
+        let .Some(child) = p.last_child else { return .Some(id) }
+        id = child
+    }
+    .None
+}
+
+/// Best-effort lookup that also finds detached nodes and template contents, but never a node in a
+/// shadow tree.
+pub fn DomTree.get_element_by_id(t: DomTree, id: str) -> Option<NodeId> {
+    // A node is indexed when it is created, before it is inserted, so the index can point into a
+    // shadow tree. Fall back to the first match in the document instead of leaking it.
+    if t.id_index.get_cloned_str(id) is .Some(n) && t.containing_shadow_root(n) is .None { return .Some(n) }
+    find_document_id(t, id)
+}
+
+/// `document.getElementById`: only nodes attached to the document.
+pub fn DomTree.document_element_by_id(t: DomTree, id: str) -> Option<NodeId> {
+    if t.id_index.get_cloned_str(id) is .Some(n) && n != t.document
+        && t.is_inclusive_ancestor(t.document, n) && has_id(t, n, id) { return .Some(n) }
+    find_document_id(t, id)
+}
+
+priv fn has_id(t: DomTree, node: NodeId, id: str) -> bool {
+    let .Some(n) = t.node(node) else { return false }
+    match n.get_attribute("id") { .Some(v) => v == id, .None => false }
+}
+
+priv fn find_document_id(t: DomTree, id: str) -> Option<NodeId> {
+    let w = t.walk(t.document)
+    while w.next(t) is .Some(d) {
+        if has_id(t, d, id) { return .Some(d) }
+    }
+    .None
+}
+
+/// `textContent`. A text, comment or processing-instruction node returns its own data. Anything
+/// else joins the text nodes below it and skips comments and processing instructions.
+pub fn DomTree.text_content(t: DomTree, id: NodeId) -> str {
+    let .Some(n) = t.node(id) else { return "" }
+    match n.data {
+        .Text(contents) => return contents.clone()
+        .Comment(contents) => return contents.clone()
+        .ProcessingInstruction { data, .. } => return data.clone()
+        _ => {}
+    }
+    let result: str = ""
+    let stack: Vec<NodeId> = [id]
+    let remaining = t.nodes.len() + 16
+    while stack.try_pop() is .Some(d) {
+        if remaining == 0 { break }
+        remaining -= 1
+        let .Some(c) = t.node(d) else { continue }
+        // Native callers can put children under a text node. They are not part of its text.
+        if c.data is .Text(contents) {
+            result.push(contents)
+            continue
+        }
+        let kids = t.children(d)
+        kids.reverse()
+        stack.append_copy(kids)
+    }
+    result
+}
+
+/// The node whose children are a parsed fragment's top-level nodes: the synthetic root `<html>`
+/// element, or the document if there is none.
+///
+/// This must not descend into a synthesized `<body>`. One appears only when a fragment is parsed in
+/// the `<html>` context, next to a `<head>` that returning the body would drop.
+pub fn DomTree.fragment_root(t: DomTree) -> NodeId {
+    let html = t.find_child(t.document, { n =>
+        match n.as_element() { .Some(name) => name.local == "html", .None => false }
+    })
+    html ?? t.document
+}

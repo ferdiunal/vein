@@ -1,0 +1,98 @@
+/// Small checks on names and values. The files around this one come from Blood's `http` package, where
+/// these live in its HTTP/1.1 half. Here they are as lenient as a browser needs.
+namespace h2
+
+/// The characters of a token (RFC 9110), one bit for each byte below 128.
+priv const TCHAR_LO: u64 = 0x03ff_6cfa_0000_0000
+priv const TCHAR_HI: u64 = 0x57ff_ffff_c7ff_fffe
+
+/// How many interim responses may come before the final one.
+priv const FETCH_MAX_INTERIM: u8 = 8
+
+priv fn no_length(code: u16) -> bool { code < 200 || code == 204 || code == 304 }
+
+priv fn has_representation(code: u16) -> bool { !no_length(code) && code != 205 }
+
+priv fn is_ows(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn is_tchar(b: u8) -> bool {
+    if b < 64 { (TCHAR_LO >> b.to_u64()) & 1 != 0 } else { b < 128 && (TCHAR_HI >> (b - 64).to_u64()) & 1 != 0 }
+}
+
+/// Where the token that starts at `from` ends, `to` at the latest.
+priv fn token_end(s: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_tchar(s[at]) { at += 1 }
+    at
+}
+
+/// A path and query as the URL Standard writes them. Pages do ask for `/a|b` and `/%zz`, and browsers
+/// send both as they are.
+priv fn target_bytes_ok(s: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if s[i] <= ' ' || s[i] >= 0x7f || s[i] == '#' { return false } }
+    true
+}
+
+/// A host with an optional port, as a parsed URL holds it. Only an IPv6 address has brackets.
+priv fn is_valid_host(s: [u8]) -> bool {
+    for i in 0..s.len {
+        match s[i] {
+            '/' | '?' | '#' | '@' | '\\' | '<' | '>' | '^' | '|' | '%' => return false
+            '[' => if i > 0 { return false }
+            ']' => if s[0] != '[' { return false }
+            b => if b <= ' ' || b >= 0x7f { return false }
+        }
+    }
+    s.len > 0
+}
+
+/// Whether `s` has `name` at `at`, in any ASCII case. The caller checks that it fits.
+priv fn eq_ci_at(s: [u8], at: u64, name: [u8]) -> bool {
+    for i in 0..name.len { if std.text.ascii_lower(s[at + i]) != std.text.ascii_lower(name[i]) { return false } }
+    true
+}
+
+/// Fields that frame or route a message. They mean nothing after the body.
+priv fn is_forbidden_trailer(name: [u8]) -> bool {
+    for field in [
+        "authorization", "cache-control", "connection", "content-encoding", "content-length", "content-range",
+        "content-type", "host", "keep-alive", "max-forwards", "proxy-authenticate", "proxy-authorization",
+        "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "www-authenticate",
+    ] { if name.len == field.len() && eq_ci_at(name, 0, field) { return true } }
+    false
+}
+
+/// Parts of header names as little-endian numbers.
+priv const HDR_CONTENT_: u64 = 0x2d74_6e65_746e_6f63
+priv const HDR_HOST_LE: u32 = 0x7473_6f68
+
+/// The first byte in `s[from..to]` that a field value cannot hold, or `to`.
+priv fn scan_field_value_inner(s: [u8], from: u64, to: u64) -> u64 {
+    for i in from..to { if s[i] < ' ' && s[i] != '\t' || s[i] == 0x7f { return i } }
+    to
+}
+
+priv fn content_length(s: [u8], from: u64, to: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    let at = from
+    let n: u64 = std.bytes.parse_u64(s[..to], 10, mut at)?
+    if at < to { fail std.Malformed { at } }
+    n
+}
+
+priv fn parse_cl_fast(s: [u8], from: u64, to: u64) -> Option<u64> { try content_length(s, from, to) }
+
+/// Return dropped framed bytes to an outbound window without exceeding the HTTP/2 maximum.
+priv fn h2_refund_window(mut window: i64, bytes: u64) {
+    if bytes == 0 || window >= H2_MAX_WINDOW { return }
+    let room: u64 = (H2_MAX_WINDOW - window).to_u64()
+    let add: u64 = std.num.min<u64>(bytes, room)
+    window += add.to_i64()
+}
+
+priv fn h2_refund_conn_credit(mut c: H2Conn, id: u32, bytes: u64) {
+    h2_refund_window(mut c.send_window, bytes)
+    if h2_find_mut(mut c, id) is .Some(i) {
+        h2_refund_window(mut c.streams[i].send_window, bytes)
+    }
+    if bytes > 0 && c.queued_send_total > 0 { c.pending_flush = true }
+}

@@ -1,0 +1,257 @@
+/// The element names the parser has rules for, and the sets those rules are written in.
+///
+/// Each name is a number here, so the tree builder can switch on it and look its sets up in a table.
+/// Names the parser has no rule for get larger numbers as they turn up; see [[key_of]].
+namespace html
+
+/// Sorted, because a name's number is its place in this list.
+priv const NAMES: [str; 116] = [
+    "a", "address", "applet", "area", "article", "aside", "b", "base", "basefont", "bgsound", "big",
+    "blockquote", "body", "br", "button", "caption", "center", "code", "col", "colgroup", "dd",
+    "details", "dialog", "dir", "div", "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure",
+    "font", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+    "hgroup", "hr", "html", "i", "iframe", "image", "img", "input", "isindex", "keygen", "li", "link",
+    "listing", "main", "malignmark", "marquee", "math", "menu", "meta", "mglyph", "nav", "nobr",
+    "noembed", "noframes", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param",
+    "plaintext", "pre", "rb", "rp", "rt", "rtc", "ruby", "s", "script", "search", "section", "select",
+    "small", "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "svg", "table",
+    "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "tt", "u",
+    "ul", "var", "wbr", "xmp",
+]
+
+/// The number of a name in [[NAMES]], or `None`.
+priv fn known_name(name: str) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.text.cmp(NAMES[mid], name) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(mid.to_u32())
+        }
+    }
+    .None
+}
+
+// The numbers of the names above. They are written out because a pattern takes only a literal, and
+// `names_tests.blood` checks them against the list.
+priv const T_A: u32 = 0
+priv const T_ADDRESS: u32 = 1
+priv const T_APPLET: u32 = 2
+priv const T_AREA: u32 = 3
+priv const T_ARTICLE: u32 = 4
+priv const T_ASIDE: u32 = 5
+priv const T_B: u32 = 6
+priv const T_BASE: u32 = 7
+priv const T_BASEFONT: u32 = 8
+priv const T_BGSOUND: u32 = 9
+priv const T_BIG: u32 = 10
+priv const T_BLOCKQUOTE: u32 = 11
+priv const T_BODY: u32 = 12
+priv const T_BR: u32 = 13
+priv const T_BUTTON: u32 = 14
+priv const T_CAPTION: u32 = 15
+priv const T_CENTER: u32 = 16
+priv const T_CODE: u32 = 17
+priv const T_COL: u32 = 18
+priv const T_COLGROUP: u32 = 19
+priv const T_DD: u32 = 20
+priv const T_DETAILS: u32 = 21
+priv const T_DIALOG: u32 = 22
+priv const T_DIR: u32 = 23
+priv const T_DIV: u32 = 24
+priv const T_DL: u32 = 25
+priv const T_DT: u32 = 26
+priv const T_EM: u32 = 27
+priv const T_EMBED: u32 = 28
+priv const T_FIELDSET: u32 = 29
+priv const T_FIGCAPTION: u32 = 30
+priv const T_FIGURE: u32 = 31
+priv const T_FONT: u32 = 32
+priv const T_FOOTER: u32 = 33
+priv const T_FORM: u32 = 34
+priv const T_FRAME: u32 = 35
+priv const T_FRAMESET: u32 = 36
+priv const T_H1: u32 = 37
+priv const T_H2: u32 = 38
+priv const T_H3: u32 = 39
+priv const T_H4: u32 = 40
+priv const T_H5: u32 = 41
+priv const T_H6: u32 = 42
+priv const T_HEAD: u32 = 43
+priv const T_HEADER: u32 = 44
+priv const T_HGROUP: u32 = 45
+priv const T_HR: u32 = 46
+priv const T_HTML: u32 = 47
+priv const T_I: u32 = 48
+priv const T_IFRAME: u32 = 49
+priv const T_IMAGE: u32 = 50
+priv const T_IMG: u32 = 51
+priv const T_INPUT: u32 = 52
+priv const T_KEYGEN: u32 = 54
+priv const T_LI: u32 = 55
+priv const T_LINK: u32 = 56
+priv const T_LISTING: u32 = 57
+priv const T_MAIN: u32 = 58
+priv const T_MALIGNMARK: u32 = 59
+priv const T_MARQUEE: u32 = 60
+priv const T_MATH: u32 = 61
+priv const T_MENU: u32 = 62
+priv const T_META: u32 = 63
+priv const T_MGLYPH: u32 = 64
+priv const T_NAV: u32 = 65
+priv const T_NOBR: u32 = 66
+priv const T_NOEMBED: u32 = 67
+priv const T_NOFRAMES: u32 = 68
+priv const T_NOSCRIPT: u32 = 69
+priv const T_OBJECT: u32 = 70
+priv const T_OL: u32 = 71
+priv const T_OPTGROUP: u32 = 72
+priv const T_OPTION: u32 = 73
+priv const T_P: u32 = 75
+priv const T_PARAM: u32 = 76
+priv const T_PLAINTEXT: u32 = 77
+priv const T_PRE: u32 = 78
+priv const T_RB: u32 = 79
+priv const T_RP: u32 = 80
+priv const T_RT: u32 = 81
+priv const T_RTC: u32 = 82
+priv const T_RUBY: u32 = 83
+priv const T_S: u32 = 84
+priv const T_SCRIPT: u32 = 85
+priv const T_SEARCH: u32 = 86
+priv const T_SECTION: u32 = 87
+priv const T_SELECT: u32 = 88
+priv const T_SMALL: u32 = 89
+priv const T_SOURCE: u32 = 90
+priv const T_STRIKE: u32 = 92
+priv const T_STRONG: u32 = 93
+priv const T_STYLE: u32 = 94
+priv const T_SUMMARY: u32 = 96
+priv const T_SVG: u32 = 98
+priv const T_TABLE: u32 = 99
+priv const T_TBODY: u32 = 100
+priv const T_TD: u32 = 101
+priv const T_TEMPLATE: u32 = 102
+priv const T_TEXTAREA: u32 = 103
+priv const T_TFOOT: u32 = 104
+priv const T_TH: u32 = 105
+priv const T_THEAD: u32 = 106
+priv const T_TITLE: u32 = 107
+priv const T_TR: u32 = 108
+priv const T_TRACK: u32 = 109
+priv const T_TT: u32 = 110
+priv const T_U: u32 = 111
+priv const T_UL: u32 = 112
+priv const T_WBR: u32 = 114
+priv const T_XMP: u32 = 115
+
+/// The sets of names in the parsing rules, one bit each. An open element carries its own.
+///
+/// The stack keeps the nearest member of each of the first [[TRACKED]] sets at hand, which is what
+/// makes a scope check take the same time however deep the document is.
+priv const HTML: u32 = 1
+/// The elements that end "has an element in scope", and the two scopes that add to them.
+priv const SCOPE: u32 = 1 << 1
+priv const LIST_SCOPE: u32 = 1 << 2
+priv const BUTTON_SCOPE: u32 = 1 << 3
+priv const TABLE_SCOPE: u32 = 1 << 4
+priv const SPECIAL: u32 = 1 << 5
+/// Special elements that end the search for an open list item: all but `address`, `div` and `p`.
+priv const LIST_BARRIER: u32 = 1 << 6
+/// Elements that decide the insertion mode when it is reset.
+priv const SETS_MODE: u32 = 1 << 7
+priv const SETS_MODE_INDEX: u64 = 7
+priv const TRACKED: u32 = 8
+
+/// Elements whose end tags are implied.
+priv const IMPLIED_END: u32 = 1 << 8
+/// The same, with the table parts that only `</template>` closes this way.
+priv const IMPLIED_END_ALL: u32 = 1 << 9
+priv const HEADING: u32 = 1 << 10
+priv const CELL: u32 = 1 << 11
+/// What the stack is cleared back to in a table row, and in a table body.
+priv const ROW_CONTEXT: u32 = 1 << 12
+priv const BODY_CONTEXT: u32 = 1 << 13
+/// Elements that text cannot be a direct child of, so it moves in front of the table.
+priv const FOSTERS: u32 = 1 << 14
+priv const FORM_ASSOCIATED: u32 = 1 << 15
+/// Form-associated elements that a `form` attribute can point elsewhere.
+priv const LISTED: u32 = 1 << 16
+/// Start tags that end foreign content.
+priv const BREAKOUT: u32 = 1 << 17
+/// The foreign elements that hold HTML again: `mi` and its like, `foreignObject` and its like, and an
+/// `annotation-xml`, with or without an HTML encoding.
+priv const MATHML_TEXT: u32 = 1 << 18
+priv const SVG_HTML: u32 = 1 << 19
+priv const ANNOTATION: u32 = 1 << 20
+priv const HTML_ANNOTATION: u32 = 1 << 21
+
+priv fn mark(mut sets: [u32; 116], set: u32, names: [str]) {
+    for name in names { if known_name(name) is .Some(key) { sets[key] |= set } }
+}
+
+priv fn name_sets() -> [u32; 116] {
+    let sets: [u32; 116] = [HTML; 116]
+    mark(mut sets, SCOPE | LIST_SCOPE | BUTTON_SCOPE, [
+        "applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template",
+    ])
+    mark(mut sets, LIST_SCOPE, ["ol", "ul"])
+    mark(mut sets, BUTTON_SCOPE, ["button"])
+    mark(mut sets, TABLE_SCOPE, ["html", "table", "template"])
+    let special = [
+        "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br",
+        "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "dl", "dt", "embed",
+        "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4",
+        "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "isindex", "li",
+        "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript",
+        "object", "ol", "param", "plaintext", "pre", "script", "section", "select", "source", "style",
+        "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr",
+        "track", "ul", "wbr", "xmp",
+    ]
+    mark(mut sets, SPECIAL | LIST_BARRIER, special)
+    mark(mut sets, SPECIAL, ["address", "div", "p"])
+    mark(mut sets, SETS_MODE, [
+        "td", "th", "tr", "tbody", "thead", "tfoot", "caption", "colgroup", "table", "template", "head",
+        "body", "frameset", "html",
+    ])
+    mark(mut sets, IMPLIED_END | IMPLIED_END_ALL, [
+        "dd", "dt", "li", "option", "optgroup", "p", "rb", "rp", "rt", "rtc",
+    ])
+    mark(mut sets, IMPLIED_END_ALL, ["caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"])
+    mark(mut sets, HEADING, ["h1", "h2", "h3", "h4", "h5", "h6"])
+    mark(mut sets, CELL, ["td", "th"])
+    mark(mut sets, ROW_CONTEXT, ["tr", "template", "html"])
+    mark(mut sets, BODY_CONTEXT, ["tbody", "tfoot", "thead", "template", "html"])
+    mark(mut sets, FOSTERS, ["table", "tbody", "tfoot", "thead", "tr"])
+    mark(mut sets, FORM_ASSOCIATED, ["button", "fieldset", "input", "object", "output", "select", "textarea", "img"])
+    mark(mut sets, LISTED, ["button", "fieldset", "input", "object", "output", "select", "textarea"])
+    mark(mut sets, BREAKOUT, [
+        "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta",
+        "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table",
+        "tt", "u", "ul", "var",
+    ])
+    sets
+}
+
+priv const NAME_SETS: [u32; 116] = name_sets()
+
+/// The sets an HTML element belongs to.
+priv fn html_sets(key: u32) -> u32 { if key < NAMES.len() { NAME_SETS[key] } else { HTML } }
+
+/// The sets an SVG, MathML or other foreign element belongs to.
+priv fn foreign_sets(e: dom.ElementData) -> u32 {
+    let scopes = SCOPE | LIST_SCOPE | BUTTON_SCOPE
+    let name: view str = e.name.local
+    match e.name.ns {
+        .MathMl => {
+            if is_one_of(name, ["mi", "mo", "mn", "ms", "mtext"]) { return MATHML_TEXT | scopes }
+            if name != "annotation-xml" { return 0 }
+            if e.mathml_annotation_xml_integration_point { ANNOTATION | HTML_ANNOTATION } else { ANNOTATION }
+        }
+        .Svg => if is_one_of(name, ["foreignObject", "desc", "title"]) { SVG_HTML | scopes } else { 0 }
+        _ => 0
+    }
+}

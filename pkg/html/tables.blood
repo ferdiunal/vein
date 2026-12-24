@@ -1,0 +1,239 @@
+/// The rules for tags inside a table, and for text that ends up between its parts.
+namespace html
+
+/// Handles a token with the rules for the body, but puts what it creates in front of the table.
+priv fn foster_parent(mut b: Builder, mut tag: Tag) -> Outcome {
+    b.foster_parenting = true
+    let outcome = if tag.start { start_tag_in_body(mut b, mut tag) } else { end_tag_in_body(mut b, mut tag) }
+    b.foster_parenting = false
+    outcome
+}
+
+/// Keeps text back until the next tag shows whether all of it is white space.
+priv fn collect_table_text(mut b: Builder, text: str) {
+    b.return_mode = b.mode
+    b.mode = .InTableText
+    b.table_text.push(text)
+}
+
+/// White space stays in the table. Any other text moves in front of it, white space and all.
+priv fn leave_table_text(mut b: Builder) -> Outcome {
+    let text = std.mem.take(mut b.table_text)
+    if text != "" {
+        if is_all_space(text) {
+            insert_text(mut b, text)
+        } else {
+            b.foster_parenting = true
+            text_in_body(mut b, text)
+            b.foster_parenting = false
+        }
+    }
+    again_in(mut b, b.return_mode)
+}
+
+priv fn tag_in_table(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        return match tag.key {
+            T_TABLE => {
+                if in_scope(b, TABLE_SCOPE, T_TABLE) {
+                    close_named(mut b, T_TABLE)
+                    b.mode = reset_mode(b)
+                }
+                DONE
+            }
+            T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => DONE
+            T_TEMPLATE => tag_in_head(mut b, mut tag)
+            _ => foster_parent(mut b, mut tag)
+        }
+    }
+    match tag.key {
+        T_CAPTION => {
+            pop_until_current_in(mut b, TABLE_SCOPE)
+            push_marker(mut b)
+            b.mode = .InCaption
+            insert(mut b, mut tag)
+        }
+        T_COLGROUP => {
+            pop_until_current_in(mut b, TABLE_SCOPE)
+            b.mode = .InColumnGroup
+            insert(mut b, mut tag)
+        }
+        T_COL => {
+            pop_until_current_in(mut b, TABLE_SCOPE)
+            let _ = insert_implied(mut b, T_COLGROUP)
+            again_in(mut b, .InColumnGroup)
+        }
+        T_TBODY | T_TFOOT | T_THEAD => {
+            pop_until_current_in(mut b, TABLE_SCOPE)
+            b.mode = .InTableBody
+            insert(mut b, mut tag)
+        }
+        T_TD | T_TH | T_TR => {
+            pop_until_current_in(mut b, TABLE_SCOPE)
+            let _ = insert_implied(mut b, T_TBODY)
+            again_in(mut b, .InTableBody)
+        }
+        T_TABLE => {
+            if !in_scope(b, TABLE_SCOPE, T_TABLE) { return DONE }
+            close_named(mut b, T_TABLE)
+            again_in(mut b, reset_mode(b))
+        }
+        T_STYLE | T_SCRIPT | T_TEMPLATE => tag_in_head(mut b, mut tag)
+        T_INPUT if is_hidden_input(tag) => insert_void(mut b, mut tag)
+        T_FORM => {
+            if !is_open_anywhere(b, T_TEMPLATE) && b.form is .None { b.form = .Some(insert_html(mut b, mut tag, false)) }
+            DONE
+        }
+        _ => foster_parent(mut b, mut tag)
+    }
+}
+
+priv fn tag_in_caption(mut b: Builder, mut tag: Tag) -> Outcome {
+    let closes = match tag.key {
+        T_CAPTION => true
+        T_COL | T_COLGROUP | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => tag.start
+        T_TABLE => !tag.start
+        _ => false
+    }
+    if closes {
+        if !in_scope(b, TABLE_SCOPE, T_CAPTION) { return DONE }
+        generate_implied_end_tags(mut b, IMPLIED_END)
+        close_named(mut b, T_CAPTION)
+        clear_formatting_to_marker(mut b)
+        b.mode = .InTable
+        return if tag.key == T_CAPTION && !tag.start { DONE } else { .Again }
+    }
+    if tag.start { return start_tag_in_body(mut b, mut tag) }
+    match tag.key {
+        T_BODY | T_COL | T_COLGROUP | T_HTML | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => DONE
+        _ => end_tag_in_body(mut b, mut tag)
+    }
+}
+
+priv fn tag_in_column_group(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.key == T_TEMPLATE { return tag_in_head(mut b, mut tag) }
+    if tag.start {
+        return match tag.key {
+            T_HTML => start_tag_in_body(mut b, mut tag)
+            T_COL => insert_void(mut b, mut tag)
+            _ => leave_column_group(mut b)
+        }
+    }
+    if tag.key == T_COL { return DONE }
+    let outcome = leave_column_group(mut b)
+    if tag.key == T_COLGROUP { DONE } else { outcome }
+}
+
+/// Closes the column group for anything that cannot be in one. Does nothing in a template, where no
+/// `<colgroup>` is open.
+priv fn leave_column_group(mut b: Builder) -> Outcome {
+    if !current_is(b, T_COLGROUP) { return DONE }
+    pop_open(mut b)
+    again_in(mut b, .InTable)
+}
+
+priv fn tag_in_table_body(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        return match tag.key {
+            T_TBODY | T_TFOOT | T_THEAD => {
+                if in_scope(b, TABLE_SCOPE, tag.key) {
+                    pop_until_current_in(mut b, BODY_CONTEXT)
+                    pop_open(mut b)
+                    b.mode = .InTable
+                }
+                DONE
+            }
+            T_TABLE => leave_table_body(mut b)
+            T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TD | T_TH | T_TR => DONE
+            _ => tag_in_table(mut b, mut tag)
+        }
+    }
+    match tag.key {
+        T_TR => {
+            pop_until_current_in(mut b, BODY_CONTEXT)
+            b.mode = .InRow
+            insert(mut b, mut tag)
+        }
+        T_TD | T_TH => {
+            pop_until_current_in(mut b, BODY_CONTEXT)
+            let _ = insert_implied(mut b, T_TR)
+            again_in(mut b, .InRow)
+        }
+        T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TFOOT | T_THEAD => leave_table_body(mut b)
+        _ => tag_in_table(mut b, mut tag)
+    }
+}
+
+/// Closes the table body for a tag that belongs to the table.
+priv fn leave_table_body(mut b: Builder) -> Outcome {
+    if !any_in_scope(b, TABLE_SCOPE, [T_TABLE, T_TBODY, T_TFOOT]) { return DONE }
+    pop_until_current_in(mut b, BODY_CONTEXT)
+    pop_open(mut b)
+    again_in(mut b, .InTable)
+}
+
+priv fn tag_in_row(mut b: Builder, mut tag: Tag) -> Outcome {
+    if !tag.start {
+        return match tag.key {
+            T_TR => {
+                let _ = leave_row(mut b)
+                DONE
+            }
+            T_TABLE => leave_row(mut b)
+            T_TBODY | T_TFOOT | T_THEAD => if in_scope(b, TABLE_SCOPE, tag.key) { leave_row(mut b) } else { DONE }
+            T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TD | T_TH => DONE
+            _ => tag_in_table(mut b, mut tag)
+        }
+    }
+    match tag.key {
+        T_TD | T_TH => {
+            pop_until_current_in(mut b, ROW_CONTEXT)
+            b.mode = .InCell
+            push_marker(mut b)
+            insert(mut b, mut tag)
+        }
+        T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TFOOT | T_THEAD | T_TR => leave_row(mut b)
+        _ => tag_in_table(mut b, mut tag)
+    }
+}
+
+/// Closes the row for a tag that belongs to the table or to another row.
+priv fn leave_row(mut b: Builder) -> Outcome {
+    if !in_scope(b, TABLE_SCOPE, T_TR) { return DONE }
+    pop_until_current_in(mut b, ROW_CONTEXT)
+    pop_open(mut b)
+    again_in(mut b, .InTableBody)
+}
+
+priv fn tag_in_cell(mut b: Builder, mut tag: Tag) -> Outcome {
+    if tag.start {
+        return match tag.key {
+            T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR =>
+                if any_in_scope(b, TABLE_SCOPE, [T_TD, T_TH]) { leave_cell(mut b) } else { DONE }
+            _ => start_tag_in_body(mut b, mut tag)
+        }
+    }
+    match tag.key {
+        T_TD | T_TH => {
+            if in_scope(b, TABLE_SCOPE, tag.key) {
+                generate_implied_end_tags(mut b, IMPLIED_END)
+                close_named(mut b, tag.key)
+                clear_formatting_to_marker(mut b)
+                b.mode = .InRow
+            }
+            DONE
+        }
+        T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML => DONE
+        T_TABLE | T_TBODY | T_TFOOT | T_THEAD | T_TR =>
+            if in_scope(b, TABLE_SCOPE, tag.key) { leave_cell(mut b) } else { DONE }
+        _ => end_tag_in_body(mut b, mut tag)
+    }
+}
+
+/// Closes the cell for a tag that belongs to the table or to another cell.
+priv fn leave_cell(mut b: Builder) -> Outcome {
+    generate_implied_end_tags(mut b, IMPLIED_END)
+    close_nearest_in(mut b, CELL)
+    clear_formatting_to_marker(mut b)
+    again_in(mut b, .InRow)
+}

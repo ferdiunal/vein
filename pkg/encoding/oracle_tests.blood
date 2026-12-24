@@ -1,0 +1,245 @@
+/// Compares the decoders and encoders with other implementations, over whole ranges of input. What
+/// those made of it is in oracle_data_tests.blood as hashes, with the places where Node is not the
+/// standard.
+namespace encoding
+
+/// The first 16 digits of a SHA-256.
+priv fn digest(text: std.bytes.Bytes) -> str {
+    let hash = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..8 { out.push_hex(hash[i].to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// Checks `text` against a row with a label and a digest. The label is there to be seen in a failure.
+priv fn check_row(row: (str, str), text: std.bytes.Bytes) {
+    let got = "${row.0} ${digest(text)}"
+    assert got == "${row.0} ${row.1}"
+}
+
+/// Decodes every pair of bytes after the prefix, each as a text of its own.
+priv fn check_pairs(oracle: PairOracle) {
+    let .Some(encoding) = Encoding.for_label(oracle.label) else { fail_label(oracle.label); return }
+    let decoder = Decoder.new(encoding, ignore_bom: true)
+    let node = std.bytes.Bytes.new()
+    let standard = std.bytes.Bytes.new()
+    let input = oracle.prefix.clone()
+    let at = input.len()
+    input.push(0)
+    input.push(0)
+    for a in 0u32..256 {
+        for b in 0u32..256 {
+            input[at] = a.to_u8()
+            input[at + 1] = b.to_u8()
+            let text = decoder.decode(input, false) ?? ""
+            standard.push_str(text)
+            standard.push_byte('\n')
+            if is_listed(oracle.differences, a.to_u8(), b.to_u8()) { continue }
+            node.push_str(text)
+            node.push_byte('\n')
+        }
+    }
+    assert digest(node) == oracle.node
+    assert digest(standard) == oracle.standard
+}
+
+priv fn is_listed(differences: [[u8; 4]], a: u8, b: u8) -> bool {
+    for d in differences {
+        if a >= d[0] && a <= d[1] && b >= d[2] && b <= d[3] { return true }
+    }
+    false
+}
+
+priv fn fail_label(label: str) { assert label == "a known label" }
+
+test "gb18030_pairs_match_node" { check_pairs(gb18030_pairs()) }
+
+test "gbk_pairs_match_node" { check_pairs(gbk_pairs()) }
+
+test "big5_pairs_match_node_outside_the_listed_differences" { check_pairs(big5_pairs()) }
+
+test "euc_jp_pairs_match_node_outside_the_listed_differences" { check_pairs(euc_jp_pairs()) }
+
+test "euc_jp_jis0212_pairs_match_node_outside_the_listed_differences" { check_pairs(euc_jp_jis0212_pairs()) }
+
+test "shift_jis_pairs_match_node_outside_the_listed_differences" { check_pairs(shift_jis_pairs()) }
+
+test "euc_kr_pairs_match_node_outside_the_listed_differences" { check_pairs(euc_kr_pairs()) }
+
+test "iso_2022_jp_pairs_match_node_outside_the_listed_differences" {
+    check_pairs(iso_2022_jp_pairs())
+    check_pairs(iso_2022_jp_roman_pairs())
+    check_pairs(iso_2022_jp_katakana_pairs())
+    check_pairs(iso_2022_jp_jis0208_pairs())
+    check_pairs(iso_2022_jp_escape_pairs())
+}
+
+test "single_byte_encodings_match_node" {
+    let upper: Vec<u8> = [(i + 128).to_u8() for i in 0u32..128]
+    for row in SINGLE_BYTE_ORACLE {
+        let text = std.bytes.Bytes.new()
+        text.push_str(decode_with_label(row.0, upper, false, true) ?? "unknown label")
+        check_row(row, text)
+    }
+}
+
+/// Appends what the four-byte sequences at `from`, `from + step` and so on decode to.
+priv fn push_four_bytes(mut decoder: Decoder, from: u32, to: u32, step: u32, mut text: std.bytes.Bytes) {
+    let p = from
+    while p < to {
+        let input: [u8; 4] = [
+            (0x81 + p / 12600).to_u8(), (0x30 + p / 1260 % 10).to_u8(), (0x81 + p / 10 % 126).to_u8(),
+            (0x30 + p % 10).to_u8(),
+        ]
+        text.push_str(decoder.decode(input, false) ?? "")
+        text.push_byte('\n')
+        p += step
+    }
+}
+
+/// The basic plane whole, both edges of the gap after it and of the end, and a sample of the rest.
+test "gb18030_four_byte_sequences_match_node" {
+    let decoder = Decoder.new(.Gb18030, ignore_bom: true)
+    let text = std.bytes.Bytes.new()
+    push_four_bytes(mut decoder, 0, 39500, 1, mut text)
+    push_four_bytes(mut decoder, 188900, 189100, 1, mut text)
+    push_four_bytes(mut decoder, 189100, 1237500, 97, mut text)
+    push_four_bytes(mut decoder, 1237500, 1237700, 1, mut text)
+    push_four_bytes(mut decoder, 1587500, 1587600, 1, mut text)
+    assert digest(text) == FOUR_BYTE_ORACLE
+}
+
+/// The generator of tools/gen_vectors.mjs: the next number below `n`.
+@overflow(wrap)
+priv fn random(mut seed: u32, n: u32) -> u32 {
+    seed = seed * 1103515245 + 12345
+    (seed >> 16) % n
+}
+
+priv const UTF8_LEADS: [u8; 11] = [0xc1, 0xc2, 0xdf, 0xe0, 0xe4, 0xed, 0xef, 0xf0, 0xf1, 0xf4, 0xf5]
+
+priv const SPECIAL: [u8; 15] = [
+    0x00, 0x0a, 0x0e, 0x1b, 0x24, 0x28, 0x40, 0x5c, 0x7e, 0x7f, 0x80, 0x8e, 0x8f, 0xa0, 0xff,
+]
+
+priv fn push_random(mut seed: u32, from: u32, count: u32, mut out: Vec<u8>) {
+    out.push((from + random(mut seed, count)).to_u8())
+}
+
+/// Up to seven pieces, each of which means something in one encoding or another.
+priv fn random_input(mut seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..random(mut seed, 8) {
+        let kind = random(mut seed, 8)
+        if kind <= 1 {
+            push_random(mut seed, 0x81, 0x7e, mut out)
+            let (from, count): (u32, u32) = if kind == 0 { (0x81, 0x7e) } else { (0x21, 0x5e) }
+            push_random(mut seed, from, count, mut out)
+        } else if kind == 2 {
+            for _ in 0u32..2 {
+                push_random(mut seed, 0x81, 0x7e, mut out)
+                push_random(mut seed, 0x30, 10, mut out)
+            }
+        } else if kind == 3 {
+            out.push(0x1b)
+            out.push(if random(mut seed, 2) == 0 { '$' } else { '(' })
+            let last: [u8; 4] = b"@BIJ"
+            out.push(last[random(mut seed, 4)])
+        } else if kind == 4 {
+            out.push(UTF8_LEADS[random(mut seed, 11)])
+            for _ in 0..random(mut seed, 4) { push_random(mut seed, 0x80, 0x40, mut out) }
+        } else if kind == 5 {
+            push_random(mut seed, 0xd8, 8, mut out)
+            push_random(mut seed, 0, 256, mut out)
+        } else if kind == 6 {
+            push_random(mut seed, 0x21, 0x5e, mut out)
+            push_random(mut seed, 0x21, 0x5e, mut out)
+        } else {
+            out.push(SPECIAL[random(mut seed, 15)])
+        }
+    }
+    out
+}
+
+test "random_bytes_match_the_standard_in_both_error_modes" {
+    for row in FUZZ_ORACLE {
+        let .Some(encoding) = Encoding.for_label(row.0) else { fail_label(row.0); continue }
+        let replacing = Decoder.new(encoding, ignore_bom: true)
+        let fatal = Decoder.new(encoding, fatal: true, ignore_bom: true)
+        let text = std.bytes.Bytes.new()
+        let seed: u32 = 1
+        for _ in 0u32..3000 {
+            let input = random_input(mut seed)
+            let whole = replacing.decode(input, false) ?? "none"
+            text.push_str(whole)
+            match fatal.decode(input, false) {
+                .Some(same) => assert same == whole
+                .None => text.push_byte('!')
+            }
+            text.push_byte('\n')
+        }
+        check_row(row, text)
+    }
+}
+
+test "every_split_of_random_bytes_gives_the_same_text" {
+    for row in FUZZ_ORACLE {
+        let .Some(encoding) = Encoding.for_label(row.0) else { fail_label(row.0); continue }
+        // Byte order marks count here, so that they are split too.
+        let decoder = Decoder.new(encoding, .{})
+        let seed: u32 = 7
+        for _ in 0u32..300 {
+            let input = random_input(mut seed)
+            let whole = decoder.decode(input, false) ?? "none"
+            let bytewise = ""
+            for b in input { bytewise.push(decoder.decode([b], true) ?? "none") }
+            bytewise.push(decoder.decode([], false) ?? "none")
+            assert bytewise == whole
+            for at in 0..input.len() + 1 {
+                let halves = decoder.decode(input[..at], true) ?? "none"
+                halves.push(decoder.decode(input[at..], false) ?? "none")
+                assert halves == whole
+            }
+        }
+    }
+}
+
+priv fn lower_name(encoding: Option<Encoding>) -> str {
+    match encoding { .Some(e) => std.text.ascii_lower_str(e.name()), .None => "-" }
+}
+
+/// Random broken headers and pages, against a second implementation in JavaScript.
+test "detection_matches_the_original_on_broken_input" {
+    let seed: u32 = 1
+    let text = std.bytes.Bytes.new()
+    for n in 0u32..6000 {
+        let header = ""
+        for _ in 0..random(mut seed, 10) { header.push(HEADER_PIECES[random(mut seed, HEADER_PIECES.len().to_u32())]) }
+        let page = ""
+        if n % 8 == 0 { page = std.text.repeat(" ", 960 + random(mut seed, 64).to_u64()) }
+        for _ in 0..random(mut seed, 24) { page.push(PAGE_PIECES[random(mut seed, PAGE_PIECES.len().to_u32())]) }
+        text.push_str(lower_name(header_encoding(.Some(header.clone()))))
+        text.push_byte(' ')
+        text.push_str(lower_name(sniff_meta_charset(page)))
+        text.push_byte(' ')
+        text.push_str(decode_devtools_response_body(page, .Some(header)) ?? "none")
+        text.push_byte('\n')
+    }
+    assert digest(text) == DETECTION_ORACLE
+}
+
+test "queries_match_the_standard_for_every_character" {
+    let query = ""
+    for c in 0x80u32..0x30000 {
+        if c < 0xd800 || c > 0xdfff { query.push_scalar(c) }
+    }
+    for row in QUERY_ORACLE {
+        let encoded = std.bytes.Bytes.new()
+        encoded.push_str(url_encode_query(query, row.0, true) ?? "unknown label")
+        check_row(row, encoded)
+    }
+}
+
+test "every_label_names_its_encoding" {
+    for row in LABEL_ORACLE { assert label_name(row.0) == .Some(row.1.clone()) }
+}

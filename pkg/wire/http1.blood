@@ -1,0 +1,137 @@
+/// One HTTP/1.1 request and its answer, on a connection that they have to themselves.
+namespace wire
+
+priv linear struct Http1 {
+    conn: Conn
+    /// The body of the request, handed to the connection up to `queued`.
+    upload: Vec<u8>
+    queued: u64
+    /// The server stopped taking the request. It may still have answered.
+    deaf: bool
+    framer: Framer
+    /// The connection can serve another request after this one.
+    keep: bool
+}
+
+/// How much of a request body is encrypted at a time.
+priv const UPLOAD_STEP: u64 = 65_536
+/// How much of an unwanted rest is worth reading to keep a connection.
+priv const DRAIN_STEPS: u64 = 8
+
+/// Queues a request whose head is ready.
+priv fn start_http1(move conn: Conn, head: [u8], upload: [u8]) -> Http1 needs { Services } fails { Error } {
+    match try push(mut conn, head) {
+        .Ok(_) => Http1 { conn, upload: upload.to_vec(), queued: 0, deaf: false, framer: new_framer(.Empty), keep: true }
+        .Err(e) => {
+            close_conn(move conn)
+            fail e.clone()
+        }
+    }
+}
+
+/// Waits until something arrived, and sends the request meanwhile. False when the server closed the
+/// connection.
+priv fn advance(mut x: Http1, mut w: Waiter) -> bool needs { Services } fails { Error } {
+    loop {
+        check_time(w)?
+        send_more(mut x, w)?
+        match pull(mut x.conn)? {
+            .Data => return true
+            .Busy => {}
+            .Closed => return false
+            .Blocked => wait(x.conn, mut w)?
+        }
+    }
+}
+
+priv fn send_more(mut x: Http1, w: Waiter) needs { Services } fails { Error } {
+    while !x.deaf {
+        check_time(w)?
+        match try flush(mut x.conn) {
+            .Ok(false) => return
+            .Ok(true) => {
+                if x.queued == x.upload.len() { return }
+                let end = std.num.min(x.queued + UPLOAD_STEP, x.upload.len())
+                push(mut x.conn, x.upload.view_of()[x.queued..end])?
+                x.queued = end
+            }
+            // A server that turns a long body down often answers first and then closes, so go on reading.
+            .Err(_) => {
+                x.deaf = true
+                x.conn.out.clear()
+                x.conn.sent = 0
+            }
+        }
+    }
+}
+
+/// Waits for the head of the answer. It fails with [[ErrorKind.Reset]] only if nothing came before.
+priv fn receive_head(mut x: Http1, method: str, mut w: Waiter) -> Head needs { Services } fails { Error } {
+    let reader = new_head_reader()
+    let heard = false
+    loop {
+        let (used, answer) = read_head(mut reader, x.conn.input.view_of())?
+        x.conn.input.consume(used)
+        if move answer is .Some(head) {
+            x.framer = new_framer(framing_of(head, method)?)
+            // After 101 the connection speaks something else.
+            x.keep = keeps_alive(head) && head.status != 101
+            return head
+        }
+        match try advance(mut x, mut w) {
+            .Ok(true) => heard = true
+            .Ok(false) => {
+                if heard { fail protocol("the connection closed before the headers ended") }
+                fail error(.Reset, "the server closed the connection without an answer")
+            }
+            .Err(e) => fail if heard { late(e) } else { e.clone() }
+        }
+    }
+}
+
+/// Appends the next piece of the body to `into`, and what came before a failure too. False at the end.
+priv fn next_body(mut x: Http1, mut into: Vec<u8>, mut w: Waiter) -> bool needs { Services } fails { Error } {
+    while !x.framer.done {
+        if x.conn.input.is_empty() {
+            match try advance(mut x, mut w) {
+                .Ok(true) => {}
+                .Ok(false) => {
+                    x.keep = false
+                    end_framing(mut x.framer)?
+                    return false
+                }
+                .Err(e) => fail late(e)
+            }
+        }
+        take_pieces(mut x, mut into)?
+        if !into.is_empty() { return true }
+    }
+    false
+}
+
+/// A connection that breaks during the answer breaks the answer. Trying again is no longer safe.
+priv fn late(e: Error) -> Error { if e.kind is .Reset { protocol(e.message) } else { e.clone() } }
+
+priv fn take_pieces(mut x: Http1, mut into: Vec<u8>) fails { Error } {
+    let at: u64 = 0
+    let len = x.conn.input.len()
+    while at < len && !x.framer.done {
+        let p = next_piece(mut x.framer, x.conn.input.view_of()[at..])?
+        into.push_bytes(x.conn.input.view_of()[at + p.from..at + p.from + p.len])
+        at += p.used
+    }
+    x.conn.input.consume(at)
+}
+
+/// Whether the connection can go back to the pool. It reads the rest of the body if that is already here,
+/// but does not wait for it.
+priv fn is_reusable(mut x: Http1) -> bool needs { Services } {
+    for _ in 0..DRAIN_STEPS {
+        let ignored: Vec<u8> = []
+        if !x.keep || x.deaf || (try take_pieces(mut x, mut ignored)) is .Err(_) { return false }
+        // Bytes after the end belong to no request, so the server cannot be trusted with another one.
+        if x.framer.done { return x.conn.input.is_empty() && x.conn.out.is_empty() && x.queued == x.upload.len() }
+        if !((try pull(mut x.conn)) is .Ok(.Data) | .Ok(.Busy)) { return false }
+    }
+    false
+}

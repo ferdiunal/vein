@@ -1,0 +1,321 @@
+/// Tests of `robots.txt`, and of what a hostile site can send as one.
+namespace net
+
+priv fn store_rules(mut cache: RobotsCache, origin: str, body: str) { cache.parse_and_store(origin, body, "Vein") }
+
+test "test_parse_basic_robots" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "example.com", "User-agent: *\nDisallow: /private/\nDisallow: /admin\nAllow: /admin/public\n")
+        assert cache.is_allowed("example.com", "/")
+        assert cache.is_allowed("example.com", "/page")
+        assert !cache.is_allowed("example.com", "/private/secret")
+        assert !cache.is_allowed("example.com", "/admin")
+        assert cache.is_allowed("example.com", "/admin/public")
+    }
+}
+
+test "agent_groups_match_product_tokens_not_substrings" {
+    provide { std.sys.Random.Fixed } {
+        let chrome: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+        let cache = RobotsCache.new()?
+        // The start of a token is not a match.
+        cache.parse_and_store("a.test", "User-agent: Moz\nDisallow: /\n", chrome)
+        assert cache.is_allowed("a.test", "/page")
+        // A whole token is, in any case.
+        cache.parse_and_store("b.test", "User-agent: chrome\nDisallow: /\n", chrome)
+        assert !cache.is_allowed("b.test", "/page")
+        // Neither is a longer token that contains ours.
+        cache.parse_and_store("c.test", "User-agent: VeinBot\nDisallow: /\n", "Vein")
+        assert cache.is_allowed("c.test", "/page")
+        // A token may have a version after it.
+        cache.parse_and_store("d.test", "User-agent: Vein\nDisallow: /\n", "Vein/1.0 (+https://example.test)")
+        assert !cache.is_allowed("d.test", "/page")
+    }
+}
+
+test "consecutive_user_agent_lines_share_one_group" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "google.test", "User-agent: *\nUser-agent: Yandex\nDisallow: /search\nAllow: /search/about\n")
+        assert !cache.is_allowed("google.test", "/search?q=test")
+        assert cache.is_allowed("google.test", "/search/about")
+    }
+}
+
+test "longest_matching_rule_wins_and_allow_wins_a_tie" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "paths.test", "User-agent: *\nAllow: /p\nDisallow: /p/private\nDisallow: /tie\nAllow: /tie\n")
+        assert cache.is_allowed("paths.test", "/p")
+        assert !cache.is_allowed("paths.test", "/p/private/x")
+        assert cache.is_allowed("paths.test", "/tie")
+    }
+}
+
+test "wildcards_match_anywhere_in_the_pattern" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "glob.test", "User-agent: *\nDisallow: /*/pulse\nDisallow: /*.pdf$\nDisallow: /fish*\nDisallow: /$\nAllow: /*/pulse/ok\n")
+        assert !cache.is_allowed("glob.test", "/owner/repo/pulse")
+        assert !cache.is_allowed("glob.test", "/docs/report.pdf")
+        assert cache.is_allowed("glob.test", "/docs/report.pdf.html")
+        assert !cache.is_allowed("glob.test", "/fish/salmon")
+        assert !cache.is_allowed("glob.test", "/")
+        assert cache.is_allowed("glob.test", "/owner/repo")
+        assert cache.is_allowed("glob.test", "/owner/repo/pulse/ok")
+    }
+}
+
+test "path_matches_handles_every_wildcard_position" {
+    assert path_matches("/o/r/pulse", "/*/pulse")
+    assert !path_matches("/o/r/pull", "/*/pulse")
+    assert path_matches("/a/b.pdf", "/*.pdf$")
+    assert !path_matches("/a/b.pdf.bak", "/*.pdf$")
+    assert path_matches("/a/b/c", "/a/*/c")
+    assert path_matches("/a/x/y/c/d", "/a/*/c")
+    assert path_matches("/fish", "/fish*")
+    assert path_matches("/fishing", "/fish")
+    assert path_matches("/fish", "/fish$")
+    assert !path_matches("/fishing", "/fish$")
+    assert path_matches("/", "/$")
+    assert !path_matches("/a", "/$")
+    assert path_matches("/anything", "*")
+    assert path_matches("/fish.php", "/*$")
+    assert path_matches("/x.php", "/*.php*")
+    assert !path_matches("/a", "/a*b$")
+    assert path_matches("/abab", "/a*b$")
+}
+
+test "a_matching_specific_group_overrides_the_star_group" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "specific.test", "User-agent: *\nDisallow: /\n\nUser-agent: Vein\nDisallow: /only\n")
+        assert cache.is_allowed("specific.test", "/elsewhere")
+        assert !cache.is_allowed("specific.test", "/only")
+    }
+}
+
+test "unrelated_agents_in_wildcard_groups_do_not_select_specific_rules" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        let mixed: str = "User-agent: *\nUser-agent: OtherBot\nDisallow: /mixed\n\n"
+        store_rules(mut cache, "wildcard.test", "${mixed}User-agent: *\nDisallow: /fallback\n")
+        assert !cache.is_allowed("wildcard.test", "/mixed")
+        assert !cache.is_allowed("wildcard.test", "/fallback")
+        store_rules(mut cache, "specific.test", "${mixed}User-agent: Vein\nDisallow: /own\n")
+        assert cache.is_allowed("specific.test", "/mixed")
+        assert !cache.is_allowed("specific.test", "/own")
+    }
+}
+
+test "test_no_rules_means_allowed" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        assert cache.is_allowed("unknown.com", "/anything")
+        assert !cache.contains("unknown.com")
+        store_rules(mut cache, "unknown.com", "")
+        assert cache.contains("unknown.com")
+        assert cache.is_allowed("unknown.com", "/anything")
+    }
+}
+
+test "test_disallow_all" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "blocked.com", "User-agent: *\nDisallow: /\n")
+        assert !cache.is_allowed("blocked.com", "/")
+        assert !cache.is_allowed("blocked.com", "/page")
+    }
+}
+
+test "cache_evicts_oldest_origin_past_the_entry_cap" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        for i in 0..MAX_ROBOTS_ENTRIES + 10 { store_rules(mut cache, "https://site$i.test", "") }
+        assert cache.rules.len() == MAX_ROBOTS_ENTRIES
+        assert !cache.contains("https://site0.test")
+        let last = "https://site${MAX_ROBOTS_ENTRIES + 9}.test"
+        assert cache.contains(last)
+
+        // Storing an origin again does not give it a second place in the order.
+        store_rules(mut cache, last, "")
+        assert cache.rules.len() == MAX_ROBOTS_ENTRIES
+        assert cache.order.len() == MAX_ROBOTS_ENTRIES
+    }
+}
+
+test "rules_past_the_body_cap_are_ignored" {
+    provide { std.sys.Random.Fixed } {
+        let body: str = "User-agent: *\nDisallow: /early\n"
+        while body.len() <= MAX_ROBOTS_BODY_BYTES { body.push("# padding padding padding padding padding\n") }
+        body.push("Disallow: /late\n")
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "big.test", body)
+        assert !cache.is_allowed("big.test", "/early")
+        assert cache.is_allowed("big.test", "/late")
+    }
+}
+
+test "trailing_comments_do_not_change_user_agent_selection" {
+    provide { std.sys.Random.Fixed } {
+        for agent in ["* # all crawlers", "Vein # this crawler", "*#comment", "Vein#comment"] {
+            let cache = RobotsCache.new()?
+            store_rules(mut cache, "example.test", "User-agent: $agent\nDisallow: /private\n")
+            std.test.assert_msg(!cache.is_allowed("example.test", "/private"), agent)
+            std.test.assert_msg(cache.is_allowed("example.test", "/public"), agent)
+        }
+    }
+}
+
+test "trailing_comments_do_not_change_disallow_rules" {
+    provide { std.sys.Random.Fixed } {
+        for rule in ["/private # internal pages", "/private#comment"] {
+            let cache = RobotsCache.new()?
+            store_rules(mut cache, "example.test", "User-agent: *\nDisallow: $rule\n")
+            std.test.assert_msg(!cache.is_allowed("example.test", "/private/page"), rule)
+            std.test.assert_msg(cache.is_allowed("example.test", "/public"), rule)
+        }
+    }
+}
+
+test "trailing_comments_preserve_allow_rules_and_end_anchors" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "example.test", "User-agent: *\nDisallow: /private\nAllow: /private/public$ # exact exception\n")
+        assert cache.is_allowed("example.test", "/private/public")
+        assert !cache.is_allowed("example.test", "/private/public/child")
+        assert !cache.is_allowed("example.test", "/private/other")
+    }
+}
+
+test "percent_encoded_hashes_remain_part_of_path_patterns" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "example.test", "# full-line comment\nUser-agent: *\nDisallow: /encoded%23hash\nDisallow: # empty rule\n")
+        assert !cache.is_allowed("example.test", "/encoded%23hash/page")
+        assert cache.is_allowed("example.test", "/encoded")
+        assert cache.is_allowed("example.test", "/public")
+    }
+}
+
+test "an agent name outside ASCII names nobody" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        // A dotted capital I is not an i, in the file or in our own name.
+        cache.parse_and_store("a.test", "User-agent: Mozİlla\nDisallow: /\n", "Mozilla/5.0")
+        assert cache.is_allowed("a.test", "/page")
+        cache.parse_and_store("b.test", "User-agent: Mozilla\nDisallow: /\n", "Mozİlla/5.0")
+        assert cache.is_allowed("b.test", "/page")
+        cache.parse_and_store("c.test", "User-agent: Mozilla\nDisallow: /\n", "Bot Mozİlla")
+        assert cache.is_allowed("c.test", "/page")
+        // A product token has only ASCII letters, `-` and `_`, so not even an equal name counts.
+        cache.parse_and_store("d.test", "User-agent: MOZİLLA\nDisallow: /\n", "Mozİlla/5.0")
+        assert cache.is_allowed("d.test", "/page")
+        cache.parse_and_store("e.test", "User-agent: ΟΔΟΣ\nDisallow: /\n", "οδος/1.0")
+        assert cache.is_allowed("e.test", "/page")
+        cache.parse_and_store("f.test", "User-agent: οδος\nDisallow: /\n", "ΟΔΟΣ/1.0 ΣΑΣ")
+        assert cache.is_allowed("f.test", "/page")
+        cache.parse_and_store("g.test", "User-agent: σας\nDisallow: /\n", "ΟΔΟΣ/1.0 ΣΑΣ")
+        assert cache.is_allowed("g.test", "/page")
+    }
+}
+
+test "a long part is found like a short one" {
+    let part = std.text.repeat("ab", 40)
+    let pattern = "/*${part}c*d$$"
+    assert path_matches("/${part}c-d", pattern)
+    assert path_matches("/x${part}${part}cd", pattern)
+    assert !path_matches("/${part}-c-d", pattern)
+    assert !path_matches("/${part}c-d-", pattern)
+    // Every offset agrees with a plain search.
+    let text = "${std.text.repeat("aab", 30)}${std.text.repeat("ab", 50)}"
+    for from in 0..60u64 {
+        for len in 33..60u64 {
+            let wanted: str = text[from..from + len]
+            assert find_part(text, 0, wanted) == Option<u64>.Some(text.find(wanted)?)
+        }
+    }
+}
+
+test "a pattern made to be slow costs no more than reading it" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Live } {
+        // With a search that starts over at every offset, this takes 10^10 steps.
+        let run = std.text.repeat("a", 200_000)
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "slow.test", "User-agent: *\nDisallow: /*${run}b\nDisallow: ${std.text.repeat("*a", 50_000)}b\n")
+        let started = std.sys.Clock.now()
+        assert cache.is_allowed("slow.test", "/$run$run")
+        assert std.sys.Clock.now() - started < 1_000_000_000
+    }
+}
+
+/// Whether a site whose `robots.txt` shuts out `agent` shuts out a browser that calls itself `ours`.
+priv fn shuts_out(agent: str, ours: str) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = RobotsCache.new()?
+    cache.parse_and_store("a.test", "User-agent: $agent\nDisallow: /\n", ours)
+    !cache.is_allowed("a.test", "/page")
+}
+
+test "a group applies to a product and not to a word in its comment" {
+    provide { std.sys.Random.Fixed } {
+        let chrome: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+        for agent in ["linux", "Linux", "X11", "KHTML", "like", "Gecko", "x86_64", "145.0.0.0", "Chro", "Chrome2"] {
+            std.test.assert_msg(!shuts_out(agent, chrome)?, agent)
+        }
+        for agent in ["Chrome", "chrome", "SAFARI", "Mozilla", "AppleWebKit", "Chrome/145", "Chrome/9 "] {
+            std.test.assert_msg(shuts_out(agent, chrome)?, agent)
+        }
+        // The example of RFC 9309 has its product inside the comment.
+        let bot: str = "Mozilla/5.0 (compatible; ExampleBot/0.1; https://www.example.com/bot.html)"
+        for agent in ["examplebot", "ExampleBot"] { std.test.assert_msg(shuts_out(agent, bot)?, agent) }
+        for agent in ["compatible", "https", "www", "example"] { std.test.assert_msg(!shuts_out(agent, bot)?, agent) }
+        assert shuts_out("My_Own-Bot", "my_own-bot")?
+    }
+}
+
+/// Whether the one rule `Disallow: rule` forbids `path`.
+priv fn forbids(rule: str, path: str) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = RobotsCache.new()?
+    store_rules(mut cache, "a.test", "User-agent: *\nDisallow: $rule\n")
+    !cache.is_allowed("a.test", path)
+}
+
+test "an escape counts as the character it stands for" {
+    provide { std.sys.Random.Fixed } {
+        let same: Vec<(str, str)> = [
+            ("/a%2Db", "/a-b/c"), ("/a-b", "/a%2Db"), ("/a%2db", "/a%2Db"), ("/%7Euser/", "/~user/x")
+            // The examples of RFC 9309 2.2.2 and 2.2.3.
+            ("/foo/bar?baz=https%3A%2F%2Ffoo.bar", "/foo/bar?baz=https://foo.bar"), ("/foo/bar/ツ", "/foo/bar/%E3%83%84")
+            ("/foo/bar/%62%61%7A", "/foo/bar/baz"), ("/path/file-with-a-%2A.html", "/path/file-with-a-*.html"), ("/path/foo-%24", "/path/foo-$$")
+            ("/*%2Dx$$", "/a/b-x"), ("/100%", "/100%25"), ("/%zz", "/%zz"), ("/*b%2", "/ab%2")
+        ]
+        for (rule, path) in same { std.test.assert_msg(forbids(rule, path)?, "$rule and $path") }
+        let different: Vec<(str, str)> = [
+            ("/a%2Db", "/a_b"), ("/a%252Db", "/a-b"), ("/a%2Ab", "/axb"), ("/a%24", "/a"), ("/*2F", "/a/b"), ("/a-b", "/a%252Db"), ("/A", "/a")
+        ]
+        for (rule, path) in different { std.test.assert_msg(!forbids(rule, path)?, "$rule and $path") }
+    }
+}
+
+test "an escape makes a rule no longer than its character does" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "a.test", "User-agent: *\nDisallow: /a%2Db\nAllow: /a-b\n")
+        assert cache.is_allowed("a.test", "/a-b")
+        store_rules(mut cache, "b.test", "User-agent: *\nDisallow: /a%2Dbc\nAllow: /a-b\n")
+        assert !cache.is_allowed("b.test", "/a-bc")
+    }
+}
+
+test "a carriage return ends a line and robots.txt is always allowed" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "a.test", "User-agent: *\rDisallow: /a\r\rDisallow: /b\r\nDisallow: /c")
+        for path in ["/a", "/b", "/c"] { std.test.assert_msg(!cache.is_allowed("a.test", path), path) }
+        assert cache.is_allowed("a.test", "/d")
+        store_rules(mut cache, "b.test", "User-agent: *\nDisallow: /\n")
+        assert cache.is_allowed("b.test", "/robots.txt")
+        assert !cache.is_allowed("b.test", "/robots.txt2")
+    }
+}

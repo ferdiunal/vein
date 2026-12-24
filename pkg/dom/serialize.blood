@@ -1,0 +1,165 @@
+/// `outerHTML` and `innerHTML`, as "serializing HTML fragments" in the HTML Standard describes them.
+///
+/// Pending work sits on an explicit stack, so a deeply nested page cannot overflow the thread's.
+namespace dom
+
+@derive(Copy)
+priv enum Work {
+    Open(NodeId)
+    /// The end tag of an element whose children are done.
+    Close(NodeId)
+}
+
+pub fn DomTree.outer_html(t: DomTree, id: NodeId) -> str {
+    let out: str = ""
+    serialize(t, [Work.Open(id)], mut out)
+    out
+}
+
+/// The markup inside a node. A template's is its contents, and a void element has none, even when a
+/// script gave it children.
+pub fn DomTree.inner_html(t: DomTree, id: NodeId) -> str {
+    let out: str = ""
+    let is_void = match t.node(id) {
+        .Some(n) => match n.as_element() { .Some(name) => serializes_as_void(name), .None => false }
+        .None => false
+    }
+    if is_void { return out }
+    let stack: Vec<Work> = []
+    push_children(mut stack, t, template_contents_of(t, id) ?? id)
+    serialize(t, move stack, mut out)
+    out
+}
+
+priv fn push_children(mut stack: Vec<Work>, t: DomTree, id: NodeId) {
+    let kids = t.children(id)
+    kids.reverse()
+    for k in kids { stack.push(.Open(k)) }
+}
+
+priv fn serialize(t: DomTree, move work: Vec<Work>, mut out: str) {
+    let stack = work
+    // Each node opens and closes at most once, so a valid walk never reaches this.
+    let remaining = t.node_slot_count() * 2 + 16
+    while stack.try_pop() is .Some(item) {
+        if remaining == 0 { return }
+        remaining -= 1
+        match item {
+            .Open(id) => open_node(t, id, mut stack, mut out)
+            .Close(id) => if t.node(id) is .Some(n) && n.as_element() is .Some(name) { out.push("</${name.local}>") }
+        }
+    }
+}
+
+priv fn open_node(t: DomTree, id: NodeId, mut stack: Vec<Work>, mut out: str) {
+    let .Some(n) = t.node(id) else { return }
+    match n.data {
+        .Document => push_children(mut stack, t, id)
+        .Doctype { name, .. } => out.push("<!DOCTYPE $name>")
+        .Element(e) => {
+            out.push("<")
+            out.push(e.name.local)
+            for a in e.attrs {
+                out.push(" ")
+                push_attribute_name(a.name, mut out)
+                out.push("=\"")
+                escape(a.value, true, mut out)
+                out.push("\"")
+            }
+            out.push(">")
+            if serializes_as_void(e.name) { return }
+            stack.push(.Close(id))
+            push_children(mut stack, t, e.template_contents ?? id)
+        }
+        .Text(contents) => if has_literal_parent(t, n) { out.push(contents) } else { escape(contents, false, mut out) }
+        .Comment(contents) => {
+            // The parser never makes a comment that ends early, but `createComment` can. A comment
+            // ends at `-->`, `--!>`, a leading `>` or a leading `->`, and the rest would then parse
+            // as live markup. All four need a `>`, and comments decode no entities, so escaping
+            // every `>` keeps the data inside one comment.
+            out.push("<!--")
+            push_comment_data(contents, mut out)
+            out.push("-->")
+        }
+        .ProcessingInstruction { target, data } => out.push("<?$target $data>")
+    }
+}
+
+priv fn push_comment_data(contents: str, mut out: str) {
+    let escaped = std.text.replace(contents, ">", "&gt;")
+    out.push(escaped)
+}
+
+priv fn has_literal_parent(t: DomTree, n: Node) -> bool {
+    let .Some(parent) = n.parent else { return false }
+    let .Some(p) = t.node(parent) else { return false }
+    match p.as_element() { .Some(name) => serializes_text_literally(name), .None => false }
+}
+
+/// "Escaping a string". Attribute mode also escapes `"`. It escapes `<` and `>` as well: left as they
+/// are, a value such as `</noscript><img>` would end its raw-text parent when parsed again.
+///
+/// Copies the runs between escaped characters whole, because most text has none.
+priv fn escape(s: str, attribute: bool, mut out: str) {
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        // U+00A0 NO-BREAK SPACE is C2 A0 in UTF-8.
+        let is_nbsp = c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) == 0xa0
+        let entity: str = if c == '&' { "&amp;" }
+            else if c == '<' { "&lt;" }
+            else if c == '>' { "&gt;" }
+            else if c == '"' && attribute { "&quot;" }
+            else if is_nbsp { "&nbsp;" }
+            else { "" }
+        if entity == "" {
+            i += 1
+            continue
+        }
+        let run: view str = s[copied..i]
+        out.push(run)
+        out.push(entity)
+        i += if is_nbsp { 2 } else { 1 }
+        copied = i
+    }
+    let rest: view str = s[copied..]
+    out.push(rest)
+}
+
+/// The three namespaces HTML knows are written with their fixed prefix, whatever prefix the
+/// attribute carries.
+priv fn push_attribute_name(name: QualName, mut out: str) {
+    match name.ns {
+        .None => {}
+        .Xml => out.push("xml:")
+        .XLink => out.push("xlink:")
+        .Xmlns => if name.local != "xmlns" { out.push("xmlns:") }
+        _ => if name.prefix is .Some(prefix) { out.push("$prefix:") }
+    }
+    out.push(name.local)
+}
+
+priv fn is_html_named(name: QualName, tags: [str]) -> bool {
+    if !(name.ns is .Html) { return false }
+    for tag in tags { if name.local == tag { return true } }
+    false
+}
+
+priv const VOID_TAGS: [str; 18] = [
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+]
+
+/// The void elements and four obsolete ones: no end tag, and their children are not written. A `br`
+/// in another namespace is an ordinary element.
+priv fn serializes_as_void(name: QualName) -> bool { is_html_named(name, VOID_TAGS) }
+
+priv const LITERAL_TAGS: [str; 8] = [
+    "style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext", "noscript",
+]
+
+/// Parents whose text is written without escaping. `textarea` and `title` are not among them: the
+/// parser decodes character references inside them, so unescaped text could close them. A `style` in
+/// SVG or MathML holds ordinary text. `noscript` is literal because scripting is on.
+priv fn serializes_text_literally(name: QualName) -> bool { is_html_named(name, LITERAL_TAGS) }

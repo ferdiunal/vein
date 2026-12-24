@@ -1,0 +1,31 @@
+/// Tests of the command line.
+namespace vein
+
+priv fn refusal(args: Vec<str>) -> str {
+    match try parse_command(args) { .Err(e) => e.message.clone(), .Ok(_) => "" }
+}
+
+test "a full command line" {
+    let args: Vec<str> = ["fetch", "--dump", "links", "example.com/a", "--header", "X-A: b: c ", "-o", "f", "--timeout", "5", "--obey-robots", "-v", "--select", "main"]
+    let .Fetch(o) = parse_command(args)? else { assert false; return }
+    assert o.url == "https://example.com/a" && o.dump is .Links && o.timeout_s == 5 && o.obey_robots && o.verbose && !o.allow_private
+    assert o.output == .Some("f") && o.select == .Some("main") && o.headers.len() == 1
+    assert o.headers[0].0 == "X-A" && o.headers[0].1 == "b: c"
+    assert o.user_agent.starts_with("Vein/$VERSION ") && USAGE.contains("Vein/$VERSION\n")
+}
+
+test "help and version win over everything else" {
+    assert parse_command([])? is .Help && parse_command(["fetch", "--nonsense", "--help"])? is .Help && parse_command(["-V"])? is .Version
+}
+
+test "mistakes are named" {
+    assert refusal(["open"]) == "unknown command: open"
+    assert refusal(["fetch"]) == "fetch needs a URL"
+    assert refusal(["fetch", "a", "b"]) == "only one URL at a time: b"
+    assert refusal(["fetch", "a", "--fast"]) == "unknown option: --fast"
+    assert refusal(["fetch", "a", "--dump"]) == "--dump needs a value"
+    assert refusal(["fetch", "a", "--dump", "pdf"]) == "--dump takes html, text or links, not pdf"
+    assert refusal(["fetch", "a", "--timeout", "0"]) == "--timeout takes 1 to 86400 seconds"
+    assert refusal(["fetch", "a", "--timeout", "x"]) == "--timeout takes a number of seconds, not x"
+    assert refusal(["fetch", "a", "--header", "x"]) == "--header takes \"Name: value\", not x"
+}

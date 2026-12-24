@@ -1,0 +1,221 @@
+/// Builds the trees the tests need from the plain, well-formed markup they are written in.
+///
+/// This is not an HTML parser. It adds the `html`, `head` and `body` elements a real one would, turns
+/// quirks mode on without a doctype, and fails on anything else a real parser would have to fix up.
+namespace selectors
+
+@derive(Show)
+priv struct BadMarkup {
+    at: u64
+    why: str
+}
+
+priv struct MarkupReader {
+    tree: dom.DomTree
+    /// The elements still open, and their names.
+    open: Vec<dom.NodeId> = []
+    names: Vec<str> = []
+    has_head: bool = false
+    has_body: bool = false
+    at: u64 = 0
+}
+
+priv fn page(markup: str) -> dom.DomTree fails { BadMarkup } {
+    let r = MarkupReader { tree: dom.DomTree.new() }
+    r.tree.set_quirks(true)
+    if markup.len() >= 15 && std.text.eq_ignore_ascii_case(markup[..15], "<!doctype html>") {
+        r.tree.set_quirks(false)
+        r.at = 15
+    }
+    while r.at < markup.len() {
+        if std.text.matches_at(markup, r.at, "<!--") {
+            let end = std.text.find_from(markup, "-->", r.at) ?? markup.len()
+            if end == markup.len() { fail BadMarkup { at: r.at, why: "unclosed comment" } }
+            let comment = r.tree.new_node(.Comment(markup[r.at + 4..end].clone()))
+            append(mut r, comment)
+            r.at = end + 3
+        } else if std.text.matches_at(markup, r.at, "</") {
+            read_end_tag(mut r, markup)?
+        } else if markup.byte(r.at) == '<' {
+            read_start_tag(mut r, markup)?
+        } else {
+            read_text(mut r, markup)?
+        }
+    }
+    // Only the elements the reader added itself can be open now.
+    if r.names.any({ name => name != "" }) { fail BadMarkup { at: r.at, why: "unclosed element" } }
+    if !r.has_body { open_body(mut r) }
+    r.tree
+}
+
+priv fn append(mut r: MarkupReader, node: dom.NodeId) {
+    let parent = if r.open.is_empty() { r.tree.document() } else { r.open[r.open.len() - 1] }
+    r.tree.append_child(parent, node)
+}
+
+/// Opens an element. `closes` is the name its end tag must have, empty when the markup has none.
+priv fn open_element(mut r: MarkupReader, name: str, move attrs: Vec<dom.Attribute>, closes: str) {
+    let node = r.tree.new_node(.Element(dom.ElementData { name: dom.QualName.html(name), attrs: move attrs }))
+    append(mut r, node)
+    r.open.push(node)
+    r.names.push(closes.clone())
+}
+
+priv fn close_element(mut r: MarkupReader) {
+    let _ = r.open.try_pop()
+    let _ = r.names.try_pop()
+}
+
+priv fn open_body(mut r: MarkupReader) {
+    if r.open.is_empty() { open_element(mut r, "html", [], "") }
+    if !r.has_head {
+        open_element(mut r, "head", [], "")
+        close_element(mut r)
+        r.has_head = true
+    }
+    open_element(mut r, "body", [], "")
+    r.has_body = true
+}
+
+priv fn read_text(mut r: MarkupReader, markup: str) fails { BadMarkup } {
+    let end = std.text.find_from(markup, "<", r.at) ?? markup.len()
+    let text = markup[r.at..end].clone()
+    if text.contains("&") { fail BadMarkup { at: r.at, why: "character reference" } }
+    // An empty name is a body, or the `html` around it, that the reader opened itself.
+    if !r.names.any({ name => name == "" || name == "body" || name == "title" }) {
+        if text.trim() == "" {
+            r.at = end
+            return
+        }
+        if r.has_body || !r.open.is_empty() { fail BadMarkup { at: r.at, why: "text outside the body" } }
+        open_body(mut r)
+    }
+    let node = r.tree.new_node(.Text(move text))
+    append(mut r, node)
+    r.at = end
+}
+
+priv fn read_end_tag(mut r: MarkupReader, markup: str) fails { BadMarkup } {
+    let end = std.text.find_from(markup, ">", r.at) ?? markup.len()
+    let name: view str = if end < markup.len() { markup[r.at + 2..end] } else { "" }
+    if r.names.is_empty() || name == "" || r.names[r.names.len() - 1] != name {
+        fail BadMarkup { at: r.at, why: "end tag matches no open element" }
+    }
+    close_element(mut r)
+    r.at = end + 1
+}
+
+priv fn read_start_tag(mut r: MarkupReader, markup: str) fails { BadMarkup } {
+    let start = r.at
+    r.at = std.text.skip_bytes(markup, start + 1, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    let name = markup[start + 1..r.at].clone()
+    let attrs: Vec<dom.Attribute> = []
+    while read_attribute(mut r, markup)? is .Some(attribute) { attrs.push(attribute) }
+    check_nesting(r, name, start)?
+    match name {
+        "html" => open_element(mut r, "html", move attrs, "html")
+        "head" => {
+            r.has_head = true
+            open_element(mut r, "head", move attrs, "head")
+        }
+        "body" => {
+            if !r.has_head {
+                open_element(mut r, "head", [], "")
+                close_element(mut r)
+                r.has_head = true
+            }
+            r.has_body = true
+            open_element(mut r, "body", move attrs, "body")
+        }
+        "title" => open_element(mut r, "title", move attrs, "title")
+        _ => {
+            if !r.has_body { open_body(mut r) }
+            open_element(mut r, name, move attrs, name)
+            if name == "input" { close_element(mut r) }
+        }
+    }
+}
+
+/// Refuses tags this reader does not know, and places where a real parser would close an element or
+/// move one.
+priv fn check_nesting(r: MarkupReader, name: str, at: u64) fails { BadMarkup } {
+    let depth = r.names.len()
+    let parent: view str = if depth > 0 { r.names[depth - 1] } else { "" }
+    let fits = match name {
+        "html" => depth == 0 && !r.has_body
+        "head" => parent == "html" && !r.has_head
+        "body" => parent == "html" && !r.has_body
+        "title" => parent == "head"
+        "li" => parent == "ul"
+        "div" | "section" | "main" | "aside" | "ul" | "p" | "h1" => !r.names.contains("p")
+        "a" | "button" => !r.names.contains(name)
+        "span" | "b" | "i" | "em" | "code" | "input" | "x-card" | "x-inner" | "slot" => true
+        _ => fail BadMarkup { at, why: "unknown tag '$name'" }
+    }
+    if !fits { fail BadMarkup { at, why: "'$name' cannot stand here" } }
+}
+
+/// The next attribute, or `None` after stepping over the `>`.
+priv fn read_attribute(mut r: MarkupReader, markup: str) -> Option<dom.Attribute> fails { BadMarkup } {
+    r.at = std.text.skip_bytes(markup, r.at, { b => std.text.is_ascii_space(b) })
+    if r.at < markup.len() && markup.byte(r.at) == '>' {
+        r.at += 1
+        return .None
+    }
+    let start = r.at
+    r.at = std.text.skip_bytes(markup, start, { b => std.text.is_ascii_lower(b) || b == '-' })
+    if r.at == start || r.at == markup.len() { fail BadMarkup { at: start, why: "bad attribute" } }
+    let name = dom.QualName { ns: .None, local: markup[start..r.at].clone() }
+    if markup.byte(r.at) != '=' { return .Some(dom.Attribute { name: move name, value: "" }) }
+    let quote = if r.at + 1 < markup.len() { markup.byte(r.at + 1) } else { 0 }
+    let quoted = quote == '"' || quote == '\''
+    let from = r.at + (if quoted { 2 } else { 1 })
+    let end = if quoted {
+        std.text.skip_bytes(markup, from, { b => b != quote })
+    } else {
+        std.text.skip_bytes(markup, from, { b => !std.text.is_ascii_space(b) && b != '>' && b != '"' && b != '\'' })
+    }
+    if end == markup.len() || (end == from && !quoted) { fail BadMarkup { at: start, why: "bad attribute value" } }
+    let value = markup[from..end].clone()
+    if value.contains("&") { fail BadMarkup { at: from, why: "character reference" } }
+    r.at = if quoted { end + 1 } else { end }
+    .Some(dom.Attribute { name: move name, value: move value })
+}
+
+/// A detached HTML element for a test to place itself.
+priv fn new_element(mut t: dom.DomTree, name: str, attrs: Vec<(str, str)>) -> dom.NodeId {
+    let own: Vec<dom.Attribute> = [dom.Attribute { name: dom.QualName.attr(a.0), value: a.1.clone() } for a in attrs]
+    t.new_node(.Element(dom.ElementData { name: dom.QualName.html(name), attrs: move own }))
+}
+
+/// A detached element in another namespace.
+priv fn new_foreign_element(mut t: dom.DomTree, move ns: dom.Namespace, name: str) -> dom.NodeId {
+    t.new_node(.Element(dom.ElementData { name: dom.QualName { ns: move ns, local: name.clone() } }))
+}
+
+/// The element with this id, which the test knows is there.
+priv fn by_id(t: dom.DomTree, id: str) -> dom.NodeId fails { std.NotFound } {
+    let .Some(node) = t.get_element_by_id(id) else { fail std.NotFound {} }
+    node
+}
+
+test "the markup reader builds what an HTML parser would" {
+    let t = page("<p class='a b' id=x data-k=\"v w\" hidden>one<!--c--><b></b></p><input>")?
+    assert t.is_quirks()
+    assert query_selector_all(t, "html > head + body > p.a.b#x[hidden][data-k='v w'] + input")?.len() == 1
+    assert t.text_content(by_id(t, "x")?) == "one"
+    let whole = page("<!DOCTYPE html><html><head><title>t</title></head><body></body></html>")?
+    assert !whole.is_quirks()
+    assert query_selector_all(whole, "html > head > title")?.len() == 1
+    assert query_selector_all(whole, "*")?.len() == 4
+}
+
+test "the markup reader refuses what an HTML parser would have to repair" {
+    let refused = [
+        "<p>", "</p>", "<p><div></div></p>", "<li></li>", "<table></table>", "<P></P>", "a &amp; b", "<i class=\"&lt;\"></i>",
+        "<br/>", "<b></i>", "<b", "<b class", "<b class=", "<!-- x", "<a><a></a></a>", "<i/>",
+    ]
+    for markup in refused {
+        if (try page(markup)).is_ok() { std.test.fail_msg(markup) }
+    }
+}

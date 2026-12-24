@@ -1,0 +1,122 @@
+/// Character references: `&amp;`, `&#38;` and `&#x26;`.
+namespace html
+
+priv enum Reference {
+    /// It could still go on in input that has not arrived.
+    Unfinished
+    /// The `&` is an ordinary character, and so is everything after it.
+    NotOne
+    Characters { text: str, has_semicolon: bool }
+}
+
+/// Reads the reference after the `&` just taken. Nothing is taken unless it is one.
+priv fn reference(mut tk: Tokenizer, in_attribute: bool) -> Reference {
+    let d: [u8] = tk.input
+    if tk.at >= d.len() { return if tk.at_eof { .NotOne } else { .Unfinished } }
+    if d[tk.at] == '#' { return numeric_reference(mut tk) }
+    if !std.text.is_ascii_alnum(d[tk.at]) { return .NotOne }
+    named_reference(mut tk, in_attribute)
+}
+
+priv fn numeric_reference(mut tk: Tokenizer) -> Reference {
+    let d: [u8] = tk.input
+    let i = tk.at + 1
+    let is_hex = i < d.len() && std.text.ascii_lower(d[i]) == 'x'
+    if is_hex { i += 1 }
+    let digits = i
+    let value: u32 = 0
+    while i < d.len() && (if is_hex { std.text.is_ascii_hexdigit(d[i]) } else { std.text.is_ascii_digit(d[i]) }) {
+        // Past the last code point the exact value no longer matters, so it stops there.
+        if value <= MAX_CODE_POINT { value = value * (if is_hex { 16 } else { 10 }) + hex_digit(d[i]) }
+        i += 1
+    }
+    if i == d.len() && !tk.at_eof { return .Unfinished }
+    if i == digits { return .NotOne }
+    let has_semicolon = i < d.len() && d[i] == ';'
+    tk.at = if has_semicolon { i + 1 } else { i }
+    .Characters { text: numeric_character(value), has_semicolon }
+}
+
+priv const MAX_CODE_POINT: u32 = 0x10ffff
+
+priv fn hex_digit(c: u8) -> u32 {
+    let digit: u8 = if std.text.is_ascii_digit(c) { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+    digit.to_u32()
+}
+
+/// NUL, surrogates and numbers past the last code point become U+FFFD. The C1 controls are read as
+/// windows-1252, which is what the pages that use them mean.
+priv fn numeric_character(value: u32) -> str {
+    if value == 0 || value > MAX_CODE_POINT || (value >= 0xd800 && value <= 0xdfff) { return REPLACEMENT.clone() }
+    if value >= 0x80 && value <= 0x9f { return std.text.from_scalar(std.text.windows_1252_char(value.to_u8())) }
+    std.text.from_scalar(value)
+}
+
+/// The longest name in the table, and the longest that may leave its semicolon out.
+priv const MAX_NAME: u64 = 32
+priv const MAX_LEGACY_NAME: u64 = 6
+
+/// Takes the longest name that matches. Only a name with a semicolon can be a whole word followed by
+/// one, so there are few candidates: the word with its semicolon, then its short prefixes.
+priv fn named_reference(mut tk: Tokenizer, in_attribute: bool) -> Reference {
+    let input: view str = tk.input
+    let d: [u8] = tk.input
+    let start = tk.at
+    let end = start
+    while end < d.len() && end - start <= MAX_NAME && std.text.is_ascii_alnum(d[end]) { end += 1 }
+    if end == d.len() && !tk.at_eof { return .Unfinished }
+    if end < d.len() && d[end] == ';' && find_entity(input[start..end + 1]) is .Some(text) {
+        tk.at = end + 1
+        return .Characters { text, has_semicolon: true }
+    }
+    let n = std.num.min(end - start, MAX_LEGACY_NAME)
+    while n >= 2 {
+        if find_entity(input[start..start + n]) is .Some(text) {
+            // `?a=b&copy=c` is a query string and not a copyright sign, so in an attribute a name
+            // without its semicolon must not run on.
+            let next: u8 = if start + n < d.len() { d[start + n] } else { '\0' }
+            if in_attribute && (next == '=' || std.text.is_ascii_alnum(next)) { return .NotOne }
+            tk.at = start + n
+            return .Characters { text, has_semicolon: false }
+        }
+        n -= 1
+    }
+    .NotOne
+}
+
+/// The characters a name in [[ENTITIES]] stands for. The name includes its semicolon, if it has one.
+priv fn find_entity(name: str) -> Option<str> {
+    let table: [u8] = ENTITIES
+    let lo: u64 = 0
+    let hi = table.len()
+    // Both bounds are at the start of a line.
+    while lo < hi {
+        let line = (lo + hi) / 2
+        while line > lo && table[line - 1] != '\n' { line -= 1 }
+        let space = std.bytes.find_byte(table, line, table.len(), ' ')
+        let end = std.bytes.find_byte(table, space, table.len(), '\n')
+        let found: view str = ENTITIES[line..space]
+        match std.text.cmp(found, name) {
+            .Less => lo = std.num.min(end + 1, hi)
+            .Greater => hi = line
+            .Equal => return .Some(code_points(table[space..end]))
+        }
+    }
+    .None
+}
+
+/// Decodes ` 3C 20D2`: each code point in hexadecimal, after a space.
+priv fn code_points(hex: [u8]) -> str {
+    let out: str = ""
+    let value: u32 = 0
+    for i in 1..hex.len() {
+        if hex[i] == ' ' {
+            out.push_scalar(value)
+            value = 0
+        } else {
+            value = value * 16 + hex_digit(hex[i])
+        }
+    }
+    out.push_scalar(value)
+    out
+}

@@ -1,0 +1,165 @@
+/// The head of an HTTP/1 response. It is read strictly, because two programs that read one response
+/// differently can be played against each other. Two old habits are allowed, since real servers still have
+/// them: a line that ends without a carriage return, and a header that continues on the next line.
+namespace wire
+
+/// As much as Chrome takes.
+priv const MAX_HEAD_BYTES: u64 = 262_144
+/// More than any real page has, and few enough that looking each one up stays cheap.
+priv const MAX_HEAD_FIELDS: u64 = 500
+
+priv struct Head {
+    status: u16
+    /// The server spoke HTTP/1.0.
+    old: bool
+    headers: Headers
+}
+
+/// Reads a head as its bytes come, looking at each byte once however they are split.
+priv struct HeadReader {
+    /// The part of a line that came without its end.
+    partial: Vec<u8>
+    /// How many bytes this head has taken.
+    taken: u64
+    /// `None` until the status line is read.
+    status: Option<(u16, bool)>
+    headers: Headers
+    /// The header that the next line may continue.
+    open: Option<Field>
+}
+
+priv fn new_head_reader() -> HeadReader {
+    HeadReader { partial: [], taken: 0, status: .None, headers: Headers.new(), open: .None }
+}
+
+/// Takes bytes from the front of `data`. Returns how many, and the head once it is whole. Bytes that
+/// are left then belong to the body.
+priv fn read_head(mut r: HeadReader, data: [u8]) -> (u64, Option<Head>) fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        r.taken += end - at
+        if r.taken > MAX_HEAD_BYTES { fail protocol("the response headers are too long") }
+        if end == data.len() {
+            r.partial.push_bytes(data[at..])
+            if r.status is .None { check_version(r.partial)? }
+            return (end, .None)
+        }
+        let done = if r.partial.is_empty() {
+            read_line(mut r, data[at..end])?
+        } else {
+            let line = std.mem.replace(mut r.partial, [])
+            line.push_bytes(data[at..end])
+            read_line(mut r, line)?
+        }
+        r.taken += 1
+        at = end + 1
+        if !done { continue }
+        let .Some((status, old)) = r.status else { continue }
+        let headers = std.mem.replace(mut r.headers, Headers.new())
+        r = new_head_reader()
+        // An interim response. After 101 the connection is no longer HTTP, so that one is final here.
+        if status < 200 && status != 101 { continue }
+        return (at, .Some(Head { status, old, headers }))
+    }
+    (at, .None)
+}
+
+/// Whether the head ended with this line, which comes without its line feed.
+priv fn read_line(mut r: HeadReader, raw: [u8]) -> bool fails { Error } {
+    let n = raw.len()
+    let line = if n > 0 && raw[n - 1] == '\r' { raw[..n - 1] } else { raw }
+    if r.status is .None {
+        // Empty lines before a response are skipped.
+        if line.len() > 0 { r.status = .Some(read_status_line(line)?) }
+        return false
+    }
+    let open = std.mem.replace(mut r.open, .None)
+    if line.len() > 0 && is_blank(line[0]) {
+        let .Some(field) = open else { fail protocol("the response has a malformed header") }
+        fold(mut field.value, line)?
+        r.open = .Some(field)
+        return false
+    }
+    if open is .Some(field) {
+        if r.headers.len() >= MAX_HEAD_FIELDS { fail protocol("the response has too many headers") }
+        let Field { name, value } = field
+        trim_blank_end(mut value)
+        push_field(mut r.headers, name, move value)
+    }
+    if line.len() == 0 { return true }
+    r.open = .Some(read_field_line(line)?)
+    false
+}
+
+priv fn read_status_line(line: [u8]) -> (u16, bool) fails { Error } {
+    check_version(line)?
+    let bad = protocol("the response has a malformed status line")
+    if line.len() < 12 || line[8] != ' ' { fail bad }
+    let status: u16 = 0
+    for b in line[9..12] {
+        if !std.text.is_ascii_digit(b) { fail bad }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    if status < 100 || (line.len() > 12 && line[12] != ' ') { fail bad }
+    for b in line[12..] {
+        if !is_field_byte(b) { fail bad }
+    }
+    (status, line[7] == '0')
+}
+
+/// Refuses a server that does not speak HTTP/1 at its first wrong byte, even if it never ends a line.
+priv fn check_version(line: [u8]) fails { Error } {
+    // Half of an empty line, which may still come before the response.
+    if line.len() == 1 && line[0] == '\r' { return }
+    let want = b"HTTP/1."
+    for i in 0..std.num.min(line.len(), want.len()) {
+        if line[i] != want[i] { fail protocol("the server does not speak HTTP/1") }
+    }
+    if line.len() > 7 && line[7] != '0' && line[7] != '1' { fail protocol("the server does not speak HTTP/1") }
+}
+
+priv fn read_field_line(line: [u8]) -> Field fails { Error } {
+    let colon = line.find_byte(0, line.len(), ':')
+    if colon == line.len() || !is_token_text(line[..colon]) { fail protocol("the response has a malformed header") }
+    let name = value_text(line[..colon]) ?? ""
+    let value: Vec<u8> = []
+    fold(mut value, line[colon + 1..])?
+    Field { name, value }
+}
+
+/// Adds a line to a value. A line break in a value reads as one space, and the blanks around it go.
+priv fn fold(mut value: Vec<u8>, line: [u8]) fails { Error } {
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && is_blank(line[from]) { from += 1 }
+    while to > from && is_blank(line[to - 1]) { to -= 1 }
+    for b in line[from..to] {
+        if !is_field_byte(b) { fail protocol("the response has a control character in a header") }
+    }
+    if !value.is_empty() { value.push(' ') }
+    value.push_bytes(line[from..to])
+}
+
+priv fn trim_blank_end(mut value: Vec<u8>) {
+    let end = value.len()
+    while end > 0 && is_blank(value[end - 1]) { end -= 1 }
+    value.truncate(end)
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// A byte that may stand in a header value or a reason phrase.
+priv fn is_field_byte(b: u8) -> bool { b == '\t' || (b >= ' ' && b != 127) }
+
+priv fn protocol(message: str) -> Error { error(.Protocol, message) }
+
+/// Whether the server lets the connection serve another request, going by the headers alone.
+priv fn keeps_alive(head: Head) -> bool {
+    let asked = false
+    for value in head.headers.values("connection") {
+        if has_word(value, "close") { return false }
+        asked = asked || has_word(value, "keep-alive")
+    }
+    !head.old || asked
+}

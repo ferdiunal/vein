@@ -1,0 +1,314 @@
+/// Reading `Set-Cookie` text, and the rules of RFC 6265bis on which cookie goes where.
+namespace net
+
+priv const MAX_COOKIE_NAME_VALUE_BYTES: u64 = 4096
+priv const MAX_COOKIE_ATTRIBUTE_BYTES: u64 = 1024
+/// 400 days in seconds. No cookie lives longer (RFC 6265bis 5.5), in Chrome and Firefox too.
+priv const MAX_COOKIE_LIFETIME: u64 = 400 * 86400
+
+/// A cookie as the DevTools protocol and the cookie file see it.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CookieInfo {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub secure: bool
+    @std.Json(rename: "httpOnly")
+    pub http_only: bool
+    /// `Strict`, `Lax` or `None`. Any other text counts as `Lax`.
+    @std.Json(rename: "sameSite")
+    pub same_site: str = ""
+    /// Unix seconds. An import treats zero as a deletion and a negative number as a session cookie.
+    pub expires: Option<i64> = .None
+}
+
+/// The site relationship used when deciding whether a cookie may be sent.
+@derive(Copy, Eq, Show)
+pub enum SameSiteContext {
+    SameSite
+    CrossSiteTopLevelSafe
+    CrossSite
+}
+
+@derive(Copy, Eq)
+priv enum SameSite { Strict, Lax, None }
+
+priv fn parse_same_site(text: str) -> SameSite {
+    let value = trim_space(text)
+    if value.eq_ignore_ascii_case("strict") { return .Strict }
+    if value.eq_ignore_ascii_case("none") { return .None }
+    .Lax
+}
+
+priv fn same_site_name(same_site: SameSite) -> str {
+    match same_site { .Strict => "Strict", .Lax => "Lax", .None => "None" }
+}
+
+/// What one `Set-Cookie` header or one `document.cookie` assignment asks for.
+priv struct SetCookie {
+    /// `""` for text without a `=`, which is all value.
+    name: str
+    value: str
+    /// As written. `.None` when it is missing or empty.
+    domain: Option<str> = .None
+    /// `.None` when the default path applies.
+    path: Option<str> = .None
+    secure: bool = false
+    http_only: bool = false
+    /// Unix seconds, at most 400 days ahead. `Max-Age` wins over `Expires` in any order.
+    expires: Option<u64> = .None
+    same_site: SameSite = .Lax
+}
+
+/// `.None` for text that RFC 6265bis 5.6 ignores as a whole. The last of several equal attributes wins,
+/// and one that cannot be read counts as absent.
+priv fn parse_set_cookie(text: str, now: u64) -> Option<SetCookie> {
+    if has_control(text) { return .None }
+    let end = text.find_byte_in(0, text.len(), ';')
+    let (name, value) = split_or(text[..end], '=', true)
+    let cookie = SetCookie { name: trim_blank(name).to_owned(), value: trim_blank(value).to_owned() }
+    if !allows_pair(cookie.name, cookie.value) { return .None }
+
+    let max_age: Option<u64> = .None
+    while end < text.len() {
+        let start = end + 1
+        end = text.find_byte_in(start, text.len(), ';')
+        let (before, after) = split_or(text[start..end], '=', false)
+        let key = trim_blank(before)
+        let setting = trim_blank(after)
+        if setting.len() > MAX_COOKIE_ATTRIBUTE_BYTES { continue }
+        // The two flags count whatever value they have. `Secure=0` is `Secure`.
+        if key.eq_ignore_ascii_case("secure") {
+            cookie.secure = true
+        } else if key.eq_ignore_ascii_case("httponly") {
+            cookie.http_only = true
+        } else if key.eq_ignore_ascii_case("domain") {
+            cookie.domain = if setting.is_empty() { .None } else { .Some(setting.to_owned()) }
+        } else if key.eq_ignore_ascii_case("path") {
+            cookie.path = if setting.starts_with("/") { .Some(setting.to_owned()) } else { .None }
+        } else if key.eq_ignore_ascii_case("expires") {
+            if parse_http_date(setting) is .Some(at) { cookie.expires = .Some(std.num.min(at, now + MAX_COOKIE_LIFETIME)) }
+        } else if key.eq_ignore_ascii_case("max-age") {
+            if parse_max_age(setting, now) is .Some(at) { max_age = .Some(at) }
+        } else if key.eq_ignore_ascii_case("samesite") {
+            cookie.same_site = parse_same_site(setting)
+        }
+    }
+    if max_age is .Some(_) { cookie.expires = max_age }
+    .Some(cookie)
+}
+
+/// Whether a cookie may have this name and value. One without a name is sent as its value alone, so
+/// that must not look like a name with a protected prefix.
+priv fn allows_pair(name: str, value: str) -> bool {
+    if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES { return false }
+    if !name.is_empty() { return true }
+    !value.is_empty() && !has_prefix(value, "__host-") && !has_prefix(value, "__secure-")
+}
+
+/// When a cookie with this `Max-Age` expires. Zero, which is always in the past, when it is not
+/// positive. `.None` for anything but digits with a `-` in front or nothing.
+priv fn parse_max_age(text: str, now: u64) -> Option<u64> {
+    let is_negative = text.starts_with("-")
+    let digits: view str = if is_negative { text[1..] } else { text[0..] }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    // A number that does not fit is a very long time.
+    let seconds = std.num.parse_u64(digits) ?? MAX_COOKIE_LIFETIME
+    .Some(if is_negative || seconds == 0 { 0 } else { now + std.num.min(seconds, MAX_COOKIE_LIFETIME) })
+}
+
+/// Reads a cookie date as Unix seconds, by the algorithm of RFC 6265 5.1.1. It takes the time, the day,
+/// the month and the year in any order and with almost anything between them, and ignores the rest,
+/// such as the weekday and the time zone. A date before 1970 is zero, which is in the past all the same.
+priv fn parse_http_date(text: [u8]) -> Option<u64> {
+    let time: Option<u64> = .None
+    let day: Option<u64> = .None
+    let month: Option<u64> = .None
+    let year: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        if is_date_delimiter(text[at]) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < text.len() && !is_date_delimiter(text[at]) { at += 1 }
+        let token: [u8] = text[start..at]
+        // Each part goes to the first token that fits it.
+        if time is .None && read_time(token) is .Some(seconds) { time = .Some(seconds) }
+        else if day is .None && read_number(token, 0, 1, 2) is .Some((n, _)) { day = .Some(n) }
+        else if month is .None && month_index(token) is .Some(i) { month = .Some(i) }
+        else if year is .None && read_number(token, 0, 2, 4) is .Some((n, _)) { year = .Some(n) }
+    }
+    let .Some(seconds) = time else { return .None }
+    let .Some(d) = day else { return .None }
+    let .Some(m) = month else { return .None }
+    let .Some(written) = year else { return .None }
+
+    let y = written + if written < 70 { 2000 } else if written < 100 { 1900 } else { 0 }
+    let leap_day: u64 = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 1 } else { 0 }
+    let month_end = if m == 11 { 365 } else { DAYS_BEFORE_MONTH[m + 1] }
+    let month_length = month_end - DAYS_BEFORE_MONTH[m] + if m == 1 { leap_day } else { 0 }
+    if y < 1601 || d < 1 || d > month_length || seconds >= 86400 { return .None }
+    if y < 1970 { return .Some(0) }
+    let days = days_before_year(y) + DAYS_BEFORE_MONTH[m] + (if m > 1 { leap_day } else { 0 }) + d - 1
+    .Some(days * 86400 + seconds)
+}
+
+priv fn is_date_delimiter(b: u8) -> bool {
+    b == '\t' || (b >= ' ' && b <= '/') || (b >= ';' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
+/// The number at `from`, when it has `least` to `most` digits and no digit follows, and where it ends.
+priv fn read_number(token: [u8], from: u64, least: u64, most: u64) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    let at = from
+    while at < token.len() && std.text.is_ascii_digit(token[at]) {
+        if at - from == most { return .None }
+        n = n * 10 + (token[at] - '0').to_u64()
+        at += 1
+    }
+    if at - from < least { .None } else { .Some((n, at)) }
+}
+
+/// The seconds in a token such as `8:49:37`. A part out of range gives a whole day, which no time has.
+priv fn read_time(token: [u8]) -> Option<u64> {
+    let .Some((hour, first)) = read_number(token, 0, 1, 2) else { return .None }
+    if first == token.len() || token[first] != ':' { return .None }
+    let .Some((minute, second_at)) = read_number(token, first + 1, 1, 2) else { return .None }
+    if second_at == token.len() || token[second_at] != ':' { return .None }
+    let .Some((second, _)) = read_number(token, second_at + 1, 1, 2) else { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .Some(86400) }
+    .Some(hour * 3600 + minute * 60 + second)
+}
+
+priv const DAYS_BEFORE_MONTH: [u64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+/// The month that `word` starts with, counted from zero.
+priv fn month_index(word: [u8]) -> Option<u64> {
+    let names: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+    for month in 0..12u64 {
+        if word.len() >= 3 && std.bytes.eq_ignore_ascii_case(word, 0, 3, names[month * 3..month * 3 + 3]) { return .Some(month) }
+    }
+    .None
+}
+
+/// Days from 1970 to the start of `year`, without a walk over the years a server can name.
+priv fn days_before_year(year: u64) -> u64 {
+    let past = year - 1
+    (year - 1970) * 365 + past / 4 - past / 100 + past / 400 - 477
+}
+
+/// The jar key for a domain from DevTools or a file. One dot in front means nothing (RFC 6265 4.1.2.3),
+/// and hosts ignore case, so every spelling has to become one.
+pub fn canonical_domain(domain: str) -> str {
+    let name = trim_space(domain)
+    let from: u64 = if name.starts_with(".") { 1 } else { 0 }
+    to_lowercase(name[from..])
+}
+
+/// The domain to store a cookie from `origin_host` under, and whether only that host gets it back
+/// (RFC 6265bis 5.7).
+///
+/// Without a `Domain` attribute that is the host itself. The attribute counts only when it names the
+/// host or a parent of it, and no public suffix. Any other attribute rejects the cookie, so its scope
+/// never changes silently. A host that is itself a public suffix may name itself.
+priv fn resolve_cookie_domain(origin_host: str, domain_attribute: Option<str>) -> Option<(str, bool)> {
+    let origin = std.text.ascii_lower_str(origin_host).clone()
+    if origin.is_empty() { return .None }
+    let .Some(attribute) = domain_attribute else { return .Some((origin, true)) }
+    // Only ASCII letters change case, so a domain with any other letter matches no host.
+    let from: u64 = if attribute.starts_with(".") { 1 } else { 0 }
+    let domain = std.text.ascii_lower_str(attribute[from..].clone())
+    if domain.is_empty() { return .None }
+    // An IP address matches only itself (RFC 6265 5.1.3). The suffix rule below would let a server at
+    // 192.168.1.100 set a cookie for 168.1.100, which then goes to 10.168.1.100.
+    if is_public_suffix(domain) || is_ip_address(origin) || is_ip_address(domain) {
+        return if domain == origin { .Some((origin, true)) } else { .None }
+    }
+    if domain == origin || is_below(origin, domain) { .Some((domain, false)) } else { .None }
+}
+
+/// Whether `host` ends in a dot and then `domain`, in any case.
+priv fn is_below(host: str, domain: str) -> bool {
+    if host.len() <= domain.len() { return false }
+    let at = host.len() - domain.len()
+    host.byte(at - 1) == '.' && std.bytes.eq_ignore_ascii_case(host, at, host.len(), domain)
+}
+
+/// Whether a cookie stored under `domain` may go to `host`, before the host-only rule.
+priv fn domain_matches(host: str, domain: str) -> bool {
+    if host.eq_ignore_ascii_case(domain) { return true }
+    // Only a match pays for reading the addresses.
+    is_below(host, domain) && !is_ip_address(host) && !is_ip_address(domain)
+}
+
+/// Whether `host` is an IPv4 address, or an IPv6 address with or without brackets.
+priv fn is_ip_address(host: str) -> bool { parse_host_address(host) is .Some(_) }
+
+priv fn parse_host_address(host: str) -> Option<std.sys.IpAddr> {
+    let from: u64 = 0
+    let to = host.len()
+    while from < to && host.byte(from) == '[' { from += 1 }
+    while to > from && host.byte(to - 1) == ']' { to -= 1 }
+    try std.sys.IpAddr.parse_bytes(host[from..to])
+}
+
+/// The rules of the `__Host-` and `__Secure-` name prefixes (RFC 6265bis 4.1.3). A sibling or parent
+/// host cannot plant a `__Host-` cookie. Chrome ignores case here, and so does this.
+///
+/// `path` is `.None` when the text had no usable `Path`, even if the default path is `/`.
+priv fn prefix_allows(name: str, secure: bool, has_domain: bool, path: Option<str>) -> bool {
+    if has_prefix(name, "__host-") {
+        let at_root = match path { .Some(p) => p == "/", .None => false }
+        return secure && !has_domain && at_root
+    }
+    secure || !has_prefix(name, "__secure-")
+}
+
+priv fn has_prefix(name: str, prefix: str) -> bool {
+    name.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(name, 0, prefix.len(), prefix)
+}
+
+/// Whether a page at `url` may set and get `Secure` cookies. Chromium allows it over plain HTTP on
+/// the machine itself, and nowhere else.
+priv fn is_secure_context(url: std.url.Url) -> bool {
+    if url.scheme == "https" { return true }
+    if url.scheme != "http" { return false }
+    match parse_host_address(url.host) {
+        .Some(.V4(ip)) => ip.octets()[0] == 127
+        .Some(.V6(ip)) => ip == std.sys.Ipv6Addr.LOCALHOST
+        .None => url.host == "localhost" || url.host.ends_with(".localhost")
+    }
+}
+
+/// Whether two URLs belong to one site: the same scheme and the same registrable domain, or the same
+/// host where there is none, as for an IP address, `localhost` or `github.io` itself.
+pub fn same_site(source: std.url.Url, target: std.url.Url) -> bool {
+    if source.scheme != target.scheme || source.host.is_empty() || target.host.is_empty() { return false }
+    let from: view str = registrable_domain(source.host) ?? source.host
+    let to: view str = registrable_domain(target.host) ?? target.host
+    from.eq_ignore_ascii_case(to)
+}
+
+/// The path of a cookie that names none: the directory of the request (RFC 6265 5.1.4).
+///
+/// The full path would tie a session cookie to the URL that set it. A cookie from `/app/login` would
+/// miss `/app/dashboard`, and the user would be logged out.
+pub fn default_cookie_path(request_path: str) -> str {
+    if !request_path.starts_with("/") { return "/" }
+    let at = request_path.len()
+    while request_path.byte(at - 1) != '/' { at -= 1 }
+    if at == 1 { "/" } else { request_path[..at - 1].clone() }
+}
+
+/// Whether a cookie for `cookie_path` goes to `request_path` (RFC 6265 5.1.4). The match has to end
+/// at a `/`, or a cookie for `/admin` would reach `/administrator`.
+priv fn cookie_path_matches(request_path: str, cookie_path: str) -> bool {
+    if !request_path.starts_with(cookie_path) { return false }
+    request_path.len() == cookie_path.len()
+        || cookie_path.ends_with("/")
+        || request_path.byte(cookie_path.len()) == '/'
+}

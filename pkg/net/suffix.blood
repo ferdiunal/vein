@@ -1,0 +1,65 @@
+/// Public suffixes: the names under which anyone can register, such as `com`, `co.uk` or
+/// `github.io`. A cookie for one of them would reach unrelated sites.
+///
+/// Some answers that may surprise:
+///
+/// - Letters are compared as they are, so `COM` is an unknown suffix. Pass lowercase names.
+/// - The last label of a name without a rule is its suffix.
+/// - `*.kawasaki.jp` makes `kawasaki.jp` a suffix too. The list does not say so, but Chrome and Firefox
+///   both read it that way.
+/// - A dot at the end stays, as the URL Standard has it: `example.com.` is another host than
+///   `example.com`, and `com.` is a suffix.
+/// - An IP address has neither a suffix nor a registrable domain.
+namespace net
+
+/// The public suffix of `name`. `.None` for an empty name or an IP address.
+pub fn public_suffix(name: str) -> Option<view str> {
+    if name.is_empty() || is_ip_address(name) { return .None }
+    .Some(name[suffix_start(name[..without_root_dot(name)])..])
+}
+
+/// The public suffix of `name` and the label before it, which is what somebody registered. `.None` when
+/// there is no such label, or for an IP address.
+pub fn registrable_domain(name: str) -> Option<view str> {
+    if is_ip_address(name) { return .None }
+    let suffix = suffix_start(name[..without_root_dot(name)])
+    if suffix < 2 { return .None }
+    .Some(name[label_start(name, suffix - 1)..])
+}
+
+/// Whether `domain` is itself a public suffix.
+priv fn is_public_suffix(domain: str) -> bool {
+    match public_suffix(domain) { .Some(suffix) => suffix == domain, .None => false }
+}
+
+priv fn without_root_dot(name: str) -> u64 {
+    if name.ends_with(".") { name.len() - 1 } else { name.len() }
+}
+
+/// Where the label that ends at `end` starts.
+priv fn label_start(name: [u8], end: u64) -> u64 {
+    let at = end
+    while at > 0 && name[at - 1] != '.' { at -= 1 }
+    at
+}
+
+/// Where the public suffix of `name` starts. Walks from the last label towards the first and stops
+/// at the first name the list does not hold, so a name with many dots costs no more than a short one.
+priv fn suffix_start(name: [u8]) -> u64 {
+    let rules: [u8] = SUFFIXES
+    let at = label_start(name, name.len())
+    let suffix = at
+    let below_star = false
+    loop {
+        let .Some(end) = find_name(rules, name[at..]) else {
+            return if below_star { at } else { suffix }
+        }
+        let tag = rules[end + 1]
+        // The exception's own suffix is the name one label shorter.
+        if tag == '!' { return std.bytes.find_byte(name, at, name.len(), '.') + 1 }
+        if tag != '-' || below_star { suffix = at }
+        if at == 0 { return suffix }
+        below_star = tag == 'I' || tag == 'P'
+        at = label_start(name, at - 1)
+    }
+}

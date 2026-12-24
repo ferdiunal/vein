@@ -1,0 +1,33 @@
+/// Hosts that a page may not load anything from, such as ad and tracking servers.
+///
+/// No list comes with this package, because the well-known ones have licences of their own. Whoever runs
+/// it brings a file.
+namespace net
+
+pub struct Blocklist { priv domains: Set<str> }
+
+/// Reads a list with one domain a line, or a hosts file such as `0.0.0.0 ads.example`. `#` starts a
+/// comment. A line that is neither is skipped.
+pub fn Blocklist.parse(text: str) -> Blocklist {
+    let domains: Set<str> = Set.new()
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for word in line[..line.find_byte_in(0, line.len(), '#')].split_whitespace() { words.push(word.clone()) }
+        let name: str = if words.len() == 1 { words[0] } else if words.len() == 2 && is_ip_address(words[0]) { words[1] } else { "" }
+        // A name without a dot, such as `localhost` in every hosts file, would block far too much.
+        if name.contains(".") && !is_ip_address(name) { domains.insert(to_lowercase(name)) }
+    }
+    Blocklist { domains }
+}
+
+/// Whether `host` or a domain above it is on the list. Pass the host of a parsed URL, which is lowercase.
+pub fn Blocklist.blocks(list: Blocklist, host: str) -> bool {
+    let at: u64 = 0
+    while at < host.len() {
+        if list.domains.contains_str(host[at..]) { return true }
+        at = host.find_byte_in(at, host.len(), '.') + 1
+    }
+    false
+}
+
+pub fn Blocklist.len(list: Blocklist) -> u64 { list.domains.len() }

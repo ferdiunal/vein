@@ -1,0 +1,99 @@
+/// The HTML parser: the HTML Standard's tokenizer and tree construction, building a [[dom.DomTree]].
+///
+/// Where html5ever 0.39 differs from the standard, it follows html5ever. It never fails: like a browser,
+/// it makes a tree out of any text.
+///
+/// ```
+/// let page = html.parse_html("<p>Hello")
+/// assert page.text_content(page.document()) == "Hello"
+/// ```
+///
+/// Each function has a `_with_key` form. Use it for a page from the network, with a random key, so the
+/// page cannot choose names and ids that collide in the tree's indexes.
+namespace html
+
+/// The key of the functions that take none.
+priv fn fixed_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([0; 16]) }
+
+/// Parses a document, with scripting on.
+pub fn parse_html(text: str) -> dom.DomTree { parse_html_with_key(text, fixed_key()) }
+
+pub fn parse_html_with_key(text: str, key: std.crypto.SipKey) -> dom.DomTree {
+    parse_document(text, Builder { scripting: true, srcdoc: false, ..new_builder(key) })
+}
+
+/// Parses an iframe's `srcdoc`, which is in standards mode even without a doctype.
+pub fn parse_srcdoc(text: str, scripting_enabled: bool) -> dom.DomTree {
+    parse_srcdoc_with_key(text, scripting_enabled, fixed_key())
+}
+
+pub fn parse_srcdoc_with_key(text: str, scripting_enabled: bool, key: std.crypto.SipKey) -> dom.DomTree {
+    parse_document(text, Builder { scripting: scripting_enabled, srcdoc: true, ..new_builder(key) })
+}
+
+/// Parses a fragment as the content of a `<body>`.
+pub fn parse_fragment(text: str) -> dom.DomTree { parse_fragment_with_context(text, dom.QualName.html("body")) }
+
+/// Parses a fragment as the content of the element `context` names, as `innerHTML` does.
+///
+/// The context decides what is allowed. Taking every fragment for body content would drop a `<tr>`
+/// that is about to go into a table. The nodes are the children of [[dom.DomTree.fragment_root]].
+pub fn parse_fragment_with_context(text: str, context: dom.QualName) -> dom.DomTree {
+    parse_fragment_with_key(text, context, fixed_key())
+}
+
+pub fn parse_fragment_with_key(text: str, context: dom.QualName, key: std.crypto.SipKey) -> dom.DomTree {
+    // This serves `innerHTML` in a document that runs scripts, so scripting is on.
+    parse_fragment_in(text, context, new_builder(key))
+}
+
+priv fn parse_fragment_in(text: str, context: dom.QualName, move builder: Builder) -> dom.DomTree {
+    let b = builder
+    let element = create_element(mut b.tree, context.clone(), [])
+    let entry = context_entry(mut b, element, context)
+    b.context = .Some(entry)
+    if context.is_html("template") { b.template_modes.push(.InTemplate) }
+    create_root(mut b, [])
+    b.mode = reset_mode(b)
+    parse(text, first_state(context), move b)
+}
+
+priv fn new_builder(key: std.crypto.SipKey) -> Builder {
+    Builder {
+        tree: dom.DomTree.with_key(key),
+        scripting: true,
+        srcdoc: false,
+        last_open: Vec.filled(NAMES.len() * 2, 0),
+        names: std.SecureMap.with_key(key),
+        root_attributes: std.SecureMap.with_key(key),
+        body_attributes: std.SecureMap.with_key(key),
+        key,
+    }
+}
+
+priv fn parse_document(text: str, move builder: Builder) -> dom.DomTree {
+    let b = builder
+    b.tree.set_allow_declarative_shadow_roots(true)
+    parse(text, .Data, move b)
+}
+
+priv fn parse(text: str, state: State, move builder: Builder) -> dom.DomTree {
+    let b = builder
+    let tk = Tokenizer { state, attribute_index: std.SecureMap.with_key(b.key), key: b.key }
+    feed(mut tk, text)
+    run(mut tk, mut b)
+    finish(mut tk, mut b)
+    b.tree
+}
+
+/// The tokenizer state a fragment starts in: inside a `<style>`, everything is text.
+priv fn first_state(context: dom.QualName) -> State {
+    if !(context.ns is .Html) { return .Data }
+    match context.local {
+        "title" | "textarea" => .Text(.Rcdata)
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => .Text(.Rawtext)
+        "script" => .Text(.Script)
+        "plaintext" => .Plaintext
+        _ => .Data
+    }
+}

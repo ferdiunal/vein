@@ -1,0 +1,133 @@
+/// The states inside `<title>`, `<style>`, `<script>` and the other elements that hold only text.
+namespace html
+
+priv fn raw_text(mut tk: Tokenizer, mut b: Builder, kind: Raw) -> bool {
+    let stop = match kind {
+        .Rcdata => IN_DATA
+        .Rawtext | .Script => IN_TEXT
+        .Escaped | .DoubleEscaped => IN_ESCAPED
+    }
+    loop {
+        send_run(mut tk, mut b, stop)
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '\0' => on_text(mut b, REPLACEMENT)
+            '&' => if !send_reference(mut tk, mut b) { return false }
+            '<' => return escaped_less_than(mut tk, mut b, kind)
+            '-' => {
+                on_text(mut b, "-")
+                return go(mut tk, .EscapedDash(kind))
+            }
+            _ => on_text(mut b, "\n")
+        }
+    }
+}
+
+/// After `<`. In double-escaped script text the `<` is certain to be text, so it is sent at once.
+priv fn escaped_less_than(mut tk: Tokenizer, mut b: Builder, kind: Raw) -> bool {
+    if kind is .DoubleEscaped { on_text(mut b, "<") }
+    go(mut tk, .TextLessThan(kind))
+}
+
+priv fn text_less_than(mut tk: Tokenizer, mut b: Builder, kind: Raw) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if kind is .DoubleEscaped {
+        if c != '/' { return reconsume(mut tk, .Text(kind)) }
+        tk.letters = ""
+        on_text(mut b, "/")
+        return go(mut tk, .ScriptDoubleEscapeEnd)
+    }
+    if c == '/' {
+        tk.letters = ""
+        return go(mut tk, .TextEndTagOpen(kind))
+    }
+    on_text(mut b, "<")
+    if kind is .Script && c == '!' {
+        on_text(mut b, "!")
+        return go(mut tk, .ScriptEscapeStart)
+    }
+    if kind is .Escaped && std.text.is_ascii_alpha(c) {
+        tk.letters = ""
+        return reconsume(mut tk, .ScriptDoubleEscapeStart)
+    }
+    reconsume(mut tk, .Text(kind))
+}
+
+priv fn text_end_tag_open(mut tk: Tokenizer, mut b: Builder, kind: Raw) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if std.text.is_ascii_alpha(c) {
+        start_tag(mut tk, false)
+        return reconsume(mut tk, .TextEndTagName(kind))
+    }
+    on_text(mut b, "</")
+    reconsume(mut tk, .Text(kind))
+}
+
+/// Only the end tag of the last start tag ends the text. Anything else was text after all.
+priv fn text_end_tag_name(mut tk: Tokenizer, mut b: Builder, kind: Raw) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        if std.text.is_ascii_alpha(c) {
+            push_letter(mut tk.tag.name, std.text.ascii_lower(c))
+            push_letter(mut tk.letters, c)
+            continue
+        }
+        if tk.tag.name == tk.last_start_tag {
+            if is_space(c) { return go(mut tk, .BeforeAttributeName) }
+            if c == '/' { return go(mut tk, .SelfClosingStartTag) }
+            if c == '>' { return emit_tag(mut tk, mut b) }
+        }
+        on_text(mut b, "</")
+        on_text(mut b, tk.letters)
+        return reconsume(mut tk, .Text(kind))
+    }
+}
+
+/// The two dashes of the `<!--` that starts escaped script text.
+priv fn script_escape_start(mut tk: Tokenizer, mut b: Builder, next: State) -> bool {
+    let .Some(c) = take(mut tk) else { return false }
+    if c != '-' { return reconsume(mut tk, .Text(.Script)) }
+    on_text(mut b, "-")
+    go(mut tk, next)
+}
+
+/// Reads the name after `<` or `</` in escaped script text. `script` moves on to `changed`, and any
+/// other name goes back to `same`.
+priv fn script_double_escape(mut tk: Tokenizer, mut b: Builder, same: Raw, changed: Raw) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        if std.text.is_ascii_alpha(c) {
+            push_letter(mut tk.letters, std.text.ascii_lower(c))
+            send_last_byte(mut tk, mut b)
+            continue
+        }
+        if !is_space(c) && c != '/' && c != '>' { return reconsume(mut tk, .Text(same)) }
+        if c == '\n' { on_text(mut b, "\n") } else { send_last_byte(mut tk, mut b) }
+        return go(mut tk, .Text(if tk.letters == "script" { changed } else { same }))
+    }
+}
+
+/// Sends the byte just taken, which must not be a line break.
+priv fn send_last_byte(mut tk: Tokenizer, mut b: Builder) {
+    let text: view str = tk.input[tk.at - 1..tk.at]
+    on_text(mut b, text)
+}
+
+/// After one dash in escaped script text, or after two or more, when a `>` ends the escape.
+priv fn escaped_dash(mut tk: Tokenizer, mut b: Builder, kind: Raw, two: bool) -> bool {
+    loop {
+        let .Some(c) = take(mut tk) else { return false }
+        match c {
+            '-' => {
+                on_text(mut b, "-")
+                if !two { return go(mut tk, .EscapedDashDash(kind)) }
+            }
+            '<' => return escaped_less_than(mut tk, mut b, kind)
+            '>' if two => {
+                on_text(mut b, ">")
+                return go(mut tk, .Text(.Script))
+            }
+            _ => return reconsume(mut tk, .Text(kind))
+        }
+    }
+}

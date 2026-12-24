@@ -1,0 +1,507 @@
+/// Tests of selector queries on whole trees.
+namespace selectors
+
+/// `query_selector_all` must agree with testing every element one by one.
+priv fn check_prefilter(t: dom.DomTree, when: str) needs { std.test.Asserts } fails { SelectorError } {
+    let list = [
+        "iframe", "IFRAME", "object", "div iframe", "iframe, p", "p, iframe", "frame, object, embed", ":not(iframe)", "*",
+        "section > *", "li.a", "video source", "svg", "linearGradient", "div > span", "body iframe.a", "iframe[src]",
+        ":is(iframe, li)", "ul > li + li",
+    ]
+    for selector in list {
+        let expected: Vec<dom.NodeId> = []
+        for id in t.descendants(t.document()) {
+            if matches_selector(t, id, selector)? { expected.push(id) }
+        }
+        std.test.assert_eq("$selector $when", query_selector_all(t, selector)?, expected)
+    }
+}
+
+// A query for a tag the document never held is answered without a walk. It must still agree with
+// matching every element one by one, before and after such an element appears.
+test "tag_presence_prefilter_agrees_with_per_element_matching" {
+    let t = page("<!doctype html><html><head><title>t</title></head><body><section><div class=a><p>one</p><span>two</span></div><ul><li>x</li><li class=a>y</li></ul></section></body></html>")?
+    check_prefilter(t, "before any such element exists")?
+    assert query_selector_all(t, "iframe")?.is_empty()
+
+    let body = query_selector_all(t, "body")?[0]
+    let iframe = new_element(mut t, "iframe", [])
+    t.append_child(body, iframe)
+    let gradient = new_foreign_element(mut t, .Svg, "linearGradient")
+    t.append_child(body, gradient)
+    check_prefilter(t, "after the elements were appended")?
+    assert query_selector_all(t, "iframe")? == [iframe]
+
+    t.remove(iframe)
+    check_prefilter(t, "after the iframe was removed")?
+    assert query_selector_all(t, "iframe")?.is_empty()
+}
+
+test "streaming_selectors_keep_scope_order_and_see_reparented_matches" {
+    let t = page("<!doctype html><i id='duplicate'></i><main id='root'><section id='duplicate' class='hit early'><b class='hit'></b></section>text<!--gap--><span class='hit late'></span></main><aside class='hit'></aside>")?
+    let root = by_id(t, "root")?
+    let hits = query_selector_all_from(t, root, ".hit")?
+    assert hits.len() == 3
+    assert query_selector_from(t, root, ".late, .early")? == .Some(hits[0])
+    assert query_selector_from(t, root, "#duplicate")? == .Some(hits[0])
+    assert query_selector_all_from(t, root, ":scope > .hit")? == [hits[0], hits[2]]
+    assert query_selector_from(t, root, ":scope")? is .None
+    assert query_selector_from(t, root, "aside")? is .None
+    t.append_child(root, hits[0])
+    assert query_selector_from(t, root, ".hit")? == .Some(hits[2])
+    assert query_selector_all_from(t, root, ".hit")? == [hits[2], hits[0], hits[1]]
+    t.remove(hits[2])
+    assert query_selector_from(t, root, ".hit")? == .Some(hits[0])
+    assert (try query_selector_from(t, root, "[")).is_err()
+}
+
+test "borrowed_selector_traversal_preserves_links_and_shadow_boundaries" {
+    let payload = std.text.repeat("x", 4096)
+    let t = page("<main id='parent' data-payload='$payload'>text<!--gap--><i id='a'></i>text<!--gap--><b id='b'></b></main><div id='host'></div>")?
+    let parent = by_id(t, "parent")?
+    let a = by_id(t, "a")?
+    let b = by_id(t, "b")?
+    assert first_element_child(t, parent) == .Some(a)
+    assert next_sibling_element(t, a) == .Some(b)
+    assert prev_sibling_element(t, b) == .Some(a)
+    assert parent_element(t, b) == .Some(parent)
+    assert matches_selector(t, b, "main:has(> i) > i + b:nth-child(2)")?
+    t.detach(a)
+    assert parent_element(t, a) is .None
+    assert next_sibling_element(t, a) is .None
+    assert first_element_child(t, parent) == .Some(b)
+    assert prev_sibling_element(t, b) is .None
+    assert matches_selector(t, b, "main > b:first-child")?
+    let host = by_id(t, "host")?
+    let root = t.attach_shadow_root(host, .Open)?
+    t.append_child(root, a)
+    assert parent_element(t, a) is .None
+    assert parent_node_is_shadow_root(t, a)
+    assert containing_shadow_host(t, a) == .Some(host)
+    t.remove(a)
+    assert parent_element(t, a) is .None
+    assert first_element_child(t, a) is .None
+    assert next_sibling_element(t, a) is .None
+    assert prev_sibling_element(t, a) is .None
+}
+
+priv struct DidNotCompile { selector: str }
+
+priv fn compiled(t: dom.DomTree, selector: str) -> CompiledSelector fails { DidNotCompile } {
+    match move compile_rule_selector(t, selector) {
+        .Some(c) => c
+        .None => fail DidNotCompile { selector: selector.clone() }
+    }
+}
+
+priv fn keys_of(t: dom.DomTree, selector: str) -> Vec<SelectorKey> fails { DidNotCompile } {
+    compiled(t, selector)?.candidate_keys().to_owned()
+}
+
+priv fn element_has_selector_key(t: dom.DomTree, id: dom.NodeId, key: SelectorKey) -> bool {
+    let .Some(n) = t.node(id) else { return false }
+    match key {
+        .Root => match n.parent { .Some(p) => p == t.document(), .None => false }
+        .Universal => true
+        .Id(want) => match n.get_attribute("id") { .Some(own) => own == want, .None => false }
+        .Class(want) => match n.get_attribute("class") { .Some(own) => std.text.split_whitespace(own).contains(want), .None => false }
+        .Attribute(want) => n.get_attribute(want) is .Some(_)
+        .Local(want) => match n.as_element() { .Some(name) => name.local == want, .None => false }
+    }
+}
+
+test "selector_candidate_keys_expand_rightmost_is_and_where" {
+    let t = page("<main></main>")?
+    assert keys_of(t, ":is(.IssueLabel, .Label):hover")? == [.Class("IssueLabel"), .Class("Label")]
+    assert keys_of(t, ":where(button, input, select)")? == [.Local("button"), .Local("input"), .Local("select")]
+
+    // A legacy single-bucket index stays correct until it explicitly opts into inserting all
+    // candidate keys.
+    assert compiled(t, ":is(.IssueLabel, .Label):hover")?.key() == .Universal
+}
+
+test "selector_candidate_keys_deduplicate_equivalent_arms" {
+    let t = page("<main></main>")?
+    let c = compiled(t, ":is(.btn, .btn:hover, :where(.btn))")?
+    assert c.candidate_keys().to_owned() == [.Class("btn")]
+    assert c.key() == .Class("btn")
+}
+
+test "selector_candidate_keys_index_attributes_and_fall_back_for_pseudos" {
+    let t = page("<main></main>")?
+    assert keys_of(t, ":is(.btn, [data-kind])")? == [.Class("btn"), .Attribute("data-kind")]
+    assert keys_of(t, ":is(.btn, :first-child)")? == [.Universal]
+}
+
+test "selector_candidate_keys_index_root_subjects_and_functional_arms" {
+    let t = page("<html><body><main class=app></main></body></html>")?
+    assert keys_of(t, ":root")? == [.Root]
+    assert keys_of(t, ":root[data-color-mode]")? == [.Root]
+    assert keys_of(t, ":is(:root, .app)")? == [.Root, .Class("app")]
+}
+
+test "selector_candidate_keys_only_replace_outer_key_when_more_selective" {
+    let t = page("<main></main>")?
+    assert keys_of(t, ".control:is(#save, #cancel)")? == [.Id("save"), .Id("cancel")]
+    assert keys_of(t, ".control:is(button, #save)")? == [.Class("control")]
+}
+
+test "selector_candidate_keys_use_subjects_of_complex_is_arms" {
+    let t = page("<main></main>")?
+    assert keys_of(t, ".scope :is(.a > .x, .b > .y)")? == [.Class("x"), .Class("y")]
+}
+
+test "selector_candidate_keys_cover_every_actual_match" {
+    let t = page("""
+        <section class="scope">
+            <div class="alpha control" id="save" data-kind="x"></div>
+            <button class="beta control"></button>
+            <input class="control" id="cancel">
+            <div class="a"><span class="x"></span></div>
+            <div class="b"><span class="y"></span></div>
+        </section>
+        """)?
+    let list = [
+        ":is(.alpha, .beta)", ":where(button, input)", ".control:is(#save, #cancel)", ".control:is(button, #save)",
+        ":is(.alpha, [data-kind])", ":is(:root, .control)", ".scope :is(.a > .x, .b > .y)",
+    ]
+    for selector in list {
+        let keys = keys_of(t, selector)?
+        let matches = query_selector_all(t, selector)?
+        // The fixture must exercise every selector.
+        std.test.assert_eq("$selector matches something", matches.is_empty(), false)
+        for id in matches {
+            let covered = keys.any({ key => element_has_selector_key(t, id, key) })
+            std.test.assert_eq("$selector matched an element outside all candidate buckets: $keys", covered, true)
+        }
+    }
+}
+
+test "matcher_candidate_collection_deduplicates_and_reuses_indices" {
+    let t = page("<main></main>")?
+    let m = matcher(t)
+
+    m.begin_candidate_collection(4)
+    assert m.mark_candidate(2)
+    assert !m.mark_candidate(2)
+
+    m.begin_candidate_collection(4)
+    assert m.mark_candidate(2)
+    assert !m.mark_candidate(2)
+
+    m.begin_candidate_collection(9)
+    assert m.mark_candidate(8)
+    assert !m.mark_candidate(8)
+
+    m.candidate_generation = std.u32.MAX
+    m.begin_candidate_collection(9)
+    assert m.candidate_generation == 1
+    assert m.mark_candidate(2)
+    assert !m.mark_candidate(2)
+}
+
+/// The local name of an element.
+priv fn local_name(t: dom.DomTree, id: dom.NodeId) -> str {
+    let .Some(n) = t.node(id) else { return "" }
+    match n.as_element() { .Some(name) => name.local.clone(), .None => "" }
+}
+
+priv fn attribute_of(t: dom.DomTree, id: dom.NodeId, name: str) -> str {
+    let .Some(n) = t.node(id) else { return "" }
+    match n.get_attribute(name) { .Some(value) => value.to_owned(), .None => "" }
+}
+
+test "test_query_selector_tag" {
+    let t = page("<html><body><h1>Title</h1><p>Text</p></body></html>")?
+    let .Some(found) = query_selector(t, "h1")? else { fail std.NotFound {} }
+    assert local_name(t, found) == "h1"
+}
+
+test "test_query_selector_class" {
+    let t = page(r#"<div class="foo bar">Content</div><div class="baz">Other</div>"#)?
+    let .Some(found) = query_selector(t, ".foo")? else { fail std.NotFound {} }
+    assert attribute_of(t, found, "class") == "foo bar"
+}
+
+test "test_query_selector_id" {
+    let t = page(r#"<div id="main">Content</div>"#)?
+    assert query_selector(t, "#main")? is .Some(_)
+}
+
+test "test_query_selector_all" {
+    let t = page("<ul><li>1</li><li>2</li><li>3</li></ul>")?
+    assert query_selector_all(t, "li")?.len() == 3
+}
+
+test "test_has_parses" {
+    // Isolate parse from match: :has must parse, not error.
+    assert (try parse_selector("a:has(p.bt)")).is_ok()
+}
+
+test "test_query_selector_has" {
+    let t = page(r#"<a><p class="bt">x</p></a>"#)?
+    assert query_selector_all(t, "a:has(p.bt)")?.len() == 1
+    assert query_selector_all(t, "a:has(span.bt)")?.len() == 0
+}
+
+test "test_enabled_matches_form_control_without_disabled_attr" {
+    let t = page("<button>Click</button><button disabled>Nope</button>")?
+    assert query_selector_all(t, "button:enabled")?.len() == 1
+    assert query_selector_all(t, "button:disabled")?.len() == 1
+}
+
+test "test_enabled_does_not_match_non_form_elements" {
+    // :enabled/:disabled only apply to form controls; a plain div should never match either,
+    // disabled attribute or not.
+    let t = page("<div disabled>x</div>")?
+    assert query_selector_all(t, "div:enabled")?.len() == 0
+    assert query_selector_all(t, "div:disabled")?.len() == 0
+}
+
+test "test_checked_matches_checked_attribute" {
+    let t = page(r#"<input type="checkbox" checked><input type="checkbox">"#)?
+    assert query_selector_all(t, "input:checked")?.len() == 1
+}
+
+test "unfocused_snapshot_matches_focus_negation_selectors" {
+    let t = page(r#"<div class="visually-hidden-focusable">Skip</div>"#)?
+    assert query_selector_all(t, ".visually-hidden-focusable:not(:focus):not(:focus-within)")?.len() == 1
+    assert query_selector_all(t, ":focus-visible")?.len() == 0
+}
+
+test "test_query_selector_descendant" {
+    let t = page(r#"<div id="outer"><div id="inner"><span>Target</span></div></div>"#)?
+    let .Some(found) = query_selector(t, "#outer span")? else { fail std.NotFound {} }
+    assert local_name(t, found) == "span"
+}
+
+test "compiled_nested_is_descendant_matches_with_ancestor_filter" {
+    let t = page(r#"<div class="**:[.line]:block"><code><span id="target" class="line">x</span></code></div>"#)?
+    let target = by_id(t, "target")?
+    let c = compiled(t, r#":is(.\*\*\:\[\.line\]\:block *).line"#)?
+    let m = matcher(t)
+    let above = t.ancestors(target)
+    above.reverse()
+    for ancestor in above { m.push_ancestor(t, ancestor) }
+    assert m.matches(t, target, c)
+}
+
+test "test_query_selector_attribute" {
+    let t = page(r#"<input type="text" name="user"><input type="password" name="pass">"#)?
+    let .Some(found) = query_selector(t, r#"input[type="password"]"#)? else { fail std.NotFound {} }
+    assert attribute_of(t, found, "name") == "pass"
+}
+
+test "test_query_selector_no_match" {
+    let t = page("<div>Hello</div>")?
+    assert query_selector(t, "span")? is .None
+}
+
+test "quirks_mode_matches_class_and_id_case_insensitively" {
+    // No doctype => quirks mode; class/id match ASCII case-insensitively.
+    let t = page(r#"<div class="Foo" id="Bar">x</div>"#)?
+    assert query_selector(t, ".foo")? is .Some(_)
+    assert query_selector(t, "#bar")? is .Some(_)
+}
+
+test "standards_mode_matches_class_and_id_case_sensitively" {
+    // With a doctype => no-quirks; class/id remain case-sensitive.
+    let t = page(r#"<!DOCTYPE html><div class="Foo" id="Bar">x</div>"#)?
+    assert query_selector(t, ".foo")? is .None
+    assert query_selector(t, "#bar")? is .None
+}
+
+test "test_query_selector_complex" {
+    let t = page("""
+        <div class="container">
+            <ul class="list">
+                <li class="item active">First</li>
+                <li class="item">Second</li>
+                <li class="item active">Third</li>
+            </ul>
+        </div>
+        """)?
+    assert query_selector_all(t, ".list .item.active")?.len() == 2
+}
+
+test "test_query_selector_all_from_scopes_to_subtree" {
+    let t = page(r#"<div id="a"><span class="x">in a</span></div><div id="b"><span class="x">in b</span></div>"#)?
+    let a = by_id(t, "a")?
+    let b = by_id(t, "b")?
+
+    // Document-rooted: sees both spans.
+    assert query_selector_all(t, ".x")?.len() == 2
+    // Scoped to #a: only its descendant span.
+    let in_a = query_selector_all_from(t, a, ".x")?
+    assert in_a.len() == 1
+    let in_b = query_selector_all_from(t, b, ".x")?
+    assert in_b.len() == 1
+    assert in_a[0] != in_b[0]
+}
+
+test "test_query_selector_from_returns_first_in_subtree_only" {
+    let t = page(r#"<section id="s"><p>first</p><p>second</p></section><p>outside</p>"#)?
+    let s = by_id(t, "s")?
+
+    // Scoped to #s: skip the outside paragraph; return the first inside.
+    let .Some(first_in_s) = query_selector_from(t, s, "p")? else { fail std.NotFound {} }
+    assert t.text_content(first_in_s) == "first"
+}
+
+test "test_query_selector_from_excludes_self" {
+    // The root element itself must not match its own scoped query, per the spec: querySelector
+    // matches descendants only.
+    let t = page(r#"<div id="root" class="x"><span>child</span></div>"#)?
+    let root = by_id(t, "root")?
+
+    // Only descendants are candidates: `.x` on root finds nothing.
+    assert query_selector_from(t, root, ".x")? is .None
+    // `span` finds the child.
+    assert query_selector_from(t, root, "span")? is .Some(_)
+}
+
+test "scoped_queries_bind_scope_to_the_element_root" {
+    let t = page("""
+        <ul id="root" class="menu">
+            <li id="direct" class="item">direct</li>
+            <li><ul class="menu"><li id="nested" class="item">nested</li></ul></li>
+        </ul>
+        """)?
+    let root = by_id(t, "root")?
+    let direct = by_id(t, "direct")?
+    let nested = by_id(t, "nested")?
+
+    assert query_selector_all_from(t, root, ":scope > .item")? == [direct]
+    assert query_selector_all_from(t, root, ":scope .menu .item")? == [nested]
+    assert matches_selector(t, root, ":scope")?
+}
+
+test "selectors_respect_native_shadow_tree_scopes_and_host_hooks" {
+    let t = page(r#"<!doctype html><x-card id="host"><span id="light-only" class="target">light</span></x-card>"#)?
+    let host = by_id(t, "host")?
+    let light = by_id(t, "light-only")?
+    let root = t.attach_shadow_root(host, .Open)?
+    let shadow = new_element(mut t, "span", [("id", "shadow-only"), ("class", "target")])
+    t.append_child(root, shadow)
+
+    // Document- and host-rooted selectors walk only the light tree. The id assertion exercises the
+    // O(1) id-index fast path as well as its scoped fallback; neither path may expose a shadow
+    // descendant.
+    assert query_selector_all(t, ".target")? == [light]
+    assert query_selector(t, "#shadow-only")? is .None
+    assert query_selector_all_from(t, host, ".target")? == [light]
+
+    // A query rooted at the ShadowRoot remains useful to the shadow DOM API and sees only that
+    // local tree scope.
+    assert query_selector_all_from(t, root, ".target")? == [shadow]
+    assert query_selector_from(t, root, "#shadow-only")? == .Some(shadow)
+
+    assert parent_node_is_shadow_root(t, shadow)
+    assert containing_shadow_host(t, shadow) == .Some(host)
+    assert !is_root(t, shadow)
+    assert !matches_selector(t, shadow, ":root")?
+
+    // Each nested shadow scope reports its nearest host. Walking the same hook again from that
+    // inner host reaches the outer host.
+    let inner_host = new_element(mut t, "x-inner", [])
+    t.append_child(root, inner_host)
+    let inner_root = t.attach_shadow_root(inner_host, .Closed)?
+    let inner_child = new_element(mut t, "b", [])
+    t.append_child(inner_root, inner_child)
+    assert containing_shadow_host(t, inner_child) == .Some(inner_host)
+    assert containing_shadow_host(t, inner_host) == .Some(host)
+}
+
+test "host_selectors_require_and_respect_explicit_shadow_scope" {
+    let t = page(r#"<!doctype html><x-card id="host" class="active"></x-card><x-card id="other"></x-card>"#)?
+    let host = by_id(t, "host")?
+    let other = by_id(t, "other")?
+    let _ = t.attach_shadow_root(host, .Open)?
+
+    let plain = compiled(t, ":host")?
+    let qualified = compiled(t, ":host(.active)")?
+    let rejected = compiled(t, ":host([hidden])")?
+    assert plain.matches_featureless_host()
+    assert qualified.matches_featureless_host()
+
+    let m = matcher(t)
+    assert m.matches_shadow_host(t, host, plain, host)
+    assert m.matches_shadow_host(t, host, qualified, host)
+    assert !m.matches_shadow_host(t, host, rejected, host)
+    assert !m.matches_shadow_host(t, other, plain, host)
+
+    // Parsing support must not make `:host` observable in document scope.
+    assert !matches_selector(t, host, ":host")?
+    assert query_selector_all(t, ":host")?.is_empty()
+}
+
+test "slotted_selectors_match_only_assigned_elements_in_their_shadow_scope" {
+    let t = page(r#"<!doctype html><x-card id="host"><span id="item" class="item" slot="title"></span><span id="unslotted" class="item" slot="missing"></span></x-card>"#)?
+    let host = by_id(t, "host")?
+    let item = by_id(t, "item")?
+    let unslotted = by_id(t, "unslotted")?
+    let root = t.attach_shadow_root(host, .Open)?
+    let slot = new_element(mut t, "slot", [("name", "title"), ("class", "outlet")])
+    let wrapper = new_element(mut t, "div", [("class", "wrapper")])
+    t.append_child(root, wrapper)
+    t.append_child(wrapper, slot)
+
+    let plain = compiled(t, "::slotted(.item)")?
+    let qualified = compiled(t, "slot.outlet::slotted(.item)")?
+    let descendant = compiled(t, ".wrapper slot.outlet::slotted(.item)")?
+    let rejected = compiled(t, "::slotted(.other)")?
+    assert plain.is_slotted()
+
+    let m = matcher(t)
+    assert m.matches_in_shadow_scope(t, item, plain, host)
+    assert m.matches_in_shadow_scope(t, item, qualified, host)
+    assert m.matches_in_shadow_scope(t, item, descendant, host)
+    assert !m.matches_in_shadow_scope(t, item, rejected, host)
+    assert !m.matches_in_shadow_scope(t, unslotted, plain, host)
+    assert !m.matches_in_shadow_scope(t, item, plain, item)
+
+    // Document matching parses the selector but has no shadow scope.
+    assert !matches_selector(t, item, "::slotted(.item)")?
+}
+
+// From `tree.rs`. `pkg/dom` keeps the half that does not need selectors.
+test "document_id_lookup_never_exposes_a_shadow_descendant" {
+    let t = dom.DomTree.new()
+    let document = t.document()
+    let host = new_element(mut t, "x-card", [])
+    t.append_child(document, host)
+    let root = t.attach_shadow_root(host, .Open)?
+
+    // The shadow element is created first, so it owns the best-effort global id-index entry. Public
+    // document lookup still has to recover the light-tree match rather than leak across the tree
+    // scope.
+    let shadow_match = new_element(mut t, "span", [("id", "shared")])
+    t.append_child(root, shadow_match)
+    let light_match = new_element(mut t, "span", [("id", "shared")])
+    t.append_child(host, light_match)
+
+    assert t.get_element_by_id("shared") == .Some(light_match)
+    assert query_selector_from(t, document, "#shared")? == .Some(light_match)
+    assert query_selector_from(t, root, "#shared")? == .Some(shadow_match)
+}
+
+// From `tests/slot_query_allocations.rs`.
+test "relational_selector_walks_do_not_copy_unrelated_payloads" {
+    let payload = std.text.repeat("x", 64 * 1024)
+    let t = page("<section id=scope data-payload='$payload'><i id=first data-payload='$payload'></i>$payload<b id=target class=item data-payload='$payload'></b><!--ignored--><em id=last data-payload='$payload'></em></section>")?
+    let scope = by_id(t, "scope")?
+    let target = by_id(t, "target")?
+    let last = by_id(t, "last")?
+    let cases = [
+        ("section > .item", target), ("i + .item", target), (".item + em", last), ("section:has(> .item)", scope),
+        (".item:first-of-type", target), (".item:has(+ em)", target), ("section:not(:empty)", scope),
+    ]
+    for case in cases {
+        let before = std.perf.heap_bytes()
+        let matched = query_selector_all(t, case.0)?
+        let bytes = std.perf.heap_bytes() - before
+        std.test.assert_eq(case.0, matched, [case.1])
+        // Parsing/traversal may allocate, but not a 64KiB unrelated node payload.
+        std.test.assert_eq("${case.0} allocated $bytes bytes", bytes < 16 * 1024, true)
+    }
+}

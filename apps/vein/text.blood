@@ -1,0 +1,98 @@
+/// The text of a page as a reader sees it.
+namespace vein
+
+priv struct Text {
+    out: str = ""
+    /// Line breaks and a space that count only when more text follows.
+    breaks: u64 = 0
+    space: bool = false
+    /// How many `<pre>` elements are open. White space counts there.
+    pre: u64 = 0
+}
+
+/// The text below `root`: one line a block, white space as a browser collapses it, and nothing from
+/// scripts, styles and hidden elements. Style sheets are not read, so what only they hide is still here.
+pub fn visible_text(t: dom.DomTree, root: dom.NodeId) -> str {
+    let text = Text {}
+    // Each node comes up twice: before its children, and after them. A page can nest deeper than a call
+    // stack goes, so the stack is a list.
+    let todo: Vec<(dom.NodeId, bool)> = [(root, false)]
+    while todo.len() > 0 {
+        let .Ok((id, is_done)) = try todo.pop() else { break }
+        let .Some(node) = t.node(id) else { continue }
+        if node.data is .Text(s) {
+            text.push(s)
+            continue
+        }
+        let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
+        if !is_done && (is_unseen(name) || node.get_attribute("hidden") is .Some(_)) { continue }
+        text.break_lines(breaks_around(name))
+        if name == "pre" { text.pre = if is_done { text.pre - 1 } else { text.pre + 1 } }
+        if is_done {
+            // Cells of one row stay on one line.
+            if name == "td" || name == "th" { text.space = true }
+            continue
+        }
+        if name == "br" { text.out.push("\n"); text.space = false }
+        todo.push((id, true))
+        let child = node.last_child
+        while child is .Some(c) {
+            todo.push((c, false))
+            child = match t.node(c) { .Some(n) => n.prev_sibling, .None => .None }
+        }
+    }
+    text.out
+}
+
+priv fn Text.break_lines(mut t: Text, count: u64) { t.breaks = std.num.max(t.breaks, count) }
+
+priv fn Text.push(mut t: Text, s: str) {
+    if t.pre > 0 {
+        if s.is_empty() { return }
+        t.settle()
+        t.out.push(s)
+        return
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let start = at
+        while at < s.len() && !std.text.is_ascii_space(s.byte(at)) { at += 1 }
+        if at > start {
+            t.settle()
+            t.out.push(s[start..at])
+        }
+        if at < s.len() { t.space = true }
+        at += 1
+    }
+}
+
+/// Writes the breaks or the space that were waiting for more text.
+priv fn Text.settle(mut t: Text) {
+    if !t.out.is_empty() {
+        if t.breaks > 0 {
+            for _ in 0..t.breaks { t.out.push("\n") }
+        } else if t.space && !t.out.ends_with("\n") {
+            t.out.push(" ")
+        }
+    }
+    t.breaks = 0
+    t.space = false
+}
+
+priv fn is_unseen(name: str) -> bool {
+    match name {
+        "head" | "script" | "style" | "noscript" | "template" | "svg" | "iframe" | "object" | "video" | "audio" | "canvas" => true
+        _ => false
+    }
+}
+
+/// How many line breaks set an element apart from the text around it.
+priv fn breaks_around(name: str) -> u64 {
+    match name {
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "pre" | "blockquote" | "table" | "figure" => 2
+        "address" | "article" | "aside" | "body" | "caption" | "dd" | "details" | "dialog" | "div" | "dt" | "fieldset"
+            | "figcaption" | "footer" | "form" | "header" | "hr" | "html" | "legend" | "li" | "main" | "menu" | "nav"
+            | "option" | "search" | "section" | "summary" | "tr" => 1
+        _ => 0
+    }
+}

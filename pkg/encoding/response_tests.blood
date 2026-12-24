@@ -1,0 +1,265 @@
+/// Tests of decoding whole responses, and of finding their encoding.
+namespace encoding
+
+/// The name of the encoding that a page is found to have.
+priv fn detected(bytes: [u8], content_type: Option<str>) -> str { detect_encoding(bytes, content_type).0.name() }
+
+priv fn source(bytes: [u8], content_type: Option<str>) -> str { detect_encoding(bytes, content_type).1 }
+
+priv fn devtools_html(bytes: [u8]) -> str { decode_devtools_response_body(bytes, .Some("text/html")) ?? "no text" }
+
+priv fn check_devtools(bytes: [u8], content_type: Option<str>, expected: Option<str>) {
+    assert decode_devtools_response_body(bytes, content_type) == expected
+}
+
+test "devtools_response_text_matches_chromium_mime_and_charset_boundaries" {
+    check_devtools([], .None, .Some(""))
+    check_devtools([], .Some("application/octet-stream"), .Some(""))
+    check_devtools([0x81, 0x8d], .None, .None)
+    check_devtools(b"ABC", .None, .None)
+    check_devtools(b"ABC", .Some("application/octet-stream"), .None)
+    check_devtools([0xff], .Some("application/json"), .None)
+    check_devtools([0xff], .Some("text/plain"), .Some("ÿ"))
+    check_devtools([0xff], .Some("text/css"), .Some("ÿ"))
+    check_devtools([0xff], .Some("text/plain; charset=not-real"), .Some("ÿ"))
+    check_devtools([0xff], .Some("application/json; charset=not-real"), .Some("ÿ"))
+    check_devtools("\"€\"", .Some("application/json; charset=\"\""), .Some("\"€\""))
+    check_devtools("\"€\"", .Some("application/json; charset=\""), .Some("\"€\""))
+    check_devtools([0x80], .Some("application/json; charset=windows-1252"), .Some("€"))
+    check_devtools([0x80], .Some("application/octet-stream; charset=windows-1252"), .Some("€"))
+    check_devtools([0xff], .Some("application/octet-stream; charset=not-real"), .Some("ÿ"))
+    let chinese = b"\xd6\xd0\xce\xc4"
+    check_devtools(chinese, .Some("text/plain; charset=gbk"), .Some("中文"))
+    check_devtools(chinese, .Some("text/plain; charset=\"GBK\""), .Some("中文"))
+    check_devtools(chinese, .Some("text/plain; charset='GBK'"), .Some("ÖÐÎÄ"))
+    check_devtools(chinese, .Some("text/plain; CHARSET = \"GBK\""), .Some("ÖÐÎÄ"))
+    check_devtools(chinese, .Some("text/plain; charset= GBK"), .Some("中文"))
+    check_devtools(b"<svg/>", .Some("image/svg+xml"), .Some("<svg/>"))
+    check_devtools(b"<x/>", .Some("foo/bar+xml"), .Some("<x/>"))
+    check_devtools(b"<html/>", .Some("application/xhtml+xml"), .Some("<html/>"))
+    check_devtools(b"<x/>", .Some("text/xsl"), .None)
+    check_devtools([0xff], .Some("application/x-javascript"), .None)
+    check_devtools(b"\xef\xbb\xbfA", .Some("text/plain; charset=windows-1252"), .Some("A"))
+    check_devtools(b"\xff\xfeA\x00", .Some("text/plain"), .Some("A"))
+    check_devtools(b"\xff\xfeA\x00", .Some("text/plain; charset=utf-8"), .Some("A"))
+    check_devtools(b"\xef\xbb\xbfA", .Some("text/html; charset=windows-1252"), .Some("A"))
+    check_devtools(b"\xef\xbb\xbfA", .Some("application/octet-stream; charset=not-real"), .Some("A"))
+    check_devtools(b"\xef\xbb\xbfA", .Some("application/octet-stream"), .None)
+    check_devtools(b"\xef\xbb\xbfA", .Some("text/xsl"), .None)
+    check_devtools(b"\xef\xbb\xbfA", .None, .None)
+    // A malformed code unit remains byte-exact through base64/streams.
+    check_devtools(b"\xff\xfeA", .Some("text/plain; charset=utf-8"), .None)
+}
+
+test "text_decoder_bom_does_not_override_the_selected_encoding" {
+    assert decode_with_label("utf-8", b"\xff\xfeA\x00", false, false) == .Some("\u{fffd}\u{fffd}A\0")
+    assert decode_with_label("utf-8", b"\xff\xfeA\x00", true, false) is .None
+    assert decode_with_label("windows-1252", b"\xef\xbb\xbfA", false, false) == .Some("\u{ef}\u{bb}\u{bf}A")
+    for fatal in [false, true] {
+        assert decode_with_label("utf-8", b"\xef\xbb\xbfA", fatal, false) == .Some("A")
+        assert decode_with_label("utf-8", b"\xef\xbb\xbfA", fatal, true) == .Some("\u{feff}A")
+        assert decode_with_label("utf-16le", b"\xff\xfeA\x00", fatal, false) == .Some("A")
+        assert decode_with_label("utf-16le", b"\xff\xfeA\x00", fatal, true) == .Some("\u{feff}A")
+        assert decode_with_label("utf-16le", b"\xfe\xff\x00A", fatal, false) == .Some("\u{fffe}\u{4100}")
+    }
+}
+
+/// One byte can become three, so a buffer sized for the input would cut such text off.
+test "decode_with_label_does_not_truncate_expanding_input" {
+    let euros: [u8; 12] = [0x80; 12]
+    let expected = std.text.repeat("€", 12)
+    assert decode_with_label("windows-1252", euros, false, false) == .Some(expected.clone())
+    assert decode_with_label("windows-1252", euros, true, false) == .Some(expected)
+    assert decode_with_label("windows-1252", b"\xe9\xe9\xe9\xe9", true, false) == .Some("éééé")
+    // Malformed input is still rejected in fatal mode and replaced otherwise.
+    assert decode_with_label("utf-8", b"a\xff", true, false) is .None
+    assert decode_with_label("utf-8", b"a\xff", false, false) == .Some("a\u{fffd}")
+}
+
+test "content_type_charset_wins" {
+    let page = "<html><head><meta charset=\"utf-8\"></head><body></body></html>"
+    let (encoding, source) = detect_encoding(page, .Some("text/html; charset=gbk"))
+    assert encoding.name() == "GBK"
+    assert source == "content-type"
+}
+
+test "content_type_quoted_charset_is_parsed" {
+    assert detected([], .Some("text/html; charset=\"Shift_JIS\"")) == "Shift_JIS"
+}
+
+test "meta_charset_used_when_header_missing" {
+    let page = "<!doctype html><html><head><meta charset=\"big5\"></head></html>"
+    let (encoding, source) = detect_encoding(page, .None)
+    assert encoding.name() == "Big5"
+    assert source == "meta-charset"
+}
+
+test "meta_http_equiv_charset_is_recognized" {
+    let page = "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=EUC-KR\"></head></html>"
+    assert detected(page, .None) == "EUC-KR"
+}
+
+test "unrelated_meta_attributes_do_not_declare_a_charset" {
+    let pages: [str; 3] = [
+        "<meta name=\"description\" content=\"charset=gbk\">",
+        "<meta data-charset=\"gbk\">",
+        "<metadata charset=\"gbk\">",
+    ]
+    for page in pages {
+        assert detected(page, .None) == "UTF-8"
+        assert source(page, .None) == "default-utf8"
+    }
+}
+
+test "meta_sniff_ignores_comments_and_attribute_values" {
+    let fakes: [str; 5] = [
+        "<!-- <meta charset=windows-1252> -->",
+        "<!-- <meta charset=windows-1252>",
+        "<div data-code=\"<meta charset=windows-1252>\"></div>",
+        "<div title=\"x> <meta charset=windows-1252>\"></div>",
+        "<meta name=description content=\"x> <meta charset=windows-1252>\">",
+    ]
+    let reals: [str; 2] = ["", "<meta charset=utf-8>"]
+    for fake in fakes {
+        for real in reals {
+            let html = "<!doctype html>$fake$real<p>café €</p>"
+            assert detected(html, .None) == "UTF-8"
+            assert decode_response(html, .None) == html
+            assert decode_devtools_response_body(html, .Some("text/html")) == .Some(html.clone())
+        }
+    }
+}
+
+test "meta_sniff_skips_raw_text_until_a_matching_end_tag" {
+    let tags: [str; 8] = ["script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes"]
+    for tag in tags {
+        let upper = std.text.ascii_upper_str(tag)
+        let html = "<$tag><meta charset=windows-1252></$upper><p>café €</p>"
+        assert detected(html, .None) == "UTF-8"
+        assert decode_devtools_response_body(html, .Some("text/html")) == .Some(html.clone())
+        let legacy = std.bytes.Bytes.new()
+        legacy.push_str("<$tag><meta charset=utf-8></$upper><meta charset=windows-1252><p>")
+        legacy.push_bytes(b"caf\xe9 \x80</p>")
+        assert detected(legacy, .None) == "windows-1252"
+        assert devtools_html(legacy).ends_with("café €</p>")
+    }
+    let html = b"<script></scriptx><meta charset=windows-1252></ScRiPt><meta charset=gbk>\xd6\xd0\xce\xc4"
+    assert detected(html, .None) == "GBK"
+    assert devtools_html(html).ends_with("中文")
+}
+
+test "meta_sniff_preserves_noscript_and_plaintext_boundaries" {
+    assert detected("<noscript><meta charset=windows-1252></noscript>", .None) == "windows-1252"
+    let plaintext = "<plaintext><meta charset=windows-1252></plaintext><meta charset=windows-1252>café €"
+    assert detected(plaintext, .None) == "UTF-8"
+    assert decode_devtools_response_body(plaintext, .Some("text/html")) == .Some(plaintext.clone())
+    let raws: [str; 2] = ["<script><meta charset=windows-1252>", "<style><meta charset=windows-1252>"]
+    for raw in raws { assert detected(raw, .None) == "UTF-8" }
+}
+
+/// `count` spaces and then `text`.
+priv fn padded(count: u64, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.resize(count, ' ')
+    out.push_str(text)
+    out
+}
+
+test "meta_sniff_keeps_the_input_byte_bound_and_header_precedence" {
+    let tag = "<meta charset=gbk>"
+    assert detected(padded(1024 - tag.len(), tag), .None) == "GBK"
+    assert detected(padded(1024, tag), .None) == "UTF-8"
+    assert detected("<div title=unquoted'quote><meta charset=gbk>", .None) == "GBK"
+    let page = "<!-- <meta charset=windows-1252> --><meta charset=utf-8>"
+    assert detected(page, .Some("text/html; charset=gbk")) == "GBK"
+}
+
+test "meta_sniff_declarations_end_at_the_first_gt" {
+    let prefixes: [str; 4] = [
+        "<!bogus attr=\"", "<?bogus attr=\"", "<!DOCTYPE html PUBLIC \"", "<!DOCTYPE html SYSTEM \"",
+    ]
+    for prefix in prefixes {
+        let html = "$prefix> <meta charset=windows-1252>\">café €"
+        assert detected(html, .None) == "windows-1252"
+        assert devtools_html(html).ends_with("cafÃ© â‚¬")
+    }
+}
+
+test "meta_sniff_distinguishes_response_eof_from_prefix_exhaustion" {
+    let incomplete = "<!doctype html><meta charset=windows-1252 café €"
+    assert detected(incomplete, .None) == "UTF-8"
+    assert decode_devtools_response_body(incomplete, .Some("text/html")) == .Some(incomplete.clone())
+    let tag = "<meta charset=windows-1252"
+    let cutoff = padded(1024 - tag.len(), "$tag>café €")
+    assert cutoff.byte(1024) == '>'
+    assert detected(cutoff, .None) == "windows-1252"
+    assert devtools_html(cutoff).ends_with("cafÃ© â‚¬")
+}
+
+test "no_charset_anywhere_falls_back_to_utf8" {
+    let page = "<html><body>hello</body></html>"
+    assert detected(page, .None) == "UTF-8"
+    assert source(page, .None) == "default-utf8"
+}
+
+test "decode_response_gbk_bytes_roundtrip" {
+    // "你好" (ni hao) encoded as GBK = C4 E3 BA C3
+    assert decode_response(b"\xc4\xe3\xba\xc3", .Some("text/html; charset=gbk")) == "你好"
+}
+
+test "decode_non_html_skips_meta_sniff" {
+    // A script that happens to contain a string `<meta charset="gbk">` is not GBK: only the header
+    // counts for it.
+    let script = "var x = '<meta charset=\"gbk\">'; // not the real charset"
+    assert decode_non_html(script, .Some("application/javascript")).contains("<meta charset=")
+}
+
+test "url_encode_query_eucjp_high_bytes" {
+    // U+8108 (脈) is EUC-JP CC AE; both bytes are above 0x7E so both encode.
+    assert url_encode_query("\u{8108}", "euc-jp", true) == .Some("%CC%AE")
+}
+
+test "url_encode_query_unmappable_becomes_ncr" {
+    // A code point not in shift_jis becomes the percent-encoded &#NNN;.
+    // U+3402 is a CJK ext-A han char not in shift_jis.
+    assert url_encode_query("\u{3402}", "shift_jis", true) == .Some("%26%2313314%3B")
+}
+
+test "url_encode_query_big5_low_trail_byte_is_escaped" {
+    // U+4E00 (一) is Big5 A4 40; the 0x40 trail byte is ASCII '@' but must
+    // still be percent-encoded because it serializes a non-ASCII char.
+    assert url_encode_query("\u{4e00}", "big5", true) == .Some("%A4%40")
+}
+
+test "url_encode_query_keeps_ascii_structure" {
+    // ASCII delimiters in a real query stay literal (standard query set):
+    // only the non-ASCII value is re-encoded to the target charset.
+    assert url_encode_query("a=\u{8108}&b=c", "euc-jp", true) == .Some("a=%CC%AE&b=c")
+}
+
+test "meta_sniff_only_scans_first_1kb" {
+    // Beyond 1KB: ignored, fall back to UTF-8.
+    assert detected(padded(2048, "<meta charset=\"gbk\">"), .None) == "UTF-8"
+}
+
+test "a_meta_tag_cannot_declare_utf16_or_x_user_defined" {
+    for label in ["utf-16", "UTF-16LE", "utf-16be", "unicode", "ucs-2"] {
+        assert detected("<meta charset=$label>", .None) == "UTF-8"
+        assert detected("<meta http-equiv=content-type content='text/html; charset=$label'>", .None) == "UTF-8"
+    }
+    assert detected("<meta charset=x-user-defined>", .None) == "windows-1252"
+    assert decode_response("<meta charset=x-user-defined>\u{e9}", .None).ends_with("Ã©")
+    assert decode_devtools_response_body("<meta charset=utf-16>é", .Some("text/html")) == .Some("<meta charset=utf-16>é")
+    // A header can declare both, and other encodings in a `<meta>` stay as they are.
+    assert detected("x", .Some("text/html; charset=utf-16")) == "UTF-16LE"
+    assert detected("x", .Some("text/html; charset=x-user-defined")) == "x-user-defined"
+    assert detected("<meta charset=gbk>", .None) == "GBK"
+    assert detected("<meta charset=utf-16>", .Some("text/html; charset=gbk")) == "GBK"
+}
+
+test "a_byte_order_mark_names_the_encoding" {
+    assert detected(b"\xef\xbb\xbfa", .Some("text/html; charset=gbk")) == "UTF-8"
+    assert detected(b"\xff\xfea\x00", .None) == "UTF-16LE"
+    assert detected(b"\xfe\xff\x00a", .Some("text/html; charset=utf-8")) == "UTF-16BE"
+    assert detected(b"\xef\xbba", .Some("text/html; charset=gbk")) == "GBK"
+}

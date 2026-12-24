@@ -1,0 +1,139 @@
+/// Author CSS the host fetched, and CSSOM edits, kept outside the DOM a page can see.
+///
+/// A linked stylesheet can take part in rendering even when its response is not origin-clean.
+/// Keeping its text here stops ordinary DOM calls from exposing it.
+namespace dom
+
+pub struct ExternalStylesheet {
+    pub sources: Vec<str> = []
+    pub origin_clean: bool = false
+    /// CSSOM edits belong to the rules. They never change the owner's text in the DOM.
+    pub cssom_rules: Option<Vec<str>> = .None
+}
+
+/// Whether the CSS might declare a font, judged by the text `@font-face` in any case.
+pub fn ExternalStylesheet.may_have_font_face(css: str) -> bool { has_font_face(css) }
+
+priv fn has_font_face(bytes: [u8]) -> bool {
+    let name: str = "@font-face"
+    if bytes.len() < name.len() { return false }
+    for at in 0..=bytes.len() - name.len() {
+        if bytes[at] == '@' && std.bytes.eq_ignore_ascii_case(bytes, at, at + name.len(), name) { return true }
+    }
+    false
+}
+
+priv fn bump_sheets(mut t: DomTree) { t.sheet_generation = t.sheet_generation.wrapping_add(1) }
+
+pub fn DomTree.external_stylesheet_generation(t: DomTree) -> u64 { t.sheet_generation }
+
+/// Replaces everything stored for `owner`. Returns `false` when `owner` is not a node.
+pub fn DomTree.replace_external_stylesheet(mut t: DomTree, owner: NodeId, source: str, origin_clean: bool) -> bool {
+    touch(mut t)
+    if !t.contains(owner) { return false }
+    if ExternalStylesheet.may_have_font_face(source) { let _ = t.font_owners.insert(owner) } else { let _ = t.font_owners.remove(owner) }
+    t.sheets.insert(owner, ExternalStylesheet { sources: [source.clone()], origin_clean })
+    bump_sheets(mut t)
+    true
+}
+
+/// Adds one more source to `owner`. The sheet stays origin-clean only while every source is.
+pub fn DomTree.append_external_stylesheet(mut t: DomTree, owner: NodeId, source: str, origin_clean: bool) -> bool {
+    touch(mut t)
+    if !t.contains(owner) { return false }
+    if ExternalStylesheet.may_have_font_face(source) { let _ = t.font_owners.insert(owner) }
+    let at = t.sheets.ensure(owner, ExternalStylesheet { origin_clean: true })
+    t.sheets.with_value_mut(at) { mut sheet =>
+        sheet.sources.push(source.clone())
+        sheet.origin_clean = sheet.origin_clean && origin_clean
+    }
+    bump_sheets(mut t)
+    true
+}
+
+pub fn DomTree.remove_external_stylesheet(mut t: DomTree, owner: NodeId) -> bool {
+    touch(mut t)
+    if t.sheets.remove(owner) is .None { return false }
+    let _ = t.font_owners.remove(owner)
+    bump_sheets(mut t)
+    true
+}
+
+pub fn DomTree.has_cssom_stylesheet(t: DomTree, owner: NodeId) -> bool {
+    match t.sheets.get_view(owner) { .Some(sheet) => sheet.cssom_rules is .Some(_), .None => false }
+}
+
+/// Replaces `delete_count` rules at `index` with `rules`, or every rule when `reset`. Returns `false`
+/// when `owner` is not a `<style>` element or the range is out of bounds.
+///
+/// Only inline owners get here. A cross-origin `@import` stays in `sources` and does not make the
+/// owner's own rules opaque.
+pub fn DomTree.update_cssom_stylesheet(mut t: DomTree, owner: NodeId, index: u64, delete_count: u64, rules: Vec<str>, reset: bool) -> bool {
+    touch(mut t)
+    let is_style = match t.node(owner) {
+        .Some(n) => match n.as_element() { .Some(name) => name.local == "style", .None => false }
+        .None => false
+    }
+    if !is_style { return false }
+    let at = t.sheets.ensure(owner, ExternalStylesheet { origin_clean: true })
+    let ok = true
+    t.sheets.with_value_mut(at) { mut sheet => ok = splice_rules(mut sheet, index, delete_count, rules, reset) }
+    ok
+}
+
+/// Edits the rule list where it lies. `insertRule` in a loop must not copy every rule each time.
+priv fn splice_rules(mut sheet: ExternalStylesheet, index: u64, delete_count: u64, rules: Vec<str>, reset: bool) -> bool {
+    if reset {
+        sheet.cssom_rules = .Some(rules.clone())
+        return true
+    }
+    let .Some(existing) = std.Option.take(mut sheet.cssom_rules) else { return false }
+    let list = existing
+    let in_range = index <= list.len() && delete_count <= list.len() - index
+    if in_range {
+        for _ in 0..delete_count { let _ = list.try_remove(index) }
+        for i in 0..rules.len() { let _ = try list.insert(index + i, rules[i].clone()) }
+    }
+    sheet.cssom_rules = .Some(move list)
+    in_range
+}
+
+pub fn DomTree.clear_cssom_stylesheet(mut t: DomTree, owner: NodeId) -> bool {
+    touch(mut t)
+    clear_cssom(mut t, owner)
+}
+
+priv fn clear_cssom(mut t: DomTree, owner: NodeId) -> bool {
+    if t.sheets.is_empty() || !t.has_cssom_stylesheet(owner) { return false }
+    let empty = false
+    let _ = t.sheets.modify(owner) { mut sheet =>
+        sheet.cssom_rules = .None
+        empty = sheet.sources.is_empty()
+    }
+    if empty { let _ = t.sheets.remove(owner) }
+    bump_sheets(mut t)
+    true
+}
+
+/// Drops the CSSOM edits of `id` and of every node above it, because their source text changed.
+priv fn invalidate_cssom_source(mut t: DomTree, id: NodeId) {
+    if t.sheets.is_empty() { return }
+    let current: Option<NodeId> = .Some(id)
+    for _ in 0..t.nodes.len() {
+        let .Some(n) = current else { return }
+        let _ = clear_cssom(mut t, n)
+        current = parent_of(t, n)
+    }
+}
+
+pub fn DomTree.external_stylesheet(t: DomTree, owner: NodeId) -> Option<view ExternalStylesheet> { t.sheets.get_view(owner) }
+
+/// The sheet to scan for fonts, and whether its `sources` count. Most linked sheets declare no font,
+/// so a layout skips their text. CSSOM rules always count, and can sit beside imported sources.
+pub fn DomTree.external_font_stylesheet(t: DomTree, owner: NodeId) -> Option<(view ExternalStylesheet, bool)> {
+    let .Some(sheet) = t.sheets.get_view(owner) else { return .None }
+    let with_sources = t.font_owners.contains(owner)
+    if with_sources || sheet.cssom_rules is .Some(_) { .Some((sheet, with_sources)) } else { .None }
+}
+
+pub fn DomTree.external_stylesheets(t: DomTree) -> view Map<NodeId, ExternalStylesheet> { t.sheets }

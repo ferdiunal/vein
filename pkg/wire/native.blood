@@ -1,0 +1,27 @@
+/// The C functions in `shim.c` (TLS) and `lookup.c` (names and events).
+namespace wire
+
+pub shareable extern service Native {
+    priv fn tls_context_new() -> u64 = "vwire_tls_context_new";
+    priv fn tls_context_free(context: u64) = "vwire_tls_context_free";
+    priv fn tls_context_trust(context: u64, data: [u8]) -> i32 = "vwire_tls_context_trust";
+    priv fn tls_new(context: u64, host: [u8], is_address: bool, alpn: [u8]) -> u64 = "vwire_tls_new";
+    priv fn tls_free(session: u64) = "vwire_tls_free";
+    priv fn tls_handshake(session: u64) -> i32 = "vwire_tls_handshake";
+    priv fn tls_feed(session: u64, data: [u8]) -> bool = "vwire_tls_feed";
+    priv fn tls_drain(session: u64, mut out: [u8]) -> u64 = "vwire_tls_drain";
+    priv fn tls_read(session: u64, mut out: [u8]) -> i64 = "vwire_tls_read";
+    priv fn tls_write(session: u64, data: [u8]) -> bool = "vwire_tls_write";
+    priv fn tls_close(session: u64) = "vwire_tls_close";
+    priv fn tls_error(session: u64, mut out: [u8]) -> u64 = "vwire_tls_error";
+    priv fn event_new() -> i32 = "vwire_event_new";
+    priv fn event_raise(event: i32) = "vwire_event_raise";
+    priv fn lookup_start(host: [u8]) -> u64 = "vwire_lookup_start";
+    priv fn lookup_event(lookup: u64) -> i32 = "vwire_lookup_event";
+    priv fn lookup_addresses(lookup: u64, mut out: [u8]) -> i32 = "vwire_lookup_addresses";
+    priv fn lookup_error(lookup: u64, mut out: [u8]) -> u64 = "vwire_lookup_error";
+    priv fn lookup_end(lookup: u64) = "vwire_lookup_end";
+}
+
+/// Everything a request runs on, except the [[Resolver]].
+pub bundle Services = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc, Native }

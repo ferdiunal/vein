@@ -1,0 +1,90 @@
+/// The operating systems the stealth identity can claim to be.
+namespace net
+
+/// The OS family the stealth identity claims. Windows is the default, because `--stealth` has always
+/// used it. [[StealthPlatform.host]] is the system this program really runs on.
+@derive(Copy, Default, Eq, Show)
+pub enum StealthPlatform {
+    @std.Default(default)
+    Windows
+    MacOs
+    Linux
+    Android
+}
+
+/// A platform name that [[StealthPlatform.parse]] does not know.
+@derive(Eq)
+pub struct UnknownPlatform { pub name: str }
+
+impl std.Show for UnknownPlatform {
+    fn show(x: UnknownPlatform, mut s: str) {
+        s.push("unknown platform ${quote_debug(x.name)}; expected windows, macos, linux, android, or host")
+    }
+}
+
+/// The OS family this program was built for. Blood has no Android target, so never that one.
+pub fn StealthPlatform.host() -> StealthPlatform {
+    match std.os.target() { .MacOs => .MacOs, .Windows => .Windows, .Linux | .Wasm => .Linux }
+}
+
+/// The platform a `User-Agent` names, or Linux.
+pub fn StealthPlatform.from_user_agent(agent: str) -> StealthPlatform {
+    if agent.contains("Windows NT") { return .Windows }
+    if agent.contains("Macintosh") { return .MacOs }
+    if agent.contains("Android") { return .Android }
+    .Linux
+}
+
+/// Reads a name from the command line or the environment. `host` means [[StealthPlatform.host]].
+pub fn StealthPlatform.parse(text: str) -> StealthPlatform fails { UnknownPlatform } {
+    let name = std.text.ascii_lower_str(trim_space(text).to_owned())
+    if name == "host" { return StealthPlatform.host() }
+    for platform in [StealthPlatform.Windows, .MacOs, .Linux, .Android] {
+        if platform.name() == name { return platform }
+    }
+    fail UnknownPlatform { name }
+}
+
+/// Whether `agent` is a phone. The `User-Agent` of an Android tablet has no `Mobile`.
+pub fn StealthPlatform.is_phone(p: StealthPlatform, agent: str) -> bool {
+    p is .Android && agent.split_whitespace().contains("Mobile")
+}
+
+/// The name for the command line and the environment.
+pub fn StealthPlatform.name(p: StealthPlatform) -> str {
+    match p { .Windows => "windows", .MacOs => "macos", .Linux => "linux", .Android => "android" }
+}
+
+/// The `User-Agent` header of the identity. It says Chrome 145 to match the TLS profile the client
+/// imitates, so change both together.
+pub fn StealthPlatform.user_agent(p: StealthPlatform) -> str {
+    match p {
+        .Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+        .MacOs => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+        .Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+        .Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36"
+    }
+}
+
+/// `navigator.platform` of the identity.
+pub fn StealthPlatform.navigator_platform(p: StealthPlatform) -> str {
+    match p {
+        .Windows => "Win32"
+        .MacOs => "MacIntel"
+        .Linux => "Linux x86_64"
+        // Chromium's shortened platform ends in the digit 1.
+        .Android => "Linux armv81"
+    }
+}
+
+/// `sec-ch-ua-platform` of the identity, without the quotes that go on the wire.
+pub fn StealthPlatform.ua_platform(p: StealthPlatform) -> str {
+    match p { .Windows => "Windows", .MacOs => "macOS", .Linux => "Linux", .Android => "Android" }
+}
+
+/// `platformVersion` of `navigator.userAgentData.getHighEntropyValues`. For Linux, Chrome reports the
+/// kernel version. No header carries this, because Chrome sends it only to a site that asked with
+/// `Accept-CH`, and the client does not follow that header.
+pub fn StealthPlatform.ua_platform_version(p: StealthPlatform) -> str {
+    match p { .Windows => "15.0.0", .MacOs => "14.5.0", .Linux => "6.8.0", .Android => "15.0.0" }
+}

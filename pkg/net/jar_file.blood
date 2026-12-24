@@ -1,0 +1,105 @@
+/// Keeping a [[CookieJar]] in a JSON file.
+namespace net
+
+/// How many names for the temporary file to try.
+priv const MAX_STAGED_NAMES: u64 = 1000
+/// How deep the JSON may nest. `std` allows one level more.
+priv const MAX_JSON_DEPTH: u64 = 127
+
+@derive(std.Json)
+priv struct SavedCookie {
+    @std.Json(flatten: true)
+    cookie: CookieInfo
+    /// Absent in older files and in those of other programs, where `domain` always covers the
+    /// subdomains too.
+    @std.Json(rename: "hostOnly", omit_empty: true)
+    host_only: Option<bool> = .None
+}
+
+/// Writes every cookie that has not expired to `path`, which changes in one step or not at all.
+///
+/// The values are live session tokens, so only the owner can read the file, whatever its mode was,
+/// and enter any directory made on the way.
+pub fn CookieJar.save_to_file(jar: CookieJar, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let json = std.json.encode_pretty(live_cookies(jar))
+    make_private_dirs(std.path.parent(path) ?? "")?
+    let staged = write_staged(std.path.parent(path) ?? "", json)?
+    errdefer remove_quiet(staged)
+    std.sys.Fs.rename(staged, path)?
+}
+
+/// Writes `text` to a new file in `dir` and returns its path. The name does not repeat the final one,
+/// which may already have the longest length a file system allows.
+priv fn write_staged(dir: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (_, nonce) = std.sys.Fs.temp_seed(dir)
+    let attempt: u64 = 0
+    loop {
+        let suffix = std.text.fmt_hex_u64(nonce.wrapping_add(attempt) & 0xff_ffff, 6)
+        let path = std.path.join(dir, ".tmp$suffix")
+        let written = try write_private(path, text)
+        let .Err(e) = written else { return path }
+        attempt += 1
+        // Another save, or one that was cut short, has this name.
+        if !(e.kind is .Exists) || attempt == MAX_STAGED_NAMES { fail e.clone() }
+    }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    errdefer remove_quiet(path)
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Makes `dir` and every missing directory above it. One that exists keeps its mode.
+priv fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() || std.sys.Fs.exists(dir)? { return }
+    make_private_dirs(std.path.parent(dir) ?? "")?
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    // It exists when another process was faster.
+    if made is .Err(e) && !(e.kind is .Exists) { fail e.clone() }
+}
+
+/// Adds the cookies in the file at `path` to the jar and returns how many the file holds. A missing
+/// file holds none, and so does a link to one. A file with an error anywhere adds no cookie.
+pub fn CookieJar.load_from_file(mut jar: CookieJar, path: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .None { return 0 }
+    let text = std.sys.Fs.read_text(path)?
+    let json = std.json.Pull.with_surrogates(text, .Reject)
+    check_json(mut json, 1)?
+    let saved = std.json.decode<Vec<SavedCookie>>(text)?
+    let count = saved.len()
+    let now = unix_now()
+    for one in move saved { import_cookie(mut jar, one.cookie, one.host_only ?? false, now) }
+    count
+}
+
+/// Fails on damage that `std` lets through, anywhere in a file: half of a surrogate pair, a number too
+/// large for an `f64`, and one level of nesting too many.
+priv fn check_json(mut json: std.json.Pull, depth: u64) fails { std.json.Bad } {
+    let kind = json.peek_kind()?
+    let at = json.offset()
+    match kind {
+        .Number => {
+            let value: Option<f64> = try std.num.parse_f64_bytes(json.read_raw()?)
+            if (value ?? 0.0).is_infinite() { fail std.json.Bad { at, expected: "a number in the range of f64", found: .Number } }
+            return
+        }
+        .Array | .Object => ()
+        _ => { json.skip_value()?; return }
+    }
+    if depth > MAX_JSON_DEPTH { fail std.json.Bad { at, expected: "at most 127 levels of nesting", found: .Other } }
+    if kind is .Array {
+        json.enter_array()?
+        while json.next_elem_kind()? is .Some(_) { check_json(mut json, depth + 1)? }
+    } else {
+        json.enter_object()?
+        while json.next_field_key()? is .Some(_) { check_json(mut json, depth + 1)? }
+    }
+}

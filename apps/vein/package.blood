@@ -1,0 +1,17 @@
+/// The `vein` command.
+Package {
+    name: "vein"
+    entry: "vein.main"
+    caps: [.Net, .Stdio, .Env, .Clock, .Random, .Fs]
+    // It has no C code of its own, but one of its layers calls the C code of `wire`.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "dom" }
+        Dep { name: "encoding" }
+        Dep { name: "html" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "selectors" }
+        Dep { name: "ssrf", caps: [.Env] }
+        Dep { name: "wire", caps: [.Net, .Clock, .Fs], allow_ffi: true }
+    ]
+}

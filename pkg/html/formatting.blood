@@ -1,0 +1,201 @@
+/// The list of active formatting elements, and the adoption agency algorithm that untangles them.
+namespace html
+
+/// An entry of the list: a formatting element, with what is needed to make another one like it.
+priv struct Formatting {
+    /// A marker stands where a cell, a caption, a template or an object began. Formatting does not
+    /// reach across it.
+    is_marker: bool = false
+    node: dom.NodeId = dom.NodeId.new(0)
+    key: u32 = 0
+    attrs: Vec<dom.Attribute> = []
+}
+
+priv fn push_marker(mut b: Builder) { b.formatting.push(Formatting { is_marker: true }) }
+
+priv fn clear_formatting_to_marker(mut b: Builder) {
+    while b.formatting.try_pop() is .Some(f) {
+        if f.is_marker { return }
+        set_flag(mut b, f.node, IS_FORMATTING, false)
+    }
+}
+
+/// Inserts a formatting element and lists it. At most three equal ones are listed since the last
+/// marker (the "Noah's Ark clause"), so the oldest makes room.
+priv fn insert_formatting_element(mut b: Builder, mut tag: Tag) {
+    let oldest: u64 = 0
+    let equal: u64 = 0
+    let i = b.formatting.len()
+    while i > 0 && !b.formatting[i - 1].is_marker {
+        i -= 1
+        if b.formatting[i].key == tag.key && have_same_attributes(b.formatting[i].attrs, tag.attrs) {
+            oldest = i
+            equal += 1
+        }
+    }
+    if equal >= 3 { remove_formatting(mut b, oldest) }
+    let attrs = tag.attrs.clone()
+    let node = insert_html(mut b, mut tag, true)
+    list_formatting(mut b, b.formatting.len(), Formatting { node, key: tag.key, attrs: move attrs })
+}
+
+/// Whether two tags have the same attributes, in any order. A tag never has two with one name.
+priv fn have_same_attributes(x: Vec<dom.Attribute>, y: Vec<dom.Attribute>) -> bool {
+    if x.len() != y.len() { return false }
+    if x.len() < 32 { return x.all { a => y.contains(a) } }
+    let xs = order_by_name(x)
+    let ys = order_by_name(y)
+    for i in 0..xs.len() { if x[xs[i]] != y[ys[i]] { return false } }
+    true
+}
+
+priv fn order_by_name(attrs: Vec<dom.Attribute>) -> Vec<u64> {
+    let order = [i for i in 0..attrs.len()]
+    order.sort_by { i, j => std.text.cmp(attrs[i].name.local, attrs[j].name.local) }
+    order
+}
+
+priv fn list_formatting(mut b: Builder, at: u64, move entry: Formatting) {
+    set_flag(mut b, entry.node, IS_FORMATTING, true)
+    let i = b.formatting.len()
+    b.formatting.push(move entry)
+    while i > at {
+        b.formatting.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn remove_formatting(mut b: Builder, at: u64) {
+    if b.formatting.try_remove(at) is .Some(f) { set_flag(mut b, f.node, IS_FORMATTING, false) }
+}
+
+priv fn position_formatting(b: Builder, node: dom.NodeId) -> Option<u64> {
+    if !has_flag(b, node, IS_FORMATTING) { return .None }
+    b.formatting.find_index { f => !f.is_marker && f.node == node }
+}
+
+/// Makes another element from an entry's tag. The caller inserts it.
+priv fn copy_formatting(mut b: Builder, at: u64) -> dom.NodeId {
+    let f = b.formatting[at]
+    create_element(mut b.tree, dom.QualName.html(NAMES[f.key]), f.attrs.clone())
+}
+
+/// Lets `node` take the place of an entry's element.
+priv fn replace_formatting(mut b: Builder, at: u64, node: dom.NodeId) {
+    set_flag(mut b, b.formatting[at].node, IS_FORMATTING, false)
+    b.formatting[at].node = node
+    set_flag(mut b, node, IS_FORMATTING, true)
+}
+
+priv fn is_marker_or_open(b: Builder, at: u64) -> bool {
+    b.formatting[at].is_marker || has_flag(b, b.formatting[at].node, IS_OPEN)
+}
+
+/// Opens again the formatting elements that something else closed, as in `<p><b>one<p>two`.
+priv fn reconstruct_formatting(mut b: Builder) {
+    let len = b.formatting.len()
+    if len == 0 || is_marker_or_open(b, len - 1) { return }
+    let first = len - 1
+    while first > 0 && !is_marker_or_open(b, first - 1) { first -= 1 }
+    for i in first..len {
+        let key = b.formatting[i].key
+        let node = copy_formatting(mut b, i)
+        insert_node(mut b, node)
+        push_open(mut b, html_entry(node, key))
+        replace_formatting(mut b, i, node)
+    }
+}
+
+/// The last formatting element with this name after the last marker.
+priv fn last_formatting_named(b: Builder, key: u32) -> Option<u64> {
+    let i = b.formatting.len()
+    while i > 0 && !b.formatting[i - 1].is_marker {
+        i -= 1
+        if b.formatting[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The adoption agency algorithm: closes a formatting element that other elements may overlap, as in
+/// `<b><p></b></p>`. Block content keeps its place, and copies of the formatting go inside it.
+priv fn adoption_agency(mut b: Builder, key: u32) {
+    if current_is(b, key) && !has_flag(b, current(b).node, IS_FORMATTING) {
+        pop_open(mut b)
+        return
+    }
+    for _ in 0..8 {
+        let .Some(listed) = last_formatting_named(b, key) else {
+            close_any(mut b, key)
+            return
+        }
+        let subject = b.formatting[listed].node
+        let .Some(at) = position_open(b, subject, html_slot(key)) else {
+            remove_formatting(mut b, listed)
+            return
+        }
+        if !is_within(b, SCOPE, at.to_u32() + 1) { return }
+        let block_at = at + 1
+        while block_at < b.open.len() && b.open[block_at].sets & SPECIAL == 0 { block_at += 1 }
+        if block_at == b.open.len() {
+            truncate_open(mut b, at)
+            remove_formatting(mut b, listed)
+            return
+        }
+        adopt_block(mut b, at, block_at)
+    }
+}
+
+/// One round of the algorithm: moves the block at `block_at` out of the formatting element at `at`.
+priv fn adopt_block(mut b: Builder, at: u64, block_at: u64) {
+    let subject = b.open[at].node
+    let block = b.open[block_at].node
+    let ancestor = b.open[at - 1]
+    // The copies between the two that stay open, from the innermost out.
+    let copies: Vec<Open> = []
+    let last = block
+    let i = block_at - 1
+    while i > at {
+        let entry = b.open[i]
+        if position_formatting(b, entry.node) is .Some(listed) {
+            if block_at - i > 3 {
+                remove_formatting(mut b, listed)
+            } else {
+                let copy = copy_formatting(mut b, listed)
+                replace_formatting(mut b, listed, copy)
+                move_node(mut b.tree, last, copy)
+                last = copy
+                copies.push(html_entry(copy, entry.slot / 2))
+            }
+        }
+        i -= 1
+    }
+    b.tree.detach(last)
+    let place = place_below(mut b, ancestor)
+    insert_node_at(mut b.tree, place, last)
+
+    // The entry's own copy takes the block's children, and goes inside the block.
+    let .Some(old) = position_formatting(b, subject) else { return }
+    let copy = copy_formatting(mut b, old)
+    move_children(mut b.tree, block, copy)
+    append_node(mut b.tree, block, copy)
+    let entry = html_entry(copy, b.open[at].slot / 2)
+
+    // Its place in the list is after the innermost copy, or its old one when there is none.
+    replace_formatting(mut b, old, copy)
+    if copies.get_view(0) is .Some(innermost) && b.formatting.try_remove(old) is .Some(moved) {
+        let after = position_formatting(b, innermost.node) ?? old
+        list_formatting(mut b, after + 1, move moved)
+    }
+
+    // The stack: the copies, the block, its new copy, and what was above the block.
+    copies.reverse()
+    copies.push(b.open[block_at])
+    copies.push(entry)
+    copies.append_copy(b.open[block_at + 1..].to_vec())
+    replace_open_from(mut b, at, copies)
+}
+
+priv fn move_node(mut t: dom.DomTree, node: dom.NodeId, parent: dom.NodeId) {
+    t.detach(node)
+    append_node(mut t, parent, node)
+}

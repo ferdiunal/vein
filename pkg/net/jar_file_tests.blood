@@ -1,0 +1,324 @@
+/// Tests of saving and loading a jar, and of the file format.
+namespace net
+
+bundle FileWorld = { NewYear2026, std.sys.Random.Fixed, std.sys.SystemFs, std.sys.SystemEnv }
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+priv fn session_jar() -> CookieJar needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let jar = CookieJar.new()?
+    jar.set_cookie("session=abc123; Path=/", std.url.parse("https://example.com/")?)
+    jar
+}
+
+/// A copy of `jar` that went through the file at `path`, and how many cookies the file held.
+priv fn reload(jar: CookieJar, path: str) -> (CookieJar, u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    jar.save_to_file(path)?
+    let loaded = CookieJar.new()?
+    let count = loaded.load_from_file(path)?
+    (loaded, count)
+}
+
+test "host_prefix_cookie_import_and_reload_preserve_root_path" {
+    provide { FileWorld } {
+        let url = std.url.parse("https://example.test/page")?
+        let below = std.url.parse("https://sub.example.test/page")?
+        let source = CookieJar.new()?
+        source.set_cookie("__Host-sid=kept; Secure; Path=/", url)
+
+        // Imported and saved cookies carry a finished path instead of a list of attributes.
+        let imported = CookieJar.new()?
+        imported.set_cookies_from_cdp_with_scope([(cookie.clone(), true) for cookie in source.get_all_cookies()])
+        assert imported.get_cookie_header_same_site(url) == "__Host-sid=kept"
+        assert imported.get_cookie_header_same_site(below).is_empty()
+
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (loaded, count) = reload(source, dir.join("cookies.json")?)?
+        assert count == 1
+        assert loaded.get_cookie_header_same_site(url) == "__Host-sid=kept"
+        assert loaded.get_cookie_header_same_site(below).is_empty()
+    }
+}
+
+test "test_save_load_roundtrip" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cookies.json")?
+        let jar = CookieJar.new()?
+        let url = std.url.parse("https://example.com/")?
+        jar.set_cookie("session=abc123; Domain=example.com; Path=/", url)
+        jar.set_cookie("token=xyz; Secure; HttpOnly", url)
+        let (loaded, count) = reload(jar, path)?
+        assert std.sys.Fs.exists(path)?
+        assert count == 2
+        let header = loaded.get_cookie_header_same_site(url)
+        assert header.contains("session=abc123")
+        assert header.contains("token=xyz")
+    }
+}
+
+test "save_to_file_reports_an_uncreatable_directory" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let blocker = dir.join("not-a-dir")?
+        std.sys.write_text(blocker, "x")?
+        assert (try session_jar()?.save_to_file("$blocker/profile/cookies.json")) is .Err(_)
+        assert !std.sys.Fs.exists("$blocker/profile")?
+    }
+}
+
+test "creates_directories_0700_and_file_0600" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.join("profile")?
+        session_jar()?.save_to_file("$profile/nested/cookies.json")?
+        assert mode_of(profile)? == 0o700
+        assert mode_of("$profile/nested")? == 0o700
+        assert mode_of("$profile/nested/cookies.json")? == 0o600
+    }
+}
+
+test "leaves_an_existing_directory_mode_alone" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.join("profile")?
+        std.sys.Fs.create_dir_mode(profile, 0o750)?
+        assert mode_of(profile)? == 0o750
+        session_jar()?.save_to_file("$profile/cookies.json")?
+        assert mode_of(profile)? == 0o750
+    }
+}
+
+test "tightens_a_cookie_file_left_world_readable" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cookies.json")?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, "[]")?
+        assert mode_of(path)? == 0o644
+        session_jar()?.save_to_file(path)?
+        assert mode_of(path)? == 0o600
+    }
+}
+
+test "test_load_nonexistent_file_returns_zero" {
+    provide { FileWorld } {
+        let jar = CookieJar.new()?
+        assert jar.load_from_file("/nonexistent/cookies.json")? == 0
+    }
+}
+
+test "test_cookie_from_file_load_then_send_in_request" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cookies.json")?
+        // The fields a Chrome export has, without the ones that are optional here.
+        std.sys.write_text(path, r#"[
+            {"name": "a1", "value": "testval", "domain": "xiaohongshu.com", "path": "/", "secure": false, "httpOnly": false},
+            {"name": "web_session", "value": "sess123", "domain": "xiaohongshu.com", "path": "/", "secure": false, "httpOnly": true}
+        ]"#)?
+        let jar = CookieJar.new()?
+        assert jar.load_from_file(path)? == 2
+        let header = jar.get_cookie_header_same_site(std.url.parse("https://www.xiaohongshu.com/explore")?)
+        assert header.contains("a1=testval")
+        assert header.contains("web_session=sess123")
+    }
+}
+
+test "imported_public_suffix_cookies_are_host_only" {
+    provide { FileWorld } {
+        for domain in ["httpbin.org", ".httpbin.org", "com", ".co.uk"] {
+            let jar = CookieJar.new()?
+            jar.set_cookies_from_cdp([CookieInfo { secure: true, http_only: true, same_site: "Lax", ..cdp("session", "restored", domain, "/") }])
+            let host = canonical_domain(domain)
+            let cookies = jar.get_all_cookies()
+            std.test.assert_eq("cookies for $domain", cookies.len(), 1)
+            assert cookies[0].domain == host
+            let url = std.url.parse("https://$host/")?
+            let below = std.url.parse("https://sub.$host/")?
+            assert jar.get_cookie_header_same_site(url).contains("session=restored")
+            std.test.assert_eq_str("below $domain", jar.get_cookie_header_same_site(below), "")
+
+            let dir = std.r#test.TempDir.with_prefix("net")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (loaded, count) = reload(jar, dir.join("cookies.json")?)?
+            assert count == 1
+            assert loaded.get_cookie_header_same_site(url).contains("session=restored")
+            assert loaded.get_cookie_header_same_site(below).is_empty()
+        }
+    }
+}
+
+test "imported_public_suffix_host_prefixes_preserve_scope_after_reload" {
+    provide { FileWorld } {
+        let cases: Vec<(str, bool, str, bool)> = [
+            ("httpbin.org", true, "/", true)
+            (".httpbin.org", true, "/", false)
+            ("httpbin.org", false, "/", false)
+            ("httpbin.org", true, "/admin", false)
+        ]
+        for (domain, secure, path, accepted) in cases {
+            let jar = CookieJar.new()?
+            jar.set_cookies_from_cdp([CookieInfo { secure, http_only: true, same_site: "Lax", ..cdp("__Host-session", "restored", domain, path) }])
+            std.test.assert_eq("$domain secure=$secure path=$path", !jar.get_all_cookies().is_empty(), accepted)
+
+            let dir = std.r#test.TempDir.with_prefix("net")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (loaded, count) = reload(jar, dir.join("cookies.json")?)?
+            assert count == (if accepted { 1 } else { 0 })
+            let header = loaded.get_cookie_header_same_site(std.url.parse("https://httpbin.org/")?)
+            assert header.contains("__Host-session=restored") == accepted
+            assert loaded.get_cookie_header_same_site(std.url.parse("https://sub.httpbin.org/")?).is_empty()
+        }
+    }
+}
+
+test "host_only_scope_survives_save_and_load" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let jar = CookieJar.new()?
+        let host = std.url.parse("https://www.example.com/")?
+        jar.set_cookie("sid=host-only; Secure; Path=/", host)
+        let (loaded, _) = reload(jar, dir.join("cookies.json")?)?
+        assert loaded.get_cookie_header_same_site(host).contains("sid=host-only")
+        assert loaded.get_cookie_header_same_site(std.url.parse("https://sub.www.example.com/")?).is_empty()
+    }
+}
+
+test "the file has a fixed format" {
+    provide { NewYear2026, std.sys.Random.Fixed, std.sys.MemFs } {
+        let jar = CookieJar.new()?
+        jar.set_cookies_from_cdp([CookieInfo { expires: .Some(1_800_000_000), ..cdp("a", "say \"hi\"\t", ".Example.com", "/") }])
+        jar.set_cookie("b=2; Secure; HttpOnly; SameSite=Strict", std.url.parse("https://www.example.com/x/y")?)
+        jar.save_to_file("/cookies.json")?
+        assert std.sys.Fs.read_text("/cookies.json")? == r#"[
+  {
+    "name": "a",
+    "value": "say \"hi\"\t",
+    "domain": "example.com",
+    "path": "/",
+    "secure": false,
+    "httpOnly": false,
+    "sameSite": "Lax",
+    "expires": 1800000000,
+    "hostOnly": false
+  },
+  {
+    "name": "b",
+    "value": "2",
+    "domain": "www.example.com",
+    "path": "/x",
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "Strict",
+    "expires": null,
+    "hostOnly": true
+  }
+]"#
+        jar.clear()
+        jar.save_to_file("/cookies.json")?
+        assert std.sys.Fs.read_text("/cookies.json")? == "[]"
+        // Nothing is left of the file that was renamed into place.
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "a file that cannot be read fails and leaves the jar alone" {
+    provide { NewYear2026, std.sys.Random.Fixed, std.sys.MemFs } {
+        let jar = session_jar()?
+        for text in ["", "{}", "[{}]", "[1]", r#"[{"name":"a","value":"b","domain":"c.d","path":"/","secure":false}]"#, "[] trailing"] {
+            std.sys.write_text("/cookies.json", text)?
+            let count: Option<u64> = try jar.load_from_file("/cookies.json")
+            std.test.assert_msg(count is .None, text)
+        }
+        assert jar.get_all_cookies().len() == 1
+    }
+}
+
+test "a link to nothing holds no cookies" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let jar = CookieJar.new()?
+        let link = dir.join("cookies.json")?
+        std.sys.Fs.symlink(dir.join("missing.json")?, link)?
+        assert jar.load_from_file(link)? == 0
+        let circle = dir.join("circle.json")?
+        std.sys.Fs.symlink(circle, circle)?
+        assert jar.load_from_file(circle)? == 0
+        // The same link works once its target exists.
+        session_jar()?.save_to_file(dir.join("missing.json")?)?
+        assert jar.load_from_file(link)? == 1
+    }
+}
+
+/// A file with one good cookie, and one that has the field `extra` too.
+priv fn file_with(extra: str) -> str {
+    let good: str = r#"{"name":"a","value":"b","domain":"c.test","path":"/","secure":false,"httpOnly":false"#
+    "[$good}, $good, $extra}]"
+}
+
+priv fn nested(levels: u64) -> str { "${std.text.repeat("[", levels)}${std.text.repeat("]", levels)}" }
+
+test "a damaged file adds no cookie" {
+    provide { NewYear2026, std.sys.Random.Fixed, std.sys.MemFs } {
+        let jar = CookieJar.new()?
+        let surrogate: str = r#"[{"name":"a","value":"\ud800x","domain":"c.test","path":"/","secure":false,"httpOnly":false}]"#
+        for text in [
+            surrogate
+            file_with(r#""x":"\ud800""#), file_with(r#""x":"\udc00\ud800""#), file_with(r#""\ud800":1"#)
+            file_with(r#""x":1e999"#), file_with(r#""x":-1e999"#), file_with(r#""x":[{"y":[1, 1e999]}]"#)
+            file_with("\"x\":1${std.text.repeat("0", 400)}"), file_with("\"x\":${nested(126)}")
+        ] {
+            std.sys.write_text("/cookies.json", text)?
+            let count: Option<u64> = try jar.load_from_file("/cookies.json")
+            std.test.assert_msg(count is .None, text)
+            std.test.assert_msg(jar.get_all_cookies().is_empty(), text)
+        }
+        for text in [
+            file_with(r#""x":"\ud83d\ude00""#), file_with(r#""x":[1e308, -1e-999, 0e999, 123456789012345678901234567890]"#)
+            file_with("\"x\":${nested(125)}"), file_with(r#""x":{"a":{}, "b":[], "c":null, "d":true}"#)
+        ] {
+            std.sys.write_text("/cookies.json", text)?
+            assert jar.load_from_file("/cookies.json")? == 2
+        }
+    }
+}
+
+test "a file name may have the longest length there is" {
+    provide { FileWorld } {
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for length in [230u64, 255] {
+            let path = dir.join(std.text.repeat("c", length))?
+            let (_, count) = reload(session_jar()?, path)?
+            assert count == 1
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "a temporary file left behind does not stop a save" {
+    provide { NewYear2026, std.sys.Random.Fixed, std.sys.MemFs } {
+        // This file system gives every save the same first name.
+        std.sys.write_text("/.tmp000000", "left")?
+        std.sys.write_text("/.tmp000001", "left")?
+        session_jar()?.save_to_file("/cookies.json")?
+        let loaded = CookieJar.new()?
+        assert loaded.load_from_file("/cookies.json")? == 1
+        assert std.sys.Fs.read_text("/.tmp000000")? == "left"
+        assert std.sys.Fs.list("/")?.len() == 3
+    }
+}

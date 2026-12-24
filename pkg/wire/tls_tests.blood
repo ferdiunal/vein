@@ -1,0 +1,249 @@
+/// Tests over TLS. `testdata/front.py` puts TLS in front of the plain servers, with certificates that
+/// `testdata/make.sh` made.
+namespace wire
+
+pub bundle TlsRig = {
+    Services, Phonebook, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.SystemFs,
+}
+
+priv fn local(last: u8) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, last])) }
+
+/// Knows a few names, and no others.
+priv layer Phonebook: Resolver needs { Native, std.sys.Poll, std.sys.Clock } {
+    fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved } {
+        match host {
+            "good.test" | "good.test." | "a.wild.test" | "a.b.wild.test" | "wrong.test" | "localhost" | "127.0.0.1" => [local(1)]
+            "refused.test" => [local(3), local(1)]
+            "stuck.test" => [local(2), local(1)]
+            "six.test" => [.V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])), local(1)]
+            "empty.test" => []
+            "forbidden.test" | "127.0.0.9" => fail Unresolved { blocked: true, message: "the policy forbids it" }
+            _ => fail Unresolved { message: "no such name" }
+        }
+    }
+}
+
+priv struct Front {
+    child: std.sys.IoChild
+    port: u16
+}
+
+priv fn testdata(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("pkg/wire/testdata/$name", 100_000)?.into_vec()
+}
+
+priv fn start_front(certificate: str, port: u16, mode: str) -> Front needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["pkg/wire/testdata/front.py", "pkg/wire/testdata/$certificate.pem", "$port", mode.clone()]
+    let child = std.sys.spawn_io(std.sys.Command { args, ..std.sys.command("python3") }, std.sys.SpawnOptions.piped())?
+    let line = std.bytes.Bytes.new()
+    while line.view_of().find_byte(0, line.len(), '\n') == line.len() {
+        // It ends early only if Python or its ssl module is missing.
+        if (try child.read_stdout_some(mut line)) is .Err(_) | .Ok(0) { break }
+    }
+    let text = std.text.from_utf8_lossy(line.view_of()).trim().clone()
+    let own: Option<u64> = try std.num.parse_u64(text)
+    Front { child, port: (own ?? 0).to_u16() }
+}
+
+priv fn stop_front(move f: Front) needs { std.sys.Process } {
+    let Front { child, .. } = f
+    child.abort()
+}
+
+priv fn trusting() -> Config needs { std.sys.Fs } fails { std.sys.IoError } { Config { roots: [testdata("ca.pem")?] } }
+
+test "https works, offers only what is spoken, and checks the certificate against name and address" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "describe")?
+        defer stop_front(move f)
+        for root in ["ca.pem", "ca.der"] {
+            let c = Client.open(Config { roots: [testdata(root)?] })?
+            defer Client.close(move c)
+            for (host, name) in [("good.test", "good.test"), ("good.test.", "good.test"), ("a.wild.test", "a.wild.test"), ("127.0.0.1", "None")] {
+                let (status, _, body, problem) = outcome(c, get("https://$host:${f.port}/")?)
+                assert told(problem) == "fine" && status == 200
+                assert body == "TLSv1.3 $name http/1.1"
+            }
+        }
+    }
+}
+
+/// What a client that trusts `config` says about a server with this certificate.
+priv fn verdict(certificate: str, mode: str, host: str, config: Config) -> str needs { Services, Resolver, std.sys.TlsRoots, std.sys.Process } {
+    let f = match move try start_front(certificate, 1, mode) { .Ok(f) => f, .Err(_) => return "no Python" }
+    defer stop_front(move f)
+    let c = match move try Client.open(config) { .Ok(c) => c, .Err(e) => return e.message.clone() }
+    defer Client.close(move c)
+    let target: Option<std.url.Url> = try std.url.parse("https://$host:${f.port}/")
+    let .Some(to) = target else { return "bad host" }
+    let (_, tries, _, problem) = outcome(c, Request { timeout: .Some(std.time.millis(1500)), ..Request.new("GET", to) })
+    if tries != 1 { return "tried $tries times" }
+    told(problem)
+}
+
+test "a certificate that proves nothing is refused, and the error says why" {
+    provide { TlsRig } {
+        let names = "it is for good.test, *.wild.test, localhost, 127.0.0.1"
+        assert verdict("good", "describe", "wrong.test", trusting()?) == "ErrorKind.Tls: certificate refused: it is not valid for wrong.test, $names"
+        assert verdict("good", "describe", "a.b.wild.test", trusting()?) == "ErrorKind.Tls: certificate refused: it is not valid for a.b.wild.test, $names"
+        assert verdict("expired", "describe", "good.test", trusting()?) == "ErrorKind.Tls: certificate refused: certificate has expired"
+        assert verdict("stranger", "describe", "good.test", trusting()?) == "ErrorKind.Tls: certificate refused: self-signed certificate"
+        assert verdict("good", "describe", "good.test", Config {}) == "ErrorKind.Tls: certificate refused: unable to get local issuer certificate"
+        assert verdict("nameless", "describe", "good.test", trusting()?) == "ErrorKind.Tls: certificate refused: it is not valid for good.test, it names no host"
+        assert verdict("weak", "describe", "good.test", trusting()?) == "ErrorKind.Tls: certificate refused: EE certificate key too weak"
+        // The caller can trust one certificate for itself, whoever signed it.
+        assert verdict("stranger", "describe", "good.test", Config { roots: [testdata("stranger.pem")?] }) == "fine"
+    }
+}
+
+test "a handshake that fails says so, and one that never comes meets the deadline" {
+    provide { TlsRig } {
+        assert verdict("good", "old", "good.test", trusting()?) == "ErrorKind.Tls: TLS failed: tlsv1 alert protocol version"
+        assert verdict("good", "member", "good.test", trusting()?) == "ErrorKind.Tls: TLS failed: tlsv13 alert certificate required"
+        assert verdict("good", "silent", "good.test", trusting()?) == "ErrorKind.Timeout: the request took too long"
+    }
+}
+
+test "a server without TLS behind an https URL is an error, not a hang" {
+    provide { TlsRig } {
+        let s = set_stage(trusting()?)?
+        defer strike(move s)
+        let heard = against(s.listener, [[.Say { text: "HTTP/1.1 400 Bad\r\nConnection: close\r\n\r\nplain" }]]) {
+            let (_, tries, _, problem) = outcome(s.client, get("https://127.0.0.1:${s.port}/")?)
+            assert told(problem) == "ErrorKind.Tls: TLS failed: the server does not speak TLS" && tries == 1
+        }
+        assert heard.len() == 1
+    }
+}
+
+test "a certificate to trust that is none is refused when the client opens" {
+    provide { TlsRig } {
+        let bad: Vec<Vec<u8>> = [
+            std.bytes.of_str(""), std.bytes.of_str("hello"), testdata("ca.der")?.view_of()[..100].to_vec(),
+            std.bytes.of_str("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+        ]
+        for data in bad {
+            match move try Client.open(Config { roots: [data.clone()] }) {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e.kind is .Invalid
+            }
+        }
+    }
+}
+
+test "requests, bodies and reuse work inside TLS, and a session cut short is no proper end" {
+    provide { TlsRig } {
+        for mode in ["relay", "abrupt", "chatty"] {
+            let s = set_stage(trusting()?)?
+            defer strike(move s)
+            let f = start_front("good", s.port, mode)?
+            defer stop_front(move f)
+            let big = ""
+            for i in 0..100_000 { big.push("$i,") }
+            let to_the_end = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nto the end"
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: ${big.len()}\r\n\r\n$big"
+            let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Hear, .Say { text: answer }, .Hear, .Say { text: to_the_end }]]) {
+                let base = "https://good.test:${f.port}/"
+                assert fetch(s.client, get(base)?)?.1 == "hello"
+                let up = Request.new("PUT", std.url.parse(base)?)
+                up.body = std.bytes.of_str(big)
+                assert fetch(s.client, up)?.1 == big
+                let (_, _, body, problem) = outcome(s.client, get(base)?)
+                assert body == "to the end"
+                assert told(problem) == if mode != "abrupt" { "fine" } else { "ErrorKind.Protocol: the connection closed in the middle of the TLS session" }
+            }
+            assert heard.len() == 4 && heard[1].ends_with(big)
+        }
+    }
+}
+
+/// Sends `n` requests, one after another. Returns how many went well.
+priv fn repeat(c: Client, req: Request, n: u64) -> u64 needs { Services, Resolver } {
+    let good: u64 = 0
+    for _ in 0..n {
+        let (status, _, body, _) = outcome(c, req)
+        if status == 200 && body == "TLSv1.3 good.test http/1.1" { good += 1 }
+    }
+    good
+}
+
+test "many tasks use one client at once" {
+    provide { TlsRig } {
+        let f = start_front("good", 1, "describe")?
+        defer stop_front(move f)
+        let c = Client.open(trusting()?)?
+        defer Client.close(move c)
+        let req = get("https://good.test:${f.port}/")?
+        scope {
+            let a = fork { repeat(c, req, 40) }
+            let b = fork { repeat(c, req, 40) }
+            let d = fork { repeat(c, req, 40) }
+            let e = fork { repeat(c, req, 40) }
+            let sum = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move d) + std.tasks.Task.join_ok(move e)
+            assert sum == 160
+        }
+        // Each task needed one connection at a time, and gave it back.
+        let kept = c.pool.with_mutex { mut idle => idle.len_linear() }
+        assert kept >= 1 && kept <= 4
+    }
+}
+
+/// A client whose request has begun to arrive. It never gets an answer.
+priv fn arrival(listener: std.os.Fd) -> Peer needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let p = accept(listener)?
+    if hear(mut p, 1) { return p }
+    hang_up(move p)
+    fail std.sys.io(.UnexpectedEof, "")
+}
+
+test "cancelling the task ends its request" {
+    provide { TlsRig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let req = get(url(s, "/"))?
+        let (client, start) = (s.client.share(), std.sys.Clock.now())
+        defer Client.close(move client)
+        let peer = scope {
+            let task = fork { repeat(client, req, 1) }
+            let got = try arrival(s.listener)
+            std.tasks.Task.cancel(move task)
+            got
+        }
+        match move peer { .Ok(p) => hang_up(move p), .Err(_) => assert false }
+        assert elapsed_ms(start) < 1000
+    }
+}
+
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } { ((try std.sys.Fs.list("/proc/self/fd")).ok() ?? []).len() }
+
+/// Fails in every way there is, many times. Nothing answers on `quiet`. Returns how many requests did not fail.
+priv fn fail_often(quiet: u16, secure: u16) -> u64 needs { Services, Resolver, std.sys.TlsRoots, std.sys.Fs } fails { Error, InvalidProxy, std.Malformed, std.sys.IoError } {
+    let c = Client.open(trusting()?)?
+    defer Client.close(move c)
+    let p = Client.open(Config { proxy: .Some(Proxy.parse("socks5h://127.0.0.1:$quiet")?) })?
+    defer Client.close(move p)
+    let good: u64 = 0
+    for _ in 0..30 {
+        for target in ["https://good.test:$secure/", "https://wrong.test:$secure/", "http://unknown.test/", "http://forbidden.test/", "http://refused.test:1/", "http://127.0.0.1:$quiet/"] {
+            let req = get(target)?
+            req.retry = false
+            req.timeout = .Some(std.time.millis(if target.contains(":$quiet/") { 5 } else { 5000 }))
+            if outcome(c, req).3 is .None { good += 1 }
+            req.timeout = .Some(std.time.millis(5))
+            if outcome(p, req).3 is .None { good += 1 }
+        }
+    }
+    good
+}
+
+test "requests that fail leave no descriptor open" {
+    provide { TlsRig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        let f = start_front("expired", 1, "describe")?
+        defer stop_front(move f)
+        let before = open_descriptors()
+        assert fail_often(s.port, f.port)? == 0
+        assert before > 3 && open_descriptors() <= before
+    }
+}
