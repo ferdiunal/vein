@@ -116,7 +116,8 @@ Sayfanın tamamı tek bir ürünü anlatıyorsa `title` ürünün adını taşı
 Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Fiyatlarda olduğu gibi, hemen önündeki
 kısa metni tekrarlayan `aria-hidden` öğeleri de atlar. Vein'in kendi istemcisi sunucunun
 gönderdiği HTML'i okur, stil dosyalarını ve JavaScript'i işlemez. Markdown başlıkları, listeleri,
-bağlantıları, kodu ve basit tabloları korur. Fiyatı olan bir üründe `--markdown` önce kısa bir
+bağlantıları, diliyle birlikte kodu, açıklaması olan görselleri ve tabloları korur. Yalnızca sayfa düzeni
+için kullanılan tabloları düz metin olarak okur. Fiyatı olan bir üründe `--markdown` önce kısa bir
 özet yazar, bir çizginin altında da sayfanın tamamını verir. Sayfanın yalnızca bir bölümünü özetsiz almak
 için `--select` kullanın.
 

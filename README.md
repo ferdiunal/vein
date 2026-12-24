@@ -114,11 +114,13 @@ or seller is `null`. For just the offer fields, pipe the result through
 `jq '{title, price, availability, seller}'`.
 
 The text skips scripts, styles and elements with the `hidden` attribute. It also skips an
-`aria-hidden` element that repeats the short text right before it, as with prices. The native
-client reads the HTML the server sends and does not evaluate stylesheets or JavaScript.
-Markdown keeps headings, lists, links, code and simple tables. For a product with a price,
-`--markdown` starts with a short summary of the offer, and the whole page follows below a
-line. Use `--select` to print only a part of the page, without the summary.
+`aria-hidden` element that repeats the short text right before it, as with prices. The
+native client reads the HTML the server sends and does not evaluate stylesheets or
+JavaScript. Markdown keeps headings, lists, links, code with its language, images that have
+a description, and tables. Tables that only arrange a page are read through as text. For a
+product with a price, `--markdown` starts with a short summary of the offer, and the whole
+page follows below a line. Use `--select` to print only a part of the page, without the
+summary.
 
 JSON and Markdown requests use browser headers. Vein normally fetches the HTML directly.
 For HTTPS paths containing `/dp/` or `/gp/product/` and a ten-character code, Vein uses
