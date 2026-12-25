@@ -6,7 +6,7 @@
 
 Vein, [Blood](https://github.com/anomalyco/blood) diliyle yazılmış, penceresiz (headless) bir tarayıcıdır.
 HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ katmanı kendisine aittir. Hepsi
-3,0 MB'lık tek bir programa derlenir.
+3,1 MB'lık tek bir programa derlenir.
 
 Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Sonucu HTML, metin, bağlantı listesi, JSON
 veya Markdown olarak standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
@@ -27,9 +27,9 @@ sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de ge
 Komut satırı veya MCP sunucusu için ayrıca V8 ya da Node.js kurmanız gerekmez.
 
 ```sh
-sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.5.0-linux-x86_64.tar.gz
-./vein-0.5.0/vein --version
+sha256sum -c vein-0.6.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.6.0-linux-x86_64.tar.gz
+./vein-0.6.0/vein --version
 ```
 
 Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -235,7 +235,7 @@ ayrı bir sunucu sürecine bağlayın.
 
 ## Bilmekte fayda var
 
-- **Varsayılan kullanıcı aracısı `Vein/0.5.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+- **Varsayılan kullanıcı aracısı `Vein/0.6.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
 - **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.
