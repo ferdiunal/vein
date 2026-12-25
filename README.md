@@ -5,7 +5,7 @@
 <p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a></p>
 
 Vein is a headless browser written in [Blood](https://github.com/anomalyco/blood). It has its own HTML
-parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 3.0 MB program.
+parser, DOM, CSS selectors, character encodings and network stack, and compiles to one 3.1 MB program.
 
 Vein fetches a page or reads HTML from standard input. It prints HTML, text, links, JSON or
 Markdown to standard output. Use a CSS selector to narrow the result or require a match
@@ -25,9 +25,9 @@ and anything newer. A bare container also needs the `ca-certificates` package. N
 line nor the MCP server needs a separate installation of V8 or Node.js.
 
 ```sh
-sha256sum -c vein-0.5.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.5.0-linux-x86_64.tar.gz
-./vein-0.5.0/vein --version
+sha256sum -c vein-0.6.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.6.0-linux-x86_64.tar.gz
+./vein-0.6.0/vein --version
 ```
 
 To build it yourself, you need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
@@ -232,7 +232,7 @@ when the program ends. Run a separate server per assistant to keep their tabs an
 
 ## Good to know
 
-- **The default user agent is `Vein/0.5.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
+- **The default user agent is `Vein/0.6.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
   different pages depending on the request headers. `--browser-headers` changes HTTP headers only.
   Vein keeps its own TLS stack and reports a 403 without retrying.
 - **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own.
