@@ -1,0 +1,566 @@
+/// The page as assistive software gets it: what each element is, its name and its state.
+///
+/// Roles and names follow HTML-AAM and the accessible name computation, and Chrome where those leave room.
+namespace vein
+
+/// Deeper lines are not indented further, or a page could make the output grow with the square of its size.
+priv const MAX_INDENT: u64 = 60
+/// How many nodes one name reads, and all names together. A text counts for more than one when it is long.
+priv const MAX_NAME_STEPS: u64 = 4_000
+priv const MAX_ALL_STEPS: u64 = 20_000_000
+
+/// An element that is still to come, and what the elements around it say about it.
+@derive(Copy)
+priv struct Spot {
+    id: dom.NodeId
+    /// The `<label>` around it.
+    label: Option<dom.NodeId>
+    depth: u64
+    /// What is in it has been written.
+    is_done: bool = false
+    /// What comes after it does not count.
+    is_alone: bool = false
+    /// The name of an element around it has its text already.
+    is_named: bool = false
+    /// It is in an article or another section, whose header and footer are not those of the page.
+    is_in_section: bool = false
+    /// A `<fieldset>` or an `<optgroup>` around it is switched off.
+    is_disabled: bool = false
+    /// The table or list around it is only there for the looks, or is a grid.
+    is_plain_table: bool = false
+    is_plain_list: bool = false
+    is_grid: bool = false
+}
+
+/// Text that waits for the end of its line.
+priv struct Line { text: str = "", depth: u64 = 0 }
+
+/// What reading names has cost, and the names that others refer to. Many elements can name the same one.
+priv struct Names {
+    left: u64 = MAX_ALL_STEPS
+    known: Map<dom.NodeId, str> = Map.new()
+    /// Every id of the page with its element, sorted, the first of equal ones first. Asking the tree for an id
+    /// that is not there would search all of it each time.
+    ids: Vec<(str, dom.NodeId)> = []
+}
+
+priv struct Name {
+    text: str = ""
+    /// It is all the text of the element, so the text need not come again.
+    is_whole: bool = false
+    /// ARIA gives it, whatever the text of the element is.
+    is_given: bool = false
+}
+
+/// One line for each element that means something, below the one it is in:
+///
+/// ```
+/// - navigation "Main"
+///   - link "Tea" url="https://site.example/tea" current=page
+/// - text "Three minutes."
+/// ```
+///
+/// Style sheets are not read. It ends early after `max` bytes. `with_refs` adds the refs of
+/// [[Document.describe]].
+pub fn accessibility(d: Document, roots: Vec<dom.NodeId>, with_refs: bool, max: u64) -> str {
+    let t = d.tree
+    let base = document_base(t, d.url)
+    let places: Map<dom.NodeId, u64> = Map.new()
+    for i in 0..d.controls.len() { places.insert(d.controls[i].id, i) }
+    let names = Names { ids: ids_of(t) }
+    let out: str = ""
+    for root in roots {
+        if is_below_hidden(t, root) { continue }
+        let line = Line {}
+        let label: Option<dom.NodeId> = match places.lookup(root) { .Some(i) => d.controls[i].label, .None => .None }
+        let todo: Vec<Spot> = [Spot { id: root, label, depth: 0 }]
+        while todo.try_pop() is .Some(at) {
+            if out.len() > max { return out }
+            if at.is_done { end_line(mut out, mut line); continue }
+            let .Some(node) = t.node(at.id) else { continue }
+            if at.id != root && !at.is_alone && node.next_sibling is .Some(next) { todo.push(Spot { id: next, ..at }) }
+            if node.data is .Text(s) {
+                if at.is_named { continue }
+                if line.text.is_empty() { line.depth = at.depth }
+                line.text.push(s)
+                continue
+            }
+            let inside = Spot { is_alone: false, ..at }
+            if node.is_document() {
+                out.push("- document ${shown(d.title)} url=${shown(first_chars(d.url.text, MAX_ADDRESS))}\n")
+                inside.depth += 1
+            }
+            if node.as_element() is .Some(q) {
+                let tag: str = q.local.clone()
+                if is_outside(node, tag) { continue }
+                if tag == "br" { line.text.push(" "); continue }
+                let role = tree_role(t, node, tag, at)
+                let name = tree_name(d, mut names, at, node, tag, role)
+                // Without a name, these are boxes like any other, and a drawing says nothing.
+                if (role == "form" || role == "region") && name.text == "" { role = "" }
+                if role == "" && is_drawing(tag) { if name.text == "" { continue } else { role = "img" } }
+                if role == "" && (name.text != "" || has_state(node)) { role = "generic" }
+                if role != "" || breaks_around(tag) > 0 || tag == "label" || tag == "td" || tag == "th" {
+                    end_line(mut out, mut line)
+                    todo.push(Spot { is_done: true, ..at })
+                }
+                if role != "" {
+                    let text = first_chars(name.text, MAX_VALUE)
+                    for _ in 0..std.num.min(at.depth, MAX_INDENT) { out.push("  ") }
+                    out.push("- $role")
+                    if text != "" { out.push(" ${shown(text)}") }
+                    if with_refs && places.lookup(at.id) is .Some(i) { out.push(" ref=${ref_of(d, i)}") }
+                    out.push(states(d, mut names, at, node, tag, role, name.text, base))
+                    out.push("\n")
+                    if is_leaf(tag) { continue }
+                    inside.depth += 1
+                    if name.is_whole && text.len() == name.text.len() { inside.is_named = true }
+                }
+                // The name around it has what ARIA says here and not the text, or left the list out.
+                if name.is_given || is_list_within(node) { inside.is_named = false }
+                look_around(mut inside, t, node, tag)
+                if tag == "details" && node.get_attribute("open") is .None {
+                    // Only the summary shows as long as it is closed.
+                    if child_called(t, node, "summary") is .Some(summary) { todo.push(Spot { id: summary, is_alone: true, ..inside }) }
+                    continue
+                }
+            }
+            if node.first_child is .Some(child) { todo.push(Spot { id: child, ..inside }) }
+        }
+        end_line(mut out, mut line)
+    }
+    out
+}
+
+priv fn end_line(mut out: str, mut line: Line) {
+    let text = single_line(line.text)
+    line.text = ""
+    if text == "" { return }
+    for _ in 0..std.num.min(line.depth, MAX_INDENT) { out.push("  ") }
+    out.push("- text ${shown(text)}\n")
+}
+
+/// A text in quotes, on one line for every reader.
+priv fn shown(text: str) -> str {
+    quoted(text).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029").replace("\u{85}", "\\u0085")
+}
+
+/// What `node` says about the elements in it.
+priv fn look_around(mut inside: Spot, t: dom.DomTree, node: dom.Node, tag: str) {
+    let is_plain = known_role(node) == "none" && !has_meaning(node)
+    match tag {
+        "label" => { inside.label = .Some(node.id) }
+        "article" | "aside" | "main" | "nav" | "section" => { inside.is_in_section = true }
+        "table" => { inside.is_plain_table = is_plain; inside.is_grid = known_role(node) == "grid" || known_role(node) == "treegrid" }
+        "ul" | "ol" | "menu" => { inside.is_plain_list = is_plain }
+        "fieldset" | "optgroup" => if node.get_attribute("disabled") is .Some(_) { inside.is_disabled = true }
+        // The legend of a group that is switched off stays on.
+        "legend" => if node.parent is .Some(p) && has_attribute(t, p, "disabled") { inside.is_disabled = false }
+        _ => ()
+    }
+}
+
+/// Whether assistive software gets nothing of an element and of what is in it.
+priv fn is_outside(node: dom.Node, tag: str) -> bool {
+    if is_hidden(node) || attribute(node, "aria-hidden").trim().eq_ignore_ascii_case("true") { return true }
+    match tag {
+        "head" | "script" | "style" | "noscript" | "template" | "datalist" => true
+        "input" => input_type(node) == "hidden"
+        "dialog" => node.get_attribute("open") is .None
+        _ => false
+    }
+}
+
+/// What has no text of its own for a reader, but may have a name.
+priv fn is_drawing(tag: str) -> bool { tag == "svg" || tag == "canvas" || tag == "object" }
+
+// ---- Roles ----
+
+/// The first role of the `role` attribute that ARIA knows. `none` stands for `presentation` too.
+priv fn known_role(node: dom.Node) -> str {
+    let .Some(text) = node.get_attribute("role") else { return "" }
+    for word in std.text.split_whitespace(first_chars(text.to_owned(), 256)) {
+        let role = std.text.ascii_lower_str(word)
+        match role {
+            "presentation" => return "none"
+            "image" => return "img"
+            "alert" | "alertdialog" | "application" | "article" | "banner" | "blockquote" | "button" | "caption" | "cell" | "checkbox"
+                | "code" | "columnheader" | "combobox" | "complementary" | "contentinfo" | "definition" | "deletion" | "dialog"
+                | "document" | "emphasis" | "feed" | "figure" | "form" | "generic" | "grid" | "gridcell" | "group" | "heading" | "img"
+                | "insertion" | "link" | "list" | "listbox" | "listitem" | "log" | "main" | "mark" | "marquee" | "math" | "menu"
+                | "menubar" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "meter" | "navigation" | "none" | "note" | "option"
+                | "paragraph" | "progressbar" | "radio" | "radiogroup" | "region" | "row" | "rowgroup" | "rowheader" | "scrollbar"
+                | "search" | "searchbox" | "separator" | "slider" | "spinbutton" | "status" | "strong" | "subscript" | "suggestion"
+                | "superscript" | "switch" | "tab" | "table" | "tablist" | "tabpanel" | "term" | "textbox" | "time" | "timer"
+                | "toolbar" | "tooltip" | "tree" | "treegrid" | "treeitem" => return role
+            _ => ()
+        }
+    }
+    ""
+}
+
+/// The role of an element, or nothing for a box or a bit of text.
+priv fn tree_role(t: dom.DomTree, node: dom.Node, tag: str, at: Spot) -> str {
+    let declared = known_role(node)
+    // What the keyboard reaches keeps its role.
+    if declared == "none" && !has_meaning(node) && !is_focusable(node, tag) { return "" }
+    if declared != "" && declared != "none" { return declared }
+    match tag {
+        "a" | "area" => if node.get_attribute("href") is .Some(_) { "link" } else { "" }
+        "button" | "textarea" => role_of_tag(node, tag)
+        "select" => {
+            let size: Option<u64> = try std.num.parse_u64(attribute(node, "size").trim())
+            if node.get_attribute("multiple") is .Some(_) || (size ?? 0) > 1 { "listbox" } else { "combobox" }
+        }
+        "input" => {
+            let role = role_of_tag(node, tag)
+            if (role == "textbox" || role == "searchbox") && node.get_attribute("list") is .Some(_) { "combobox" } else { role }
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading"
+        "header" => if at.is_in_section { "" } else { "banner" }
+        "footer" => if at.is_in_section { "" } else { "contentinfo" }
+        "nav" => "navigation"
+        "aside" => "complementary"
+        "section" => "region"
+        "article" | "main" | "form" | "search" | "table" | "figure" | "dialog" | "option" | "blockquote" | "meter" | "iframe" | "video" | "audio" => tag.clone()
+        "ul" | "ol" | "menu" => "list"
+        "li" => if at.is_plain_list { "" } else { "listitem" }
+        "dt" => "term"
+        "dd" => "definition"
+        "caption" => if at.is_plain_table { "" } else { "caption" }
+        "tr" => if at.is_plain_table { "" } else { "row" }
+        "td" => if at.is_plain_table { "" } else if at.is_grid { "gridcell" } else { "cell" }
+        "th" => if at.is_plain_table { "" } else { header_role(t, node) }
+        "details" | "fieldset" | "optgroup" | "address" => "group"
+        "summary" => "button"
+        // An empty description says that it is for the eyes only.
+        "img" => if node.get_attribute("alt") is .Some(alt) && alt.trim() == "" && !has_meaning(node) { "" } else { "img" }
+        "hr" => "separator"
+        "progress" => "progressbar"
+        "output" => "status"
+        _ => ""
+    }
+}
+
+/// The role of a field or a button without its `role` attribute.
+priv fn role_of_tag(node: dom.Node, tag: str) -> str {
+    if tag != "input" { return if tag == "button" { "button" } else { "textbox" } }
+    match input_type(node) {
+        "button" | "submit" | "reset" | "image" | "file" | "color" => "button"
+        "checkbox" => "checkbox"
+        "radio" => "radio"
+        "range" => "slider"
+        "number" => "spinbutton"
+        "search" => "searchbox"
+        _ => "textbox"
+    }
+}
+
+/// A header cell without a scope is for its row when the cell before or after it holds data, as in Chrome.
+priv fn header_role(t: dom.DomTree, node: dom.Node) -> str {
+    match std.text.ascii_lower_str(attribute(node, "scope").trim()) {
+        "row" | "rowgroup" => return "rowheader"
+        "col" | "colgroup" => return "columnheader"
+        _ => ()
+    }
+    for is_next in [true, false] {
+        let at = if is_next { node.next_sibling } else { node.prev_sibling }
+        for _ in 0..4 {
+            let .Some(id) = at else { break }
+            let .Some(n) = t.node(id) else { break }
+            if n.is_html("td") { return "rowheader" }
+            if n.is_element() { break }
+            at = if is_next { n.next_sibling } else { n.prev_sibling }
+        }
+    }
+    "columnheader"
+}
+
+priv fn is_focusable(node: dom.Node, tag: str) -> bool {
+    if node.get_attribute("tabindex") is .Some(_) { return true }
+    match tag {
+        "a" | "area" => node.get_attribute("href") is .Some(_)
+        "button" | "input" | "select" | "textarea" | "summary" | "iframe" => true
+        _ => false
+    }
+}
+
+/// Whether ARIA says anything about the element, or the keyboard gets there. Then `role=none` does not hold.
+priv fn has_meaning(node: dom.Node) -> bool {
+    has_state(node) || node.get_attribute("aria-label") is .Some(_) || node.get_attribute("aria-labelledby") is .Some(_)
+}
+
+priv fn has_state(node: dom.Node) -> bool {
+    let .Some(all) = node.attrs() else { return false }
+    for i in 0..all.len() {
+        let name: str = all[i].name.local.clone()
+        if name == "tabindex" || name == "contenteditable" || is_state(name) { return true }
+    }
+    false
+}
+
+/// Whether nothing in it counts for a reader of its own.
+priv fn is_leaf(tag: str) -> bool {
+    match tag {
+        "input" | "textarea" | "img" | "hr" | "progress" | "meter" | "iframe" | "video" | "audio" | "svg" | "canvas" | "object" => true
+        _ => false
+    }
+}
+
+/// Whether it is the list inside a `treeitem` or `menuitem`, which is not part of the name of that.
+priv fn is_list_within(node: dom.Node) -> bool {
+    match known_role(node) { "group" | "menu" | "tree" => true, _ => false }
+}
+
+// ---- Names ----
+
+priv fn is_named_by_content(role: str) -> bool {
+    match role {
+        "button" | "caption" | "cell" | "checkbox" | "columnheader" | "gridcell" | "heading" | "link" | "menuitem" | "menuitemcheckbox"
+            | "menuitemradio" | "option" | "radio" | "rowheader" | "switch" | "tab" | "tooltip" | "treeitem" => true
+        _ => false
+    }
+}
+
+priv fn tree_name(d: Document, mut names: Names, at: Spot, node: dom.Node, tag: str, role: str) -> Name {
+    let t = d.tree
+    let given = names.of_ids(t, attribute(node, "aria-labelledby"))
+    if given == "" { given = single_line(attribute(node, "aria-label")) }
+    if given != "" { return Name { text: given, is_given: true } }
+    let native = native_name(d, mut names, at, node, tag)
+    if native != "" { return Name { text: native } }
+    if is_named_by_content(role) && tag != "input" && tag != "img" {
+        let own = names.read(t, at.id)
+        if own.text != "" || !own.is_whole { return own }
+    }
+    if role == "" { return Name {} }
+    Name { text: single_line(attribute(node, "title")) }
+}
+
+/// The name that HTML itself gives, other than the content and the title.
+priv fn native_name(d: Document, mut names: Names, at: Spot, node: dom.Node, tag: str) -> str {
+    let t = d.tree
+    match tag {
+        "img" | "area" => single_line(attribute(node, "alt"))
+        "optgroup" | "option" => single_line(attribute(node, "label"))
+        "table" => names.of_child(t, node, "caption")
+        "fieldset" => names.of_child(t, node, "legend")
+        "svg" => names.of_child(t, node, "title")
+        "input" | "select" | "textarea" | "progress" | "meter" | "output" => {
+            if tag == "input" {
+                let fallback = match input_type(node) { "submit" => "Submit", "reset" => "Reset", "button" => "", "image" => attribute(node, "alt"), _ => "-" }
+                if fallback != "-" {
+                    let value = single_line(attribute(node, "value"))
+                    return if value != "" && input_type(node) != "image" { value } else { single_line(fallback) }
+                }
+            }
+            let label: Option<dom.NodeId> = d.labels.get_cloned_str(attribute(node, "id"))
+            for from in [label, at.label] {
+                if from is .Some(id) {
+                    let text = names.of_other(t, id)
+                    if text != "" { return text }
+                }
+            }
+            let title = single_line(attribute(node, "title"))
+            if title != "" { title } else { single_line(attribute(node, "placeholder")) }
+        }
+        _ => ""
+    }
+}
+
+/// The names of the elements with these ids, which may be hidden.
+priv fn Names.of_ids(mut names: Names, t: dom.DomTree, ids: str) -> str {
+    let out: str = ""
+    let words = std.text.split_whitespace(first_chars(ids, 512))
+    for i in 0..std.num.min(words.len(), 8) {
+        if names.with_id(words[i]) is .Some(id) { out.push(" ${names.of_other(t, id)}") }
+    }
+    single_line(out)
+}
+
+priv fn ids_of(t: dom.DomTree) -> Vec<(str, dom.NodeId)> {
+    let out: Vec<(str, dom.NodeId)> = []
+    let root = t.document()
+    let at = t.next_in_subtree(root, root)
+    while at is .Some(id) {
+        if t.node(id) is .Some(node) && node.get_attribute("id") is .Some(own) { out.push((own.to_owned(), id)) }
+        at = t.next_in_subtree(root, id)
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn Names.with_id(names: Names, id: str) -> Option<dom.NodeId> {
+    let from: u64 = 0
+    let to = names.ids.len()
+    while from < to {
+        let middle = from + (to - from) / 2
+        if names.ids[middle].0.cmp(id) is .Less { from = middle + 1 } else { to = middle }
+    }
+    if from < names.ids.len() && names.ids[from].0 == id { .Some(names.ids[from].1) } else { .None }
+}
+
+/// The name of an element that another one refers to.
+priv fn Names.of_other(mut names: Names, t: dom.DomTree, id: dom.NodeId) -> str {
+    if names.known.get_view(id) is .Some(text) { return text.to_owned() }
+    let own = match t.node(id) { .Some(node) => single_line(attribute(node, "aria-label")), .None => "" }
+    if own == "" { own = names.read(t, id).text }
+    let text = first_chars(own, MAX_VALUE)
+    names.known.insert(id, text.clone())
+    text
+}
+
+priv fn Names.of_child(mut names: Names, t: dom.DomTree, node: dom.Node, tag: str) -> str {
+    match child_called(t, node, tag) { .Some(id) => names.of_other(t, id), .None => "" }
+}
+
+priv fn child_called(t: dom.DomTree, node: dom.Node, tag: str) -> Option<dom.NodeId> {
+    let child = node.first_child
+    // A caption, a legend or a summary comes first. A few more allow for white space and for a picture before it.
+    for _ in 0..16 {
+        let .Some(id) = child else { return .None }
+        let .Some(n) = t.node(id) else { return .None }
+        if n.as_element() is .Some(q) && q.local == tag { return .Some(id) }
+        child = n.next_sibling
+    }
+    .None
+}
+
+/// The name that the content of `root` gives. `root` itself may be hidden.
+priv fn Names.read(mut names: Names, t: dom.DomTree, root: dom.NodeId) -> Name {
+    let left = std.num.min(names.left, MAX_NAME_STEPS)
+    let out: str = ""
+    let todo: Vec<(dom.NodeId, bool)> = [(root, false)]
+    while todo.try_pop() is .Some((id, is_done)) {
+        if left == 0 { return Name { text: single_line(out) } }
+        left -= 1
+        names.left -= 1
+        if is_done { out.push(" "); continue }
+        let .Some(node) = t.node(id) else { continue }
+        if id != root && node.next_sibling is .Some(next) { todo.push((next, false)) }
+        if node.data is .Text(s) {
+            let cost = std.num.min(s.len() / 64, left)
+            left -= cost
+            names.left -= cost
+            out.push(s)
+            continue
+        }
+        let tag: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
+        if id != root {
+            if is_outside(node, tag) || is_drawing(tag) && tag != "svg" || is_list_within(node) { continue }
+            let label = start_of(node, "aria-label")
+            if label == "" && tag == "img" { label = start_of(node, "alt") }
+            if label == "" && tag == "svg" && child_called(t, node, "title") is .Some(title) {
+                if t.node(title) is .Some(n) && n.first_child is .Some(first) && t.node(first) is .Some(words) && words.data is .Text(s) {
+                    label = single_line(s[..s.floor_char_boundary(std.num.min(s.len(), MAX_VALUE))])
+                }
+            }
+            if label != "" { out.push(" $label "); continue }
+            match tag { "svg" | "input" | "select" | "textarea" | "iframe" | "video" | "audio" => continue, _ => () }
+        }
+        if tag == "br" { out.push(" "); continue }
+        if breaks_around(tag) > 0 || tag == "td" || tag == "th" { out.push(" "); todo.push((id, true)) }
+        if node.first_child is .Some(child) { todo.push((child, false)) }
+    }
+    Name { text: single_line(out), is_whole: true }
+}
+
+/// An attribute that names an element inside another one, up to a length that nobody listens to.
+priv fn start_of(node: dom.Node, name: str) -> str {
+    match node.get_attribute(name) { .Some(v) => single_line(v[..v.floor_char_boundary(std.num.min(v.len(), MAX_VALUE))]), .None => "" }
+}
+
+// ---- States ----
+
+/// What the element says about itself, each with a space in front, such as ` level=2 tabindex=0`.
+priv fn states(d: Document, mut names: Names, at: Spot, node: dom.Node, tag: str, role: str, name: str, base: std.url.Url) -> str {
+    let out: str = ""
+    if role == "heading" && attribute(node, "aria-level") == "" {
+        let is_native = tag.len() == 2 && tag.starts_with("h") && std.text.is_ascii_digit(tag.byte(1))
+        out.push(" level=${if is_native { tag[1..].clone() } else { "2" }}")
+    }
+    if tag == "a" || tag == "area" {
+        if node.get_attribute("href") is .Some(href) {
+            let address: str = match try base.resolve(href) { .Ok(u) => u.text.clone(), .Err(_) => href.to_owned() }
+            out.push(" url=${shown(first_chars(address, MAX_VALUE))}")
+        }
+    }
+    let is_field = tag == "input" || tag == "select" || tag == "textarea"
+    if tag == "input" {
+        match input_type(node) {
+            "text" | "search" | "button" | "submit" | "reset" | "checkbox" | "radio" | "range" | "number" => ()
+            kind => out.push(" type=${shown(first_chars(kind, MAX_NAME))}")
+        }
+    }
+    let value = match tag {
+        "input" => if is_tickable(node) || role_of_tag(node, tag) == "button" { "" } else { value_of(d.tree, node.id) }
+        "textarea" => value_of(d.tree, node.id)
+        "select" => if role == "listbox" { "" } else { chosen_text(d.tree, node.id) }
+        "progress" | "meter" => attribute(node, "value")
+        _ => ""
+    }
+    value = single_line(first_chars(value, MAX_VALUE))
+    if value != "" { out.push(" value=${shown(value)}") }
+    if is_tickable(node) { out.push(" checked=${node.get_attribute("checked") is .Some(_)}") }
+    if tag == "option" && node.get_attribute("selected") is .Some(_) { out.push(" selected=true") }
+    if tag == "summary" && node.parent is .Some(p) { out.push(" expanded=${has_attribute(d.tree, p, "open")}") }
+    let can_be_off = is_field || tag == "button" || tag == "fieldset" || tag == "option" || tag == "optgroup"
+    if can_be_off && (at.is_disabled || node.get_attribute("disabled") is .Some(_)) { out.push(" disabled=true") }
+    if is_field && node.get_attribute("required") is .Some(_) { out.push(" required=true") }
+    if (tag == "input" || tag == "textarea") && node.get_attribute("readonly") is .Some(_) { out.push(" readonly=true") }
+    if tag == "select" && node.get_attribute("multiple") is .Some(_) { out.push(" multiselectable=true") }
+    if node.attrs() is .Some(all) {
+        for i in 0..all.len() {
+            let attribute_name: str = all[i].name.local.clone()
+            if !is_state(attribute_name) { continue }
+            let state: str = attribute_name["aria-".len()..].clone()
+            // The element itself comes before what ARIA says about it.
+            if out.contains(" $state=") { continue }
+            let said = first_chars(single_line(all[i].value), MAX_NAME)
+            if said != "" { out.push(" $state=${if is_plain(said) { said } else { shown(said) }}") }
+        }
+    }
+    let hint = if is_field { single_line(attribute(node, "placeholder")) } else { "" }
+    if hint != "" && hint != name { out.push(" placeholder=${shown(first_chars(hint, MAX_NAME))}") }
+    let about = names.of_ids(d.tree, attribute(node, "aria-describedby"))
+    if about == "" { about = single_line(attribute(node, "aria-description")) }
+    if about == "" { about = single_line(attribute(node, "title")) }
+    if about != "" && about != name { out.push(" description=${shown(first_chars(about, MAX_VALUE))}") }
+    let order = attribute(node, "tabindex").trim()
+    if order != "" && order.len() <= 6 && is_plain(order) { out.push(" tabindex=$order") }
+    out
+}
+
+/// What a select with one choice shows.
+priv fn chosen_text(t: dom.DomTree, id: dom.NodeId) -> str {
+    let options = t.select_options(id) ?? []
+    let chosen: Option<dom.NodeId> = options.get_cloned(0)
+    for o in options { if has_attribute(t, o, "selected") { chosen = .Some(o) } }
+    let .Some(option) = chosen else { return "" }
+    let .Some(node) = t.node(option) else { return "" }
+    let label = attribute(node, "label")
+    if label != "" { label } else { t.text_content(option) }
+}
+
+/// Whether an attribute is a state or property of ARIA that is not the name or the description.
+priv fn is_state(attribute: str) -> bool {
+    match attribute {
+        "aria-activedescendant" | "aria-atomic" | "aria-autocomplete" | "aria-busy" | "aria-checked" | "aria-colcount" | "aria-colindex"
+            | "aria-colspan" | "aria-controls" | "aria-current" | "aria-details" | "aria-disabled" | "aria-errormessage" | "aria-expanded"
+            | "aria-flowto" | "aria-haspopup" | "aria-invalid" | "aria-keyshortcuts" | "aria-level" | "aria-live" | "aria-modal"
+            | "aria-multiline" | "aria-multiselectable" | "aria-orientation" | "aria-owns" | "aria-posinset" | "aria-pressed"
+            | "aria-readonly" | "aria-relevant" | "aria-required" | "aria-roledescription" | "aria-rowcount" | "aria-rowindex"
+            | "aria-rowspan" | "aria-selected" | "aria-setsize" | "aria-sort" | "aria-valuemax" | "aria-valuemin" | "aria-valuenow"
+            | "aria-valuetext" => true
+        _ => false
+    }
+}
+
+/// Whether a value needs no quotes.
+priv fn is_plain(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { return false }
+    }
+    true
+}

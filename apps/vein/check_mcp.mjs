@@ -87,7 +87,7 @@ async function checkCopies(base) {
   for (const path of ['/nested', '/attributes']) {
     await call('browser_navigate', { url: base + path })
     const began = Date.now()
-    for (const [name, args] of [['browser_extract', { schema: { 'x[]': 'section' } }], ['browser_markdown'], ['browser_snapshot']]) await call(name, args)
+    for (const [name, args] of [['browser_extract', { schema: { 'x[]': 'section' } }], ['browser_markdown'], ['browser_snapshot'], ['browser_accessibility_tree']]) await call(name, args)
     const seconds = (Date.now() - began) / 1000
     if (seconds > 10) same(`${path} does not hold up the server`, `${seconds} s`, 'under 10 s')
   }
@@ -100,6 +100,9 @@ async function checkTools(base) {
   same('nothing is open yet', await call('browser_snapshot'), 'Error: no page is open. Call browser_navigate first')
   same('no tabs', await call('browser_tab_list'), 'No tabs are open.')
   same('navigate', await call('browser_navigate', { url: base + '/' }), `Navigated to ${base}/ "Ana sayfa"`)
+  same('accessibility tree', await call('browser_accessibility_tree', { selector: 'input, button' }), '- textbox "Aranan" ref=e1-5 required=true\n- button "Bul" ref=e1-6\n')
+  same('accessibility tree of nothing', await call('browser_accessibility_tree', { selector: 'x-none' }), 'Nothing matches.')
+  has('accessibility tree cut', await call('browser_accessibility_tree', { max_chars: 30 }), '...(truncated, ')
   const snapshot = await call('browser_snapshot')
   same('snapshot', snapshot, `URL: ${base}/\nTitle: Ana sayfa\n
 ref=e1-1 a "İkinci" role=link
@@ -186,7 +189,7 @@ Merhaba dünya\n\nİstanbul ve istanbul\n\nİkinciagainOutTop\n\nbir\niki\n\nAra
   same('no answer is endless', (await call('browser_markdown', { max_chars: 1e9 })).slice(199_990), 'x'.repeat(10) + '\n...(truncated, 100000 more characters)')
   // Many requests at once are answered in order.
   const all = await Promise.all(Array.from({ length: 50 }, (_, i) => ask('tools/list', { _meta: meta }, `many-${i}`)))
-  same('many at once', all.filter((m) => m.result.tools.length === 22).length, 50)
+  same('many at once', all.filter((m) => m.result.tools.length === 23).length, 50)
   child.stdin.end()
   same('the end of the input ends the server', await closed, 0)
   has('--verbose goes to standard error', errors(), `vein: 200 ${base}/\n`)
@@ -196,7 +199,7 @@ async function checkPrivacy(base) {
   const { call, ask, child, closed } = start('--allow-private-network', '--no-cookies', '--same-origin-redirects')
   const { result } = await ask('tools/list', { _meta: meta })
   same('the list depends on startup options', `${result.cacheScope} ${result.ttlMs}`, 'private 0')
-  same('all other tools remain', result.tools.length, 19)
+  same('all other tools remain', result.tools.length, 20)
   for (const name of ['browser_get_cookies', 'browser_set_cookie', 'browser_clear_cookies']) {
     same(`${name} is not listed`, result.tools.some(t => t.name === name), false)
     same(`${name} is not callable`, await call(name), `-32602 Unknown tool: ${name}`)
@@ -215,7 +218,7 @@ async function checkProtocol(base) {
   let r = (await now.ask('server/discover', { _meta: meta })).result
   same('discover', `${r.resultType} ${r.supportedVersions} ${JSON.stringify(r.capabilities)} ${r._meta['io.modelcontextprotocol/serverInfo'].name}`, `complete ${VERSION} {"tools":{}} vein`)
   r = (await now.ask('tools/list', { _meta: meta })).result
-  same('every tool has a schema and a hint', r.tools.filter((t) => t.inputSchema.type === 'object' && t.description && typeof t.annotations.readOnlyHint === 'boolean').length, 22)
+  same('every tool has a schema and a hint', r.tools.filter((t) => t.inputSchema.type === 'object' && t.description && typeof t.annotations.readOnlyHint === 'boolean').length, 23)
   same('an unknown tool', await now.call('browser_fly'), '-32602 Unknown tool: browser_fly')
   same('private addresses', await now.call('browser_navigate', { url: base }), 'Error: 127.0.0.1 is on a private network. --allow-private-network allows that')
   same('a tool cannot allow them', await now.call('browser_navigate', { url: base, allow_private: true }), 'Error: 127.0.0.1 is on a private network. --allow-private-network allows that')
@@ -235,7 +238,7 @@ async function checkProtocol(base) {
   r = (await old.ask('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'check', version: '1' } })).result
   same('handshake', `${r.protocolVersion} ${r.serverInfo.name}`, '2025-11-25 vein')
   old.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-  same('tools after a handshake', (await old.ask('tools/list')).result.tools.length, 22)
+  same('tools after a handshake', (await old.ask('tools/list')).result.tools.length, 23)
   same('a call after a handshake', await old.call('browser_navigate', { url: base + '/' }, {}), `Navigated to ${base}/ "Ana sayfa"`)
   same('a slow page', await old.call('browser_navigate', { url: base + '/slow' }, {}), 'Error: 127.0.0.1: the request took too long')
   const { result } = await old.ask('tools/call', { name: 'browser_count', arguments: {} })

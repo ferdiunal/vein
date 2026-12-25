@@ -35,7 +35,7 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
 | `pkg/browser` | Pages, frames, navigation | |
-| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON and Markdown output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients |
+| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON, Markdown and accessibility output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients |
 | `pkg/mcp` | The server side of the Model Context Protocol, without input or output | done |
 | `pkg/cdp` | DevTools protocol server | |
 | `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |
@@ -92,7 +92,21 @@ so the page is not loaded. The flag does not restrict the first URL or replace p
 
 `--no-cookies` ignores `Set-Cookie` ([RFC 6265 §5.2](https://www.rfc-editor.org/rfc/rfc6265#section-5.2))
 and skips the jar when building a request. An explicit `Cookie` header conflicts with the option.
-This is not an anonymous mode: a site still sees the network address and other request headers.
+`--cookie` and `--cookies` fill the jar before the first request, so the rules for domains, paths, `Secure`
+and expiry hold. Unlike a `Cookie` header, which ends at the first other origin, they follow a redirect within
+their site, and no further. Nobody says whether a cookie from `--cookie` was for one host or for all. Sharing one
+cookie would leave the old value next to the new one when a host renews it. So every host of the site gets a copy
+before the first request there: a host replaces its own copy alone, and a cookie for the whole site ends them all. `mcp` has neither option: its client can read every
+cookie, and a page can talk to that client.
+
+`--no-cookies` is not an anonymous mode: a site still sees the network address and other request headers.
+
+**`--profile` must not harm the profile.** Tools that drive Chrome start it with a fixed key, and Chrome then
+deletes every cookie that it cannot read. So the helper leaves the key to the keyring, and Chrome first has
+to keep every cookie of a copy. The data folder is a new one with a link to the profile: a copy that was
+taken while Chrome ran still has the lock of that Chrome, and nothing is written next to the profile. Chrome goes on
+with the last session, because many sign-ins end with it. The proxy lets nothing out until the old tabs are closed.
+Chrome's own folder is refused, since Chrome protects it from being driven, and a link would get around that.
 
 **`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
 `robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow

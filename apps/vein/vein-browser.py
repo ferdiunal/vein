@@ -1,14 +1,21 @@
-"""Opens a page in an isolated Chrome session and pipes its address and DOM to Vein.
+"""Opens a page in Chrome and pipes its address and DOM to Vein. The session is empty and ends with the page,
+unless a profile is given.
 
-    python3 vein-browser.py URL SECONDS [--show-browser]
+    python3 vein-browser.py URL SECONDS [--show-browser] [--profile FOLDER]
 """
 import ipaddress
 import os
+import re
+import shutil
 import socket
 import socketserver
+import sqlite3
 import sys
 import threading
-from time import monotonic
+from contextlib import closing, contextmanager, suppress
+from glob import glob
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 
 
@@ -64,7 +71,8 @@ class Tunnel(socketserver.StreamRequestHandler):
             while self.rfile.readline(4096).strip():
                 pass
             address = urlsplit("//" + target)
-            server = connect(address.hostname) if method == "CONNECT" and address.port == 443 else None
+            is_allowed = self.server.is_open.is_set() and method == "CONNECT" and address.port == 443
+            server = connect(address.hostname) if is_allowed else None
             if server is None:
                 self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
@@ -79,6 +87,172 @@ class Tunnel(socketserver.StreamRequestHandler):
 
 class Proxy(socketserver.ThreadingTCPServer):
     daemon_threads = True
+
+    def __init__(self, *args):
+        self.is_open = threading.Event()
+        super().__init__(*args)
+
+
+# Where browsers of this family keep the folders that they work in, each with its channels.
+LIVE = [name + channel for name, channels in {
+    "google-chrome": ["-beta", "-unstable", "-canary", "-for-testing"], "chromium": ["-browser", "-dev"],
+    "BraveSoftware/Brave-Browser": ["-Beta", "-Dev", "-Nightly"], "microsoft-edge": ["-beta", "-dev", "-canary"],
+    "vivaldi": ["-snapshot"], "opera": ["-beta", "-developer"]}.items() for channel in ["", *channels]]
+
+
+def live_folders():
+    """The folders that browsers of this person work in, without links."""
+    bases = [os.environ.get("CHROME_CONFIG_HOME"), os.environ.get("XDG_CONFIG_HOME"), os.path.expanduser("~/.config"),
+             *glob(os.path.expanduser("~/.var/app/*/config")), *glob(os.path.expanduser("~/snap/*/common"))]
+    for folder in [os.path.join(base, name) for base in bases if base for name in LIVE]:
+        if os.path.isdir(folder):
+            yield os.path.realpath(folder)
+            # A profile in it can be a link to somewhere else.
+            if os.access(folder, os.R_OK | os.X_OK):
+                yield from (os.path.realpath(entry) for entry in os.scandir(folder) if entry.is_symlink())
+
+
+def find_profile(folder):
+    """The folder of one profile. `folder` is that itself, or a data folder of Chrome with profiles in it."""
+    folder = os.path.realpath(folder)
+    if not os.path.isfile(os.path.join(folder, "Preferences")):
+        names = os.listdir(folder) if os.path.isdir(folder) else []
+        found = sorted(n for n in names if re.fullmatch(r"Default|Profile \d+", n)
+                       and os.path.isfile(os.path.join(folder, n, "Preferences")))
+        if not found:
+            raise RuntimeError("--profile found no Chrome profile there.")
+        if len(found) > 1 and "Default" not in found:
+            raise RuntimeError(f"--profile needs one of the profiles in that folder: {', '.join(found)}.")
+        folder = os.path.realpath(os.path.join(folder, found[0]))
+    # Chrome refuses to be driven in its own folder, to protect the sessions there.
+    if any(folder == live or folder.startswith(live + os.sep) for live in live_folders()):
+        raise RuntimeError("That is the browser's own folder. Close it, copy the folder and give --profile the copy.")
+    if not os.access(folder, os.R_OK | os.W_OK | os.X_OK):
+        raise RuntimeError("--profile needs a folder that you can write to.")
+    return folder
+
+
+def has_open(profile):
+    """Whether the Chrome that locked the folder really works there. A copied folder still has the old lock."""
+    try:
+        pid = os.readlink(os.path.join(os.path.dirname(profile), "SingletonLock")).rpartition("-")[2]
+        files = f"/proc/{int(pid)}/fd"
+        return any(os.path.realpath(os.path.join(files, n)).startswith(profile + os.sep) for n in os.listdir(files))
+    except (OSError, ValueError):
+        return False
+
+
+def encrypted_cookies(file, seconds):
+    """The cookies in a copy that Chrome needs a key for and that are good for so many seconds."""
+    until = int((time() + 11_644_473_600 + seconds) * 1_000_000)  # Chrome counts from 1601.
+    try:
+        with closing(sqlite3.connect(file)) as db, db:
+            # In a copy without the rest of the profile, Chrome would drop those that end with the session.
+            db.execute("UPDATE cookies SET expires_utc = ?, has_expires = 1, is_persistent = 1 WHERE expires_utc = 0",
+                       (until + 86_400_000_000,))
+            return set(db.execute("SELECT host_key, name, path, creation_utc FROM cookies"
+                                  " WHERE expires_utc > ? AND length(encrypted_value) > 0", (until,)))
+    except sqlite3.Error:
+        raise RuntimeError("The cookies of this profile are damaged. Close Chrome and copy the folder again.") from None
+
+
+@contextmanager
+def persistent(pw, profile, options):
+    """Chrome with a profile. Its data folder is a new one that links to the profile, so that nothing else is
+    written next to it.
+    """
+    with TemporaryDirectory(prefix="vein-", ignore_cleanup_errors=True) as data:
+        state = os.path.join(os.path.dirname(profile), "Local State")
+        if os.path.isfile(state):
+            shutil.copyfile(state, os.path.join(data, "Local State"))
+        os.symlink(profile, os.path.join(data, "Default"))
+        context = pw.chromium.launch_persistent_context(
+            # Many sign-ins are cookies that end with the session, so it has to go on.
+            data, **{**options, "args": [*options["args"], "--profile-directory=Default", "--restore-last-session"]},
+            # With these, Chrome cannot read the cookies of a person, and deletes them.
+            ignore_default_args=["--password-store=basic", "--use-mock-keychain"])
+        try:
+            yield context
+        finally:
+            context.close()
+
+
+def check_cookies(pw, profile, options):
+    """Chrome deletes cookies that it has no key for. So it has to show on a copy that it keeps them all."""
+    for name in ("Cookies", "Network/Cookies"):
+        file = os.path.join(profile, name)
+        if not os.path.isfile(file) or not os.path.getsize(file):
+            continue
+        with TemporaryDirectory(prefix="vein-", ignore_cleanup_errors=True) as folder:
+            copy = os.path.join(folder, "Default", name)
+            os.makedirs(os.path.dirname(copy))
+            # What Chrome was writing when the folder was copied is still in the other files.
+            for end in ("", "-journal", "-wal"):
+                if os.path.isfile(file + end):
+                    shutil.copyfile(file + end, copy + end)
+            state = os.path.join(os.path.dirname(profile), "Local State")
+            if os.path.isfile(state):
+                shutil.copyfile(state, os.path.join(folder, "Local State"))
+            encrypted = encrypted_cookies(copy, 120)  # One that ends meanwhile proves nothing.
+            if not encrypted:
+                continue
+            with persistent(pw, os.path.join(folder, "Default"), {**options, "headless": True}) as context:
+                has_cookies = bool(context.cookies())  # Chrome does not look for them everywhere.
+            if not has_cookies or not encrypted <= encrypted_cookies(copy, 0):
+                raise RuntimeError("Chrome cannot read all cookies of this profile and would delete them. Their key is in the "
+                                   "keyring of the computer and user they come from. Unlock it, or export the cookies there "
+                                   "and use --cookies.")
+
+
+def close_others(chrome):
+    """Closes the tabs of the last time before they load anything. Playwright learns of them one by one, so this asks
+    Chrome itself.
+    """
+    own = chrome.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+    quiet = 0
+    for _ in range(200):
+        others = [t["targetId"] for t in chrome.send("Target.getTargets")["targetInfos"]
+                  if t["type"] == "page" and t["targetId"] != own]
+        for other in others:
+            with suppress(Exception):  # It may be gone by now.
+                chrome.send("Target.closeTarget", {"targetId": other})
+        quiet = 0 if others else quiet + 1
+        if quiet == 3:
+            return
+        sleep(0.05)
+    raise RuntimeError("Chrome keeps the tabs of the last time open. Close them in Chrome first.")
+
+
+@contextmanager
+def session(pw, profile, gate, **options):
+    """A page in Chrome. The way out opens at `gate`, once there is no other page."""
+    limits = {"service_workers": "block", "accept_downloads": False}
+    if profile is None:
+        browser = pw.chromium.launch(**options)
+        try:
+            gate.set()
+            yield browser.new_context(**limits).new_page()
+        finally:
+            browser.close()
+        return
+    import fcntl
+    profile = find_profile(profile)
+    lock = os.open(profile, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another Vein uses this profile.") from None
+        if has_open(profile):
+            raise RuntimeError("Chrome uses this profile. Close it first.")
+        check_cookies(pw, profile, options)
+        with persistent(pw, profile, {**options, **limits}) as context:
+            page = context.new_page()
+            close_others(context.new_cdp_session(page))
+            gate.set()
+            yield page
+    finally:
+        os.close(lock)
 
 
 # Nothing here clicks a check or submits a form. In a window, the visitor can do that. The status is the one
@@ -149,7 +323,7 @@ CAPTURE = r"""
 """
 
 
-def render(url, seconds, visible):
+def render(url, seconds, visible, profile=None):
     deadline = monotonic() + seconds
 
     def left():
@@ -169,12 +343,10 @@ def render(url, seconds, visible):
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                channel="chrome", headless=not visible, chromium_sandbox=True, timeout=left(),
-                args=["--webrtc-ip-handling-policy=disable_non_proxied_udp"],  # Calls would go around the proxy.
-                proxy={"server": f"http://127.0.0.1:{proxy.server_address[1]}"})
-            try:
-                page = browser.new_context(service_workers="block", accept_downloads=False).new_page()
+            with session(
+                    pw, profile, proxy.is_open, channel="chrome", headless=not visible, chromium_sandbox=True, timeout=left(),
+                    args=["--webrtc-ip-handling-policy=disable_non_proxied_udp"],  # Calls would go around the proxy.
+                    proxy={"server": f"http://127.0.0.1:{proxy.server_address[1]}"}) as page:
                 if visible and sys.stderr.isatty():
                     print("Complete any verification in the browser window.", file=sys.stderr)
                 response = page.goto(url, wait_until="domcontentloaded", timeout=left())
@@ -196,8 +368,6 @@ def render(url, seconds, visible):
                 if len(html) > 32 * 1024 * 1024:
                     raise RuntimeError("Rendered HTML exceeds 32 MiB.")
                 return address, html
-            finally:
-                browser.close()
     except TimeoutError:
         hint = "" if visible else " If verification is needed, try --show-browser."
         raise RuntimeError("The page timed out." + hint) from None
@@ -207,7 +377,8 @@ def render(url, seconds, visible):
 
 if __name__ == "__main__":
     try:
-        address, html = render(sys.argv[1], int(sys.argv[2]), "--show-browser" in sys.argv)
+        own = sys.argv[sys.argv.index("--profile") + 1] if "--profile" in sys.argv else None
+        address, html = render(sys.argv[1], int(sys.argv[2]), "--show-browser" in sys.argv, own)
         sys.stdout.buffer.write(address.encode("utf-8") + b"\n")
         sys.stdout.buffer.write(html)
     except (RuntimeError, ValueError, OSError) as error:

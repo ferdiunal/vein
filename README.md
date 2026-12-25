@@ -56,8 +56,8 @@ and uses the URL to resolve links. It makes no network requests.
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--select`, `--require` and `--output`.
-The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
+`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--accessibility`, `--select`, `--require` and
+`--output`. The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 `--select 'script[type="application/ld+json"]' --dump content`.
 
 | Option | What it does |
@@ -65,7 +65,8 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--dump html\|text\|content\|links` | Parsed HTML (default), visible text, DOM `textContent` or links |
 | `--json` | Print the page as a single JSON value. Same as `--dump json` |
 | `--markdown` | Print Markdown. Same as `--dump markdown` |
-| `--browser` | Open the page in Chrome, without a window, for JSON or Markdown |
+| `--accessibility` | Print the [accessibility tree](#accessibility-tree). Same as `--dump accessibility` |
+| `--browser` | Open the page in Chrome, without a window, for JSON, Markdown or the accessibility tree |
 | `--show-browser` | The same with a window, to pass a recognised verification yourself |
 | `--no-browser` | Use Vein's HTTP client only, without Chrome or Python. This is the default |
 | `--select CSS` | Print only the elements that match |
@@ -73,14 +74,22 @@ The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 | `--output FILE`, `-o` | Write to a file |
 | `--timeout SECONDS` | One limit for everything together. The default is 30 |
 | `--browser-headers` | Send Chrome's user agent, client hints and navigation headers |
+| `--profile FOLDER` | Open the page in Chrome with your own profile. See [below](#use-your-own-chrome-profile) |
 | `--header "Name: value"` | Add or replace a header. Can be repeated |
+| `--cookie "name=value"` | A cookie for the site of the URL, subdomains included. Can be repeated, and takes `a=1; b=2` |
+| `--cookies FILE` | Start with the cookies of a browser: exported JSON or a `cookies.txt`. Each goes only to its own site |
 | `--user-agent TEXT` | Override the user agent, including with `--browser-headers` |
 | `--proxy URL` | `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h` |
 | `--obey-robots` | Do not fetch what the site's `robots.txt` forbids |
 | `--same-origin-redirects` | Stop before following a redirect to another scheme, host or effective port, including for `robots.txt` |
-| `--no-cookies` | Ignore `Set-Cookie` and send no cookies. Cannot be combined with a `Cookie` header |
+| `--no-cookies` | Ignore `Set-Cookie` and send no cookies. Cannot be combined with `--cookie`, `--cookies` or a `Cookie` header |
 | `--allow-private-network` | Allow addresses such as `127.0.0.1` and `192.168.0.1` |
 | `--verbose`, `-v` | Print every request and its status on standard error |
+
+Cookies given with `--cookie` and `--cookies` are kept with the ones that the site sets on the way. When a host
+sets or removes a cookie that you gave with `--cookie`, that counts there. `--cookie` wins over the file, which
+Vein never changes. Cookies can hold your session: anyone with them is signed in as you. Prefer the file for
+those, since other users of the computer can see a command line. In `vein mcp`, use the `browser_set_cookie` tool instead.
 
 Vein exits with 0 on success, 1 on failure or a partial page, and 2 for a command line error.
 HTTP status alone does not determine success. A sign-in page can return 200, for example.
@@ -119,7 +128,7 @@ JavaScript. Markdown keeps headings, lists, links, code with its language, image
 a description, and tables. Tables that only arrange a page are read through as text. Use
 `--select` to print only a part of the page.
 
-JSON and Markdown requests use browser headers. Vein fetches the HTML directly and does not
+JSON, Markdown and accessibility requests use browser headers. Vein fetches the HTML directly and does not
 start Chrome by itself. Add `--browser` for a page that builds itself with JavaScript. HTTP
 errors and detected verification pages produce a nonzero exit status and no result.
 
@@ -129,14 +138,59 @@ Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Us
 pages that Vein recognises as a verification and for HTTP errors. Any other page, such as a
 sign-in page that answers 200, is printed as it is. Chrome's connections go through a proxy
 inside the helper, which only allows public addresses on port 443. Chrome cannot follow custom
-network options, including `--obey-robots`, so Vein refuses the two together. Offline `parse`
-never launches Chrome.
+network options, including `--cookies` and `--obey-robots`, so Vein refuses the two together. Offline
+`parse` never launches Chrome.
 
 In Chrome, Vein scrolls to the end of the page before it reads it, so parts that load on
 scrolling are included. This takes about ten seconds at most, or half of the time left if
 that is shorter. Vein then leaves out text that the page keeps off the screen with
 `display: none`, such as messages, templates and menus. A closed section stays if it has a
 filled table, two headings or a control that opens it.
+
+### Accessibility tree
+
+`--accessibility` prints what a screen reader gets: the role and name of each element, its ARIA states, `tabindex`,
+where links lead and what fields hold. It helps to test a page or to let a program find its way in it.
+
+```sh
+echo '<nav aria-label="Main"><a href="/tea" aria-current="page">Tea</a></nav>
+<label>Email <input type="email" required></label><button aria-expanded="false">More</button>' |
+  vein parse https://example.com/ --accessibility
+```
+
+```text
+- document "" url="https://example.com/"
+  - navigation "Main"
+    - link "Tea" url="https://example.com/tea" current=page
+  - text "Email"
+  - textbox "Email" type="email" required=true
+  - button "More" expanded=false
+```
+
+A box without a role of its own appears as `generic` when it has a `tabindex` or an ARIA attribute. Elements with
+`hidden` or `aria-hidden="true"` are left out, as is what is in a closed `<details>` or `<dialog>`. The value of a
+password field is never shown. The tree comes from the HTML and not from Chrome's own tree, so it does not know what
+a style sheet hides unless you add `--browser`.
+
+### Use your own Chrome profile
+
+With `--profile`, Chrome opens the page with the cookies, sign-ins and site data of a profile of yours. Close
+Chrome, copy its folder once, and give Vein the copy:
+
+```sh
+cp -r ~/.config/google-chrome/. my-chrome
+vein fetch https://example.com/account --markdown --profile my-chrome
+```
+
+- Vein takes the profile called `Default`. For another one, name its folder: `--profile "my-chrome/Profile 1"`.
+- What a site changes stays in the copy, so a renewed sign-in or a check that you passed with `--show-browser`
+  also counts next time. One Vein can use a profile at a time.
+- Chrome does not let programs work in its own folder, so Vein refuses `~/.config/google-chrome` itself, and those
+  of other browsers of its family.
+- Chrome encrypts cookies with the keyring of your computer. The copy works for you on that computer only.
+  Elsewhere Vein refuses it, since Chrome would delete the cookies. Export them and use `--cookies` there.
+- Extensions stay off, and tabs of the last time are closed before they load.
+- Whoever has the folder can be signed in as you. Keep it private and out of repositories.
 
 ## Use it from an AI assistant
 
@@ -154,12 +208,12 @@ For Claude Desktop and most other clients, add this to their configuration file:
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-A page is loaded once and can then be asked many questions. By default there are 22 tools:
+A page is loaded once and can then be asked many questions. By default there are 23 tools:
 
 | To | Tools, each starting with `browser_` |
 |---|---|
 | Open pages | `navigate`, `back`, `forward`, `reload` |
-| Read a page | `snapshot`, `markdown`, `links`, `search`, `extract`, `count`, `get_attribute` |
+| Read a page | `snapshot`, `markdown`, `accessibility_tree`, `links`, `search`, `extract`, `count`, `get_attribute` |
 | Find controls | `interactive_elements`, `detect_forms` |
 | Work with tabs | `tab_new`, `tab_list`, `tab_switch`, `tab_close`, `close` |
 | Look behind the page | `network_requests`, `get_cookies`, `set_cookie`, `clear_cookies` |

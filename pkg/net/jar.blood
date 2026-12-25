@@ -36,7 +36,8 @@ priv struct Cookie {
 /// call traps. So do nothing in the block but call the jar.
 ///
 /// A lookup returns cookies in a fixed order: domains as they came in, except that removing one can
-/// move another, and within a domain the cookie written longest ago first.
+/// move another, and within a domain the cookie written longest ago first. A header puts those with the
+/// longest path first (RFC 6265 5.4), since servers often read only the first cookie of a name.
 pub struct CookieJar {
     /// The cookies of each domain, the one written longest ago first. No list is empty.
     priv domains: std.SecureMap<str, Vec<Cookie>>
@@ -71,28 +72,41 @@ priv fn find_cookie(cookies: Vec<Cookie>, name: str, path: str) -> Option<u64> {
 
 // ---- Writing ----
 
+/// Which cookie a response stored or removed.
+pub struct CookieChange {
+    pub name: str
+    pub domain: str
+    pub path: str
+    pub host_only: bool
+}
+
 /// Stores the cookie of one `Set-Cookie` header from a response at `url`, or drops it when the rules
 /// say so. One that is already expired removes the cookie it names.
 pub fn CookieJar.set_cookie(mut jar: CookieJar, text: str, url: std.url.Url) needs { std.sys.Clock } {
+    let _ = store_cookie(mut jar, text, url, false)
+}
+
+/// Like [[CookieJar.set_cookie]], and says what happened. `.None` when the rules dropped the header.
+pub fn CookieJar.take_set_cookie(mut jar: CookieJar, text: str, url: std.url.Url) -> Option<CookieChange> needs { std.sys.Clock } {
     store_cookie(mut jar, text, url, false)
 }
 
 /// Assigns `document.cookie`. A script can neither make, replace nor remove an `HttpOnly` cookie.
 pub fn CookieJar.set_cookie_from_js(mut jar: CookieJar, text: str, url: std.url.Url) needs { std.sys.Clock } {
-    store_cookie(mut jar, text, url, true)
+    let _ = store_cookie(mut jar, text, url, true)
 }
 
-priv fn store_cookie(mut jar: CookieJar, text: str, url: std.url.Url, from_script: bool) needs { std.sys.Clock } {
+priv fn store_cookie(mut jar: CookieJar, text: str, url: std.url.Url, from_script: bool) -> Option<CookieChange> needs { std.sys.Clock } {
     let now = unix_now()
-    let .Some(asked) = parse_set_cookie(text, now) else { return }
-    if !prefix_allows(asked.name, asked.secure, asked.domain is .Some(_), asked.path) { return }
+    let .Some(asked) = parse_set_cookie(text, now) else { return .None }
+    if !prefix_allows(asked.name, asked.secure, asked.domain is .Some(_), asked.path) { return .None }
     let path = match asked.path { .Some(p) => p.clone(), .None => default_cookie_path(url.path) }
-    let .Some((domain, host_only)) = resolve_cookie_domain(url.host, asked.domain) else { return }
+    let .Some((domain, host_only)) = resolve_cookie_domain(url.host, asked.domain) else { return .None }
 
     let from_secure = is_secure_context(url)
-    if asked.secure && !from_secure || asked.same_site is .None && !asked.secure { return }
-    if !from_secure && hides_secure_cookie(jar, asked.name, domain, path) { return }
-    if from_script && (asked.http_only || is_http_only(jar, domain, asked.name, path)) { return }
+    if asked.secure && !from_secure || asked.same_site is .None && !asked.secure { return .None }
+    if !from_secure && hides_secure_cookie(jar, asked.name, domain, path) { return .None }
+    if from_script && (asked.http_only || is_http_only(jar, domain, asked.name, path)) { return .None }
 
     let cookie = Cookie {
         name: asked.name
@@ -104,7 +118,9 @@ priv fn store_cookie(mut jar: CookieJar, text: str, url: std.url.Url, from_scrip
         expires: asked.expires
         same_site: asked.same_site
     }
+    let change = CookieChange { name: cookie.name.clone(), domain: domain.clone(), path: cookie.path.clone(), host_only }
     if is_expired(cookie, now) { remove_cookie(mut jar, domain, cookie.name, cookie.path) } else { insert_cookie(mut jar, domain, move cookie, now) }
+    .Some(change)
 }
 
 /// Whether a response over plain HTTP would replace or shadow a `Secure` cookie (RFC 6265bis). This
@@ -234,7 +250,7 @@ priv fn cookies_for(jar: CookieJar, url: std.url.Url, context: SameSiteContext, 
     let is_secure = is_secure_context(url)
     let domains = jar.domains.keys_view()
     let lists = jar.domains.values_view()
-    let out: str = ""
+    let found: Vec<(u64, str)> = []
     for i in 0..domains.len() {
         if !domain_matches(url.host, domains[i]) { continue }
         let is_host = url.host.eq_ignore_ascii_case(domains[i])
@@ -247,13 +263,15 @@ priv fn cookies_for(jar: CookieJar, url: std.url.Url, context: SameSiteContext, 
                 .CrossSite => cookie.same_site is .None
             }
             if !may_cross || !cookie_path_matches(url.path, cookie.path) { continue }
-            if !out.is_empty() { out.push("; ") }
-            if !cookie.name.is_empty() {
-                out.push(cookie.name)
-                out.push("=")
-            }
-            out.push(cookie.value)
+            let pair = if cookie.name.is_empty() { cookie.value.clone() } else { "${cookie.name}=${cookie.value}" }
+            found.push((cookie.path.len(), pair))
         }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: str = ""
+    for (_, pair) in found {
+        if !out.is_empty() { out.push("; ") }
+        out.push(pair)
     }
     out
 }

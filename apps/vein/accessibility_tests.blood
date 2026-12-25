@@ -1,0 +1,235 @@
+/// Tests of the accessibility tree.
+namespace vein
+
+priv fn tree_of(body: str) -> str needs { std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let page = Page { url: std.url.parse("https://site.example/dir/page")?, status: 200, content_type: .None, body: std.bytes.of_str(body) }
+    let d = read_document(page, html.parse_html(body))?
+    let out = accessibility(d, [d.tree.document()], false, std.u64.MAX)
+    out.replace("- document \"\" url=\"https://site.example/dir/page\"\n", "")
+}
+
+test "landmarks and structure" {
+    provide { std.sys.Host } {
+        assert tree_of("<header>A</header><main><article><header>B</header><h2>C <a href=c>D</a></h2></article></main><nav><ul><li>E</ul></nav><section>F</section><section aria-label=G>H</section><footer>I</footer>")? == """
+  - banner
+    - text "A"
+  - main
+    - article
+      - text "B"
+      - heading "C D" level=2
+        - link "D" url="https://site.example/dir/c"
+  - navigation
+    - list
+      - listitem
+        - text "E"
+  - text "F"
+  - region "G"
+    - text "H"
+  - contentinfo
+    - text "I"
+
+"""
+    }
+}
+
+test "names, values and states of fields" {
+    provide { std.sys.Host } {
+        assert tree_of("<form><label>Mail <input type=email required aria-describedby=h aria-invalid=true placeholder=x@y></label><p id=h>Never shared</p><input type=password value=hush title=Key><input type=hidden value=no><label for=o>Yes</label><input type=checkbox id=o checked disabled><select aria-label=L><option>a<option selected>b</select><textarea title=N>t\n u</textarea><button tabindex=3 aria-haspopup=menu>Go</button></form>")? == """
+  - text "Mail"
+  - textbox "Mail" type="email" required=true invalid=true placeholder="x@y" description="Never shared"
+  - text "Never shared"
+  - textbox "Key" type="password"
+  - text "Yes"
+  - checkbox "Yes" checked=true disabled=true
+  - combobox "L" value="b"
+    - option "a"
+    - option "b" selected=true
+  - textbox "N" value="t u"
+  - button "Go" haspopup=menu tabindex=3
+
+"""
+    }
+}
+
+test "tables, groups and pictures" {
+    provide { std.sys.Host } {
+        assert tree_of("<table><caption>T</caption><tr><th>A<th scope=row>B<tr><td>1<td>2</table><fieldset><legend>S</legend><input type=radio></fieldset><details open><summary>Q</summary>R</details><img src=a><img src=b alt=''><img src=c alt=C><hr>")? == """
+  - table "T"
+    - caption "T"
+    - row
+      - columnheader "A"
+      - rowheader "B"
+    - row
+      - cell "1"
+      - cell "2"
+  - group "S"
+    - text "S"
+    - radio checked=false
+  - group
+    - button "Q" expanded=true
+    - text "R"
+  - img
+  - img "C"
+  - separator
+
+"""
+    }
+}
+
+test "roles, states and tabindex of plain boxes" {
+    provide { std.sys.Host } {
+        assert tree_of("<div tabindex=0>A</div><div tabindex=-1></div><div aria-live=polite>B</div><div role=none>C</div><div role=tab aria-selected=true aria-controls='x y' tabindex=0>D<i>E</i></div><div role=heading aria-level=4>F</div><div>G</div><span aria-hidden=true>H</span><div hidden>I</div><div data-vein-off-screen>J</div>")? == """
+  - generic tabindex=0
+    - text "A"
+  - generic tabindex=-1
+  - generic live=polite
+    - text "B"
+  - text "C"
+  - tab "DE" selected=true controls="x y" tabindex=0
+  - heading "F" level=4
+  - text "G"
+
+"""
+    }
+}
+
+test "names of icons and of what refers to another element" {
+    provide { std.sys.Host } {
+        assert tree_of("<button><span aria-hidden=true>x</span><span>Close</span></button><a href=/c><svg role=img aria-label=Cart></svg></a><button><svg><title>Search</title></svg></button><a href=/b><i role=img aria-label=Basket></i> 3</a><svg></svg><b id=h hidden>Out of sight</b><button aria-labelledby='h no'>q</button><a href=/t aria-label='Buy tea'>Click here</a>")? == """
+  - button "Close"
+  - link "Cart" url="https://site.example/c"
+    - img "Cart"
+  - button "Search"
+    - img "Search"
+  - link "Basket 3" url="https://site.example/b"
+    - img "Basket"
+  - button "Out of sight"
+    - text "q"
+  - link "Buy tea" url="https://site.example/t"
+    - text "Click here"
+
+"""
+    }
+}
+
+test "roles as Chrome gives them" {
+    provide { std.sys.Host } {
+        assert tree_of("<table><tr><th>Weight<td>223 g</table><table role=presentation><tr><td>Left<td>Right</table><ul role=none><li>One</ul><table role=grid><tr><td>1</table><h2 role=title>Head</h2><i role='foo button'>Go</i><a href=/x role=none>X</a><select aria-label=Z size=3><optgroup label=G><option>a</select><input list=l aria-label=S><iframe title=Map></iframe><hr role=heading>")? == """
+  - table
+    - row
+      - rowheader "Weight"
+      - cell "223 g"
+  - text "Left"
+  - text "Right"
+  - text "One"
+  - grid
+    - row
+      - gridcell "1"
+  - heading "Head" level=2
+  - button "Go"
+  - link "X" url="https://site.example/x"
+  - listbox "Z"
+    - group "G"
+      - option "a"
+  - combobox "S"
+  - iframe "Map"
+  - heading level=2
+
+"""
+    }
+}
+
+test "what is closed or switched off" {
+    provide { std.sys.Host } {
+        assert tree_of("<details><summary>More</summary><p>Inside</details><dialog>Secret</dialog><dialog open aria-label=D>Shown</dialog><fieldset disabled><legend><button>A</button></legend><button>B</button></fieldset><a href=/x disabled>Buy</a><progress value=3 aria-label=P></progress><p>End")? == """
+  - group
+    - button "More" expanded=false
+  - dialog "D"
+    - text "Shown"
+  - group "A" disabled=true
+    - button "A"
+    - button "B" disabled=true
+  - link "Buy" url="https://site.example/x"
+  - progressbar "P" value="3"
+  - text "End"
+
+"""
+    }
+}
+
+test "a label hides no text" {
+    provide { std.sys.Host } {
+        assert tree_of("<table><tr><td><span aria-label=Price>223 TL</span></table><a href=/t><h3>Tea</h3><span aria-label=Price>5 TL</span></a><button aria-label=Add>7 TL</button><div role=img aria-label=Chart>9 TL</div><div role=button>Card <a href=/c>More</a></div>")? == """
+  - table
+    - row
+      - cell "Price"
+        - generic "Price"
+          - text "223 TL"
+  - link "Tea Price" url="https://site.example/t"
+    - heading "Tea" level=3
+    - generic "Price"
+      - text "5 TL"
+  - button "Add"
+    - text "7 TL"
+  - img "Chart"
+    - text "9 TL"
+  - button "Card More"
+    - link "More" url="https://site.example/c"
+
+"""
+        assert tree_of("<ul role=tree><li role=treeitem>Fruit<ul role=group><li role=treeitem>Apple</ul></ul>")? == """
+  - tree
+    - treeitem "Fruit"
+      - group
+        - treeitem "Apple"
+
+"""
+    }
+}
+
+test "text that a name does not hold comes below it" {
+    provide { std.sys.Host } {
+        let blank = std.text.repeat(" ", 300_000)
+        assert tree_of("<a href=x>$blank Tea</a>")?.contains("Tea")
+        let out = tree_of("<table><tr><td>${std.text.repeat("<p> </p>", 3_000)}<p>Last")?
+        assert out.contains("- text \"Last\"")
+    }
+}
+
+test "many elements with one name end soon" {
+    provide { std.sys.Host } {
+        let page = "<div id=e>${std.text.repeat("<i></i>", 2_000)}</div>${std.text.repeat("<section aria-labelledby='e e e e'></section>", 20_000)}"
+        assert tree_of(page)? == ""
+        let missing: str = ""
+        for i in 0..20_000 { missing.push("<b role=link aria-labelledby='q$i w$i e$i r$i'></b><i id=x$i></i>") }
+        assert tree_of(missing)?.lines().len() == 20_000
+        let long = std.text.repeat("long ", 200_000)
+        assert tree_of("${std.text.repeat("<b role=link>", 3_000)}<i aria-label='$long'></i>")?.contains("long long")
+    }
+}
+
+test "a page cannot write lines of its own" {
+    provide { std.sys.Host } {
+        assert tree_of("<div role='x\n- y' tabindex='0\n- a' aria-live='a\n- b' aria-ref=e1-1 aria-url=x aria-current='c d' aria-label='q\"\n- c'>t</div>")? == """
+  - generic "q\\" - c" live="a - b" current="c\\u2028d"
+    - text "t"
+
+"""
+    }
+}
+
+test "a long name does not swallow the text" {
+    provide { std.sys.Host } {
+        let long = std.text.repeat("word ", 300)
+        let out = tree_of("<a href=x>$long<b>end</b></a>")?
+        assert out.contains("- text \"word ") && out.contains("end\"\n")
+    }
+}
+
+test "deep and wide pages end" {
+    provide { std.sys.Host } {
+        let deep = tree_of(std.text.repeat("<div role=group>", 20_000))?
+        assert deep.len() < 20_000 * (2 * MAX_INDENT + 20)
+        assert tree_of(std.text.repeat("<div role=heading>x", 3_000))?.lines().len() >= 3_000
+    }
+}

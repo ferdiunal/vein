@@ -33,7 +33,7 @@ priv fn looks_up_any(o: Options) -> bool needs { std.sys.Env } {
 }
 
 /// The URL is only a base for relative links. No network services are available here.
-priv fn parse_stdin(o: Options, base: std.url.Url) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn parse_stdin(o: Options, base: std.url.Url) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     match move try std.sys.Stdio.read_all_bytes(104_857_600) {
         .Err(e) => if e.kind is .Invalid { report("standard input exceeds 100 MiB") } else { report("cannot read standard input") }
         .Ok(bytes) => {
@@ -48,7 +48,7 @@ priv fn fetch(asked: Options) -> u8
     let o = asked.clone()
     if ssrf.env_allows_private_network() { o.allow_private = true }
     try {
-        let trail = Trail { jar: net.CookieJar.new()? }
+        let trail = begin(o)?
         output(visit(o, mut trail)?, o)
     } catch {
         VisitError { message } => report(message)
@@ -61,8 +61,8 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if o.dump is .Json | .Markdown {
+priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    if reads_page(o.dump) {
         if page.status >= 400 { return report("the server answered ${page.status}") }
         if page.broken is .Some(why) { return report("the page is not complete: $why") }
     }
@@ -80,7 +80,7 @@ priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs }
 }
 
 /// What to print of a page.
-priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, VisitError } {
+priv fn render(page: Page, o: Options) -> str needs { std.sys.Random } fails { selectors.SelectorError, VisitError, std.sys.IoError } {
     if o.dump is .Json && !page.url.userinfo.is_empty() {
         fail VisitError { message: "JSON output needs a URL without credentials" }
     }
@@ -106,10 +106,11 @@ priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, V
     let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
     let base = if o.dump is .Links | .Markdown | .Json { document_base(t, page.url) } else { page.url.clone() }
     // This looks at the whole document, also when only a part of it will be printed.
-    if o.dump is .Json | .Markdown && selectors.query_selector(t, "#challenge-form")? is .Some(_) {
+    if reads_page(o.dump) && selectors.query_selector(t, "#challenge-form")? is .Some(_) {
         fail VisitError { message: "the response is a verification page" }
     }
     if o.dump is .Json { return json_line(TitledPage { title: title_of(t), data: page_data(t, roots, page.url.text, base) }) }
+    if o.dump is .Accessibility { return accessibility(read_document(page, t)?, roots, false, std.u64.MAX) }
     let out: str = ""
     for id in roots {
         match o.dump {
@@ -118,7 +119,7 @@ priv fn render(page: Page, o: Options) -> str fails { selectors.SelectorError, V
             .Content => out.push(t.text_content(id))
             .Links => out.push(links_below(t, id, base)?)
             .Markdown => if !is_below_hidden(t, id) { out.push(markdown(t, id, base)) }
-            .Json => ()
+            .Json | .Accessibility => ()
         }
         if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
     }

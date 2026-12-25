@@ -5,11 +5,14 @@
 Names never reach a real resolver, and every connection ends at the local site.
 """
 
+import fcntl
 import importlib.util
 import json
 import os
 import shutil
+import site
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -99,6 +102,7 @@ from playwright.sync_api import BrowserType
 PORT = int(os.environ["TEST_PORT"])
 ADDRESSES = {"site.example": "1.2.3.4", "www.site.example": "1.2.3.4", "inside.example": "10.0.0.7"}
 look_up, connect, launch = socket.getaddrinfo, socket.create_connection, BrowserType.launch
+launch_persistent = BrowserType.launch_persistent_context
 
 def log(*entry):
     with open(os.environ["TEST_LOG"], "a") as file:
@@ -111,12 +115,19 @@ def fake_connect(address, *args, **kwargs):
     log("connect", *address)
     return connect(("127.0.0.1", PORT), *args, **kwargs)
 
-def fake_launch(self, **options):
+def adapt(options):
     log("launch", options["headless"], options["chromium_sandbox"])
     rule = f"--host-resolver-rules=MAP * 127.0.0.1:{PORT}, EXCLUDE 127.0.0.1"
     options.update(headless=True, args=[*options.get("args", []), "--ignore-certificate-errors", rule])
-    return launch(self, **options)
+    return options
 
+def fake_launch(self, **options):
+    return launch(self, **adapt(options))
+
+def fake_launch_persistent(self, data, **options):
+    return launch_persistent(self, data, **adapt(options))
+
+BrowserType.launch_persistent_context = fake_launch_persistent
 socket.getaddrinfo, socket.create_connection, BrowserType.launch = fake_look_up, fake_connect, fake_launch
 """
 
@@ -224,6 +235,142 @@ class Result:
         self.log = [json.loads(line) for line in log.read_text().splitlines()]
 
 
+def make_profile(root):
+    """A data folder as Chrome leaves it, with a cookie that opens /check-403 and tabs that come back."""
+    from playwright.sync_api import sync_playwright
+    data = root / "profile"
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(str(data), channel="chrome", headless=True,
+                                                        ignore_default_args=["--password-store=basic", "--use-mock-keychain"])
+        context.add_cookies([dict(name="passed", value="1", domain="site.example", path="/", secure=True, expires=4102444800)])
+        context.close()
+    settings = data / "Default/Preferences"
+    changed = json.loads(settings.read_text())
+    changed["session"] = {"restore_on_startup": 4, "startup_urls": [SITE + "/left-open"]}
+    settings.write_text(json.dumps(changed))
+    return data
+
+
+def check_profiles(root, fetch, expect, refuses, shows):
+    data = make_profile(root)
+
+    def copy(name):
+        return Path(shutil.copytree(data, root / name, symlinks=True))
+
+    def open_with(folder, path="/check-403", *args, **more):
+        return fetch(path, "--json", "--profile", str(folder), *args, **more)
+
+    r = open_with(copy("whole"))
+    shows("a page that only the profile may see", r, title="Yazı")
+    expect("no tab of the last time is loaded", r, lambda r: not any("left-open" in hit for hit in r.hits))
+    expect("the profile stays without a window", r, lambda r: ["launch", True, True] in r.log)
+    alone = Path(shutil.copytree(data / "Default", root / "alone/My profile"))
+    shows("the folder of one profile", open_with(alone, "/check-403", "--show-browser"), title="Yazı")
+
+    # What a visit leaves in the profile is there for the next one.
+    empty = copy("empty")
+    with sqlite3.connect(empty / "Default/Cookies") as db:
+        db.execute("DELETE FROM cookies")
+    db.close()
+    first = open_with(empty, "/check-200", "--show-browser")
+    shows("a check passed in a window", first, title="Yazı")
+    first.result()
+    r = open_with(empty)
+    shows("the same profile later, without a window", r, title="Yazı")
+    expect("the page of the first visit is not loaded again", r, lambda r: "site.example/check-200" not in r.hits)
+
+    # Copied while Chrome runs: the lock names a live process that does not work here.
+    copied = copy("copied")
+    (copied / "SingletonLock").symlink_to(f"{socket.gethostname()}-{os.getpid()}")
+    shows("a copy with the lock of a running Chrome", open_with(copied), title="Yazı")
+    used = copy("used")
+    (used / "SingletonLock").symlink_to(f"{socket.gethostname()}-{os.getpid()}")
+    with open(used / "Default/Preferences"):
+        r = open_with(used)
+        r.result()
+    refuses("a profile that Chrome uses", r, "Close it first")
+    lock = os.open(used / "Default", os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    r = open_with(used)
+    r.result()
+    os.close(lock)
+    refuses("a profile that another Vein uses", r, "Another Vein")
+
+    # Cookies from another computer. Chrome would delete them.
+    lock = "encrypted_value = CAST('v11' AS BLOB) || randomblob(48), value = ''"
+    session = "UPDATE cookies SET expires_utc = 0, has_expires = 0, is_persistent = 0, "
+    with sqlite3.connect(data / "Default/Cookies") as db:
+        names = [row[1] for row in db.execute("PRAGMA table_info(cookies)")]
+    db.close()
+    chosen = ["'other.example'" if n == "host_key" else "CAST('v11' AS BLOB) || randomblob(48)" if n == "encrypted_value" else n for n in names]
+    second = f"INSERT INTO cookies ({', '.join(names)}) SELECT {', '.join(chosen)} FROM cookies"
+    for name, change in [("foreign", "UPDATE cookies SET " + lock), ("a #1 100%25?", "UPDATE cookies SET " + lock),
+                         ("ends with the session", session + lock),
+                         ("from a Mac", "UPDATE cookies SET " + lock.replace("v11", "v10")), ("one of two", second)]:
+        folder = copy(name)
+        with sqlite3.connect(folder / "Default/Cookies") as db:
+            db.execute(change)
+        db.close()
+        before = (folder / "Default/Cookies").read_bytes()
+        r = open_with(folder)
+        refuses(f"cookies without their key: {name}", r, "keyring")
+        expect(f"they stay in the profile: {name}", r,
+               lambda r, file=folder / "Default/Cookies", before=before: file.read_bytes() == before and not r.hits)
+    windows = copy("from Windows")
+    (windows / "Default/Network").mkdir(exist_ok=True)
+    (windows / "Default/Cookies").rename(windows / "Default/Network/Cookies")
+    refuses("cookies where this Chrome does not look", open_with(windows), "keyring")
+    # Copied in the middle of a write: the old state is in the journal.
+    torn = copy("torn")
+    with sqlite3.connect(torn / "Default/Cookies") as db:
+        db.execute("UPDATE cookies SET " + lock)
+    db.close()
+    db = sqlite3.connect(torn / "Default/Cookies", isolation_level=None)
+    db.execute("PRAGMA cache_size = 1")
+    db.execute("PRAGMA cache_spill = 1")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("DELETE FROM cookies")
+    db.execute("CREATE TABLE filler AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)"
+               " SELECT i, randomblob(500) AS b FROM n")
+    middle = Path(shutil.copytree(torn, root / "middle", symlinks=True))
+    db.execute("ROLLBACK")
+    db.close()
+    journal = middle / "Default/Cookies-journal"
+    refuses("cookies in the middle of a write", open_with(middle), "keyring" if journal.stat().st_size else "no journal")
+    cut = copy("cut")
+    (cut / "Default/Cookies").write_bytes((data / "Default/Cookies").read_bytes()[:5000])
+    refuses("a damaged file of cookies", open_with(cut), "damaged")
+
+    several = root / "several"
+    for name in ["Profile 1", "Profile 2"]:
+        shutil.copytree(data / "Default", several / name)
+    refuses("several profiles", open_with(several), "Profile 1, Profile 2")
+    refuses("no profile", open_with(root / "bin"), "no Chrome profile")
+    refuses("no folder", open_with(root / "none"), "no Chrome profile")
+    other_program = root / "other program/Slack"
+    shutil.copytree(data / "Default", other_program)
+    refuses("a folder of another program", open_with(other_program.parent), "no Chrome profile")
+
+    # A folder on a bigger disk with a link where Chrome looks for it, and a copy that only has the link.
+    moved = copy("bigger disk")
+    config = root / "home/.config"
+    config.mkdir(parents=True)
+    (config / "google-chrome").symlink_to(moved)
+    (root / "link").symlink_to(config / "google-chrome")
+    (root / "shell").mkdir()
+    (root / "shell/Default").symlink_to(moved / "Default")
+    brave = shutil.copytree(data, config / "BraveSoftware/Brave-Browser", symlinks=True)
+    flatpak = shutil.copytree(data, root / "home/.var/app/com.google.Chrome/config/google-chrome", symlinks=True)
+    home = dict(fetch.env, XDG_CONFIG_HOME=str(config))
+    for folder in [config / "google-chrome", config / "google-chrome/Default", moved, moved / "Default/", root / "link", root / "shell", brave]:
+        refuses(f"Chrome's own folder: {folder}", open_with(folder, env=home), "copy the folder")
+    expect("the fake home", open_with(flatpak, env=dict(home, HOME=str(root / "home"), PYTHONUSERBASE=site.getuserbase())),
+           lambda r: r.code == 1 and "copy the folder" in r.err)
+    beside = Path(shutil.copytree(data, config / "google-chrome-copy", symlinks=True))
+    shows("a copy next to the original", open_with(beside, env=home), title="Yazı")
+    return alone.parent
+
+
 def check(binary, root, pool):
     install = root / "bin"
     install.mkdir()
@@ -259,6 +406,8 @@ def check(binary, root, pool):
             return page and {key: page.get(key) for key in fields} == fields
         expect(what, r, holds)
 
+    fetch.env = env
+    beside = check_profiles(root, fetch, expect, refuses, shows)
     folder = SITE + "/recipes"
     whole = dict(EXPECTED, url=SITE + TEA, headings=[{"level": 1, "text": "Çay & Kahve"}],
                  links=[{"href": f"{folder}/author", "text": "Örnek Yazar"}],
@@ -274,6 +423,8 @@ def check(binary, root, pool):
           **EXPECTED, url="https://www.site.example" + TEA)
     expect("a page as Markdown", fetch(TEA, "--markdown"),
            lambda r: r.out.startswith("# Çay & Kahve\n") and "Üç dakika" in r.out and "Diğer yazılar" in r.out)
+    expect("the accessibility tree of a page", fetch(TEA, "--accessibility"),
+           lambda r: '  - main\n    - heading "Çay & Kahve" level=1\n    - text "Üç dakika"\n' in r.out)
     for flag in ["--json", "--markdown"]:
         expect(f"{flag} has what loads on scrolling", fetch("/lazy", flag),
                lambda r: r.code == 0 and "Benzer yazılar" in r.out and "Güzel" in r.out and "Bekleyin" not in r.out)
@@ -323,6 +474,11 @@ def check(binary, root, pool):
     refuses("private addresses in the native client", run("fetch", "https://127.0.0.1/", "--json", "--no-browser"),
             "private network")
 
+    for _, future, _ in checks:
+        future.result()
+    if [p.name for p in beside.iterdir()] != ["My profile"]:
+        failed.append("nothing is written next to a profile")
+        print("FAIL nothing is written next to a profile", list(beside.iterdir()))
     for what, future, holds in checks:
         r = future.result()
         if not holds(r):
