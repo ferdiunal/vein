@@ -1,0 +1,240 @@
+/// What a page keeps off the screen, as far as its HTML says so.
+namespace vein
+
+/// An element that its own style hides, with what is in it.
+@derive(Copy)
+priv struct Hidden {
+    id: dom.NodeId
+    /// The nodes from `start` up to `end` are in it, counted in the order of the page.
+    start: u64
+    end: u64 = 0
+    /// Bytes of text, headings, table cells with text, and elements that are visible in spite of it.
+    words: u64
+    headings: u64
+    cells: u64
+    shown: u64
+    is_display: bool
+    is_aside: bool
+    is_in_panel: bool
+}
+
+/// Where the walk is. The two marks hold for everything in the element around it.
+@derive(Copy)
+priv struct Step {
+    id: dom.NodeId
+    is_done: bool = false
+    is_aside: bool = false
+    is_in_panel: bool = false
+    /// At the end of an element: which of the hidden ones it is, and how much text came before it.
+    hidden: Option<u64> = .None
+    words: u64 = 0
+}
+
+/// Marks what an inline style keeps off the screen, the way `vein-browser.py` does it for a page in Chrome. The
+/// rules for a closed section are the same: it stays if it has a table, two headings or a control that opens it.
+///
+/// No script has run here, so more stays than there: what a link on the page or a closed control right before it
+/// opens, and boxes that hold most of the text, alone or together. They wait for a script.
+priv fn mark_unshown(mut t: dom.DomTree) {
+    let targets = named_by(t, "[aria-expanded=false][aria-controls]", "aria-controls")
+    let linked = named_by(t, "a[href^='#']", "href")
+    // The places of the panels, and of the buttons with what each opens.
+    let panels: Vec<(u64, str)> = []
+    let buttons: Vec<(str, u64)> = []
+    let boxes: Vec<Hidden> = []
+    let count: u64 = 0
+    let words: u64 = 0
+    let headings: u64 = 0
+    let cells: u64 = 0
+    let shown: u64 = 0
+    let todo: Vec<Step> = [Step { id: t.document() }]
+    while todo.try_pop() is .Some(at) {
+        let .Some(node) = t.node(at.id) else { continue }
+        if at.is_done {
+            if at.hidden is .Some(i) {
+                boxes[i].end = count
+                boxes[i].words = words - boxes[i].words
+                boxes[i].headings = headings - boxes[i].headings
+                boxes[i].cells = cells - boxes[i].cells
+                boxes[i].shown = shown - boxes[i].shown
+            }
+            if (node.is_html("td") || node.is_html("th")) && words > at.words { cells += 1 }
+            continue
+        }
+        if node.next_sibling is .Some(next) { todo.push(Step { id: next, ..at }) }
+        count += 1
+        if node.data is .Text(s) { words += s.trim().len(); continue }
+        let inside = at
+        if node.as_element() is .Some(q) {
+            let name = q.local
+            if is_unseen(name) || is_hidden(node) { continue }
+            let role = declared_role(node)
+            let style = match node.get_attribute("style") { .Some(text) => inline_style(text.to_owned()), .None => InlineStyle.Plain }
+            let hides = (style is .NoDisplay | .Invisible) && name != "html" && name != "body" && name != "input" && name != "area"
+            inside.is_aside = at.is_aside || name == "nav" || name == "dialog"
+                || role == "navigation" || role == "menu" || role == "dialog" || role == "alertdialog" || role == "alert"
+            if !targets.is_empty() {
+                if node.get_attribute("id") is .Some(own) && has_target(targets, own.to_owned()) {
+                    panels.push((count, own.to_owned()))
+                    inside.is_in_panel = at.is_in_panel || !hides
+                }
+                if attribute(node, "aria-expanded") == "false" {
+                    for target in std.text.split_whitespace(attribute(node, "aria-controls")) { buttons.push((target.clone(), count)) }
+                }
+            }
+            let hidden: Option<u64> = if hides { .Some(boxes.len()) } else { .None }
+            if hides {
+                boxes.push(Hidden { id: at.id, start: count, words, headings, cells, shown, is_display: style is .NoDisplay,
+                    is_aside: inside.is_aside,
+                    is_in_panel: at.is_in_panel || role == "tabpanel" || (attribute(node, "id") != "" && has_target(linked, "#${attribute(node, "id")}")) || follows_closed_control(t, node) })
+            }
+            if is_heading(name) { headings += 1 }
+            if style is .Visible { shown += 1 }
+            if hides || name == "td" || name == "th" { todo.push(Step { is_done: true, hidden, words, ..at }) }
+        }
+        if node.first_child is .Some(child) { todo.push(Step { id: child, ..inside }) }
+    }
+    buttons.sort()
+    let found: Vec<dom.NodeId> = []
+    let unseen: u64 = 0
+    // Where the last of the outer boxes ended. The text of one in it counts already.
+    let last: u64 = 0
+    for b in boxes {
+        if b.words * 2 > words || !b.is_display && b.shown > 0 { continue }
+        let is_section = b.headings > 1 || b.cells > 0 || b.is_in_panel || opens_from_outside(b, panels, buttons)
+        if is_section && !b.is_aside { continue }
+        found.push(b.id)
+        if b.start <= last { continue }
+        unseen += b.words
+        last = b.end
+    }
+    if unseen * 2 > words { return }
+    mark_off_screen(mut t, found)
+}
+
+priv const OFF_SCREEN: str = "data-vein-off-screen"
+
+/// Who names an element with a selector wants it, whatever its style says. Returns what had the mark.
+priv fn show_selected(mut t: dom.DomTree, selected: Vec<dom.NodeId>) -> Vec<dom.NodeId> {
+    let shown: Vec<dom.NodeId> = []
+    for id in selected {
+        let around = t.ancestors(id)
+        around.push(id)
+        for at in around {
+            let .Some(n) = t.node(at) else { continue }
+            if !is_off_screen(n) { continue }
+            let _ = t.with_node_mut(at, { mut n => n.remove_attribute_ns(.None, OFF_SCREEN) })
+            shown.push(at)
+        }
+    }
+    shown
+}
+
+priv fn mark_off_screen(mut t: dom.DomTree, ids: Vec<dom.NodeId>) {
+    for id in ids { let _ = t.with_node_mut(id, { mut n => n.set_attribute(OFF_SCREEN, "") }) }
+}
+
+/// The words in an attribute of all that `selector` matches, in order.
+priv fn named_by(t: dom.DomTree, selector: str, name: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let .Ok(found) = try selectors.query_selector_all(t, selector) else { return words }
+    for id in found {
+        if t.node(id) is .Some(n) { for word in std.text.split_whitespace(attribute(n, name)) { words.push(word.clone()) } }
+    }
+    words.sort()
+    words
+}
+
+/// Whether what comes right before `node` opens it, as in a list of questions: a closed control, or without ARIA a
+/// heading, a button or an element with `onclick`.
+priv fn follows_closed_control(t: dom.DomTree, node: dom.Node) -> bool {
+    let before = node.prev_sibling
+    for _ in 0..8 {
+        let .Some(id) = before else { return false }
+        let .Some(n) = t.node(id) else { return false }
+        if n.data is .Text(s) && !s.trim().is_empty() { return false }
+        if n.is_element() {
+            let is_question = false
+            let at: Option<dom.NodeId> = .Some(id)
+            for _ in 0..16 {
+                let .Some(inner) = at else { break }
+                if t.node(inner) is .Some(control) && control.as_element() is .Some(q) {
+                    let state = attribute(control, "aria-expanded")
+                    if state != "" { return state == "false" }
+                    is_question = is_question || is_heading(q.local) || q.local == "button" || declared_role(control) == "button"
+                        || control.get_attribute("onclick") is .Some(_)
+                }
+                at = t.next_in_subtree(id, inner)
+            }
+            return is_question
+        }
+        before = n.prev_sibling
+    }
+    false
+}
+
+priv fn has_target(targets: Vec<str>, id: str) -> bool {
+    let at = first_index(targets.len(), { i => targets[i] < id })
+    at < targets.len() && targets[at] == id
+}
+
+/// Whether a panel in `b` has a button that is not in it. It looks at a few panels only, because hidden boxes can
+/// be nested.
+priv fn opens_from_outside(b: Hidden, panels: Vec<(u64, str)>, buttons: Vec<(str, u64)>) -> bool {
+    let first = first_index(panels.len(), { i => panels[i].0 < b.start })
+    for i in first..std.num.min(first + 64, panels.len()) {
+        let (at, id) = panels[i]
+        if at > b.end { return false }
+        // The first and the last button of a panel say whether all are inside.
+        let from = first_index(buttons.len(), { k => buttons[k].0 < id })
+        let to = first_index(buttons.len(), { k => buttons[k].0 <= id })
+        if from < to && (buttons[from].1 < b.start || buttons[to - 1].1 > b.end) { return true }
+    }
+    false
+}
+
+/// The first of `count` sorted places for which `is_before` no longer holds.
+priv fn first_index(count: u64, is_before: u64 -> bool) -> u64 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        if is_before(middle) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+@derive(Copy, Eq)
+priv enum InlineStyle { Plain, NoDisplay, Invisible, Visible }
+
+/// What a `style` attribute says about being seen. The last declaration wins.
+priv fn inline_style(text: str) -> InlineStyle {
+    let display: str = ""
+    let visibility: str = ""
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    for i in 0..text.len() + 1 {
+        let b = if i < text.len() { text.byte(i) } else { ';' }
+        if i < text.len() {
+            // An address or a text can hold a semicolon.
+            if quote != 0 { if b == quote { quote = 0 }; continue }
+            if b == '"' || b == '\'' { quote = b; continue }
+            if b == '(' { depth += 1 }
+            if b == ')' && depth > 0 { depth -= 1 }
+            if b != ';' || depth > 0 { continue }
+        }
+        let part = text[start..i]
+        start = i + 1
+        let colon = part.find_byte_in(0, part.len(), ':')
+        if colon == part.len() { continue }
+        let name = part[..colon].trim()
+        let is_display = name.eq_ignore_ascii_case("display")
+        if !is_display && !name.eq_ignore_ascii_case("visibility") { continue }
+        let value = std.text.ascii_lower_str(part[colon + 1..].clone())
+        let end = value.find_byte_in(0, value.len(), '!')
+        if is_display { display = value[..end].trim().clone() } else { visibility = value[..end].trim().clone() }
+    }
+    if display == "none" { return .NoDisplay }
+    match visibility { "hidden" | "collapse" => .Invisible, "visible" => .Visible, _ => .Plain }
+}

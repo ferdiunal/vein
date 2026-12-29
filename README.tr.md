@@ -58,7 +58,7 @@ Tarayıcıdan kaydettiğiniz bir HTML ile çalışmak için `parse` komutunu kul
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`--dump`, `--json`, `--markdown`, `--accessibility`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile
+`--dump`, `--json`, `--markdown`, `--accessibility`, `--main-content`, `--select`, `--require` ve `--output`, `fetch` ve `parse` ile
 çalışır. Diğer seçenekler yalnızca `fetch` içindir. Sayfaya gömülü JSON-LD verisini okumak için
 `--select 'script[type="application/ld+json"]' --dump content` kullanın.
 
@@ -71,6 +71,7 @@ vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.
 | `--browser` | JSON, Markdown veya erişilebilirlik ağacı için sayfayı Chrome'da, pencere göstermeden açar |
 | `--show-browser` | Aynısını pencereyle yapar; tanınan bir doğrulamayı elle tamamlayabilirsiniz |
 | `--no-browser` | Yalnızca Vein'in kendi HTTP istemcisini kullanır; Chrome ve Python gerekmez. Varsayılan budur |
+| `--main-content` | Menüleri, kenar çubuklarını, üst ve alt bilgileri atlar. [Ayrıntılar](#yalnızca-ana-içerik) |
 | `--select CSS` | Yalnızca eşleşen öğeleri yazdırır |
 | `--require CSS` | Eşleşen öğe yoksa hiçbir şey yazmadan hata verir |
 | `--output DOSYA`, `-o` | Sonucu dosyaya yazar |
@@ -79,6 +80,7 @@ vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.
 | `--profile KLASÖR` | Sayfayı kendi Chrome profilinizle açar. [Aşağıya](#kendi-chrome-profilinizi-kullanın) bakın |
 | `--header "Ad: değer"` | Başlık ekler veya değiştirir. Birden çok kez verilebilir |
 | `--cookie "ad=değer"` | Adresin sitesi için çerez, alt alan adları dahil. Birden çok kez verilebilir, `a=1; b=2` de olur |
+| `--accept-markdown` | Siteden kendi Markdown'ını ister. `--markdown` ile kullanılır. [Ayrıntılar](#yalnızca-ana-içerik) |
 | `--cookies DOSYA` | Tarayıcı çerezleriyle başlar: dışa aktarılmış JSON veya `cookies.txt`. Her çerez yalnızca kendi sitesine gider |
 | `--user-agent METİN` | Kullanıcı aracısını değiştirir; `--browser-headers` ile birlikte de geçerlidir |
 | `--proxy ADRES` | `http`, `https`, `socks4`, `socks4a`, `socks5` veya `socks5h` |
@@ -126,13 +128,18 @@ gelir. Bir API'den gelen JSON yanıtı olduğu gibi aktarılır.
 
 Metin; betikleri, stilleri ve `hidden` özniteliği olan öğeleri atlar. Hemen önündeki kısa metni tekrarlayan
 `aria-hidden` öğeleri de atlar. Vein'in kendi istemcisi sunucunun gönderdiği HTML'i okur, stil dosyalarını ve
-JavaScript'i işlemez. Markdown başlıkları, listeleri, bağlantıları, diliyle birlikte kodu, açıklaması olan
+JavaScript'i işlemez. Satır içi stilleri ise okur: `style` özniteliğinde `display: none` veya `visibility: hidden` olan bir
+kutu atlanır. Okur onu açabiliyorsa kalır: hemen önünde bir başlık, düğme ya da kapalı bir ARIA denetimi varsa veya sayfada
+ona giden bir bağlantı varsa. Sayfadaki metnin çoğu böyle kutulardaysa hepsi kalır, çünkü bir betiği bekliyorlardır. Chrome
+kullanılmadığında `--select`, adını verdiğiniz öğeyi stili ne olursa olsun yazdırır. Markdown başlıkları, listeleri, bağlantıları, diliyle birlikte kodu, açıklaması olan
 görselleri ve tabloları korur. Yalnızca sayfa düzeni için kullanılan tabloları düz metin olarak okur. Sayfanın
 yalnızca bir bölümünü almak için `--select` kullanın.
 
 JSON, Markdown ve erişilebilirlik istekleri tarayıcı başlıklarıyla gönderilir. Vein HTML'i doğrudan indirir, Chrome'u
 kendiliğinden başlatmaz. İçeriğini JavaScript ile oluşturan sayfalarda `--browser` ekleyin. HTTP hatalarında
-ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar.
+ve tanınan doğrulama sayfalarında Vein sonuç yazmaz ve sıfırdan farklı bir kodla çıkar. `--browser` ya da
+`--show-browser` işe yarayabilecekse ileti bunu söyler. Kısa bir sayfanın yalnızca sözleri doğrulamaya benziyorsa Vein sayfayı
+yazdırır ve bunu standart hatada belirtir.
 
 Chrome ile açmak için programın yanında `vein-browser.py`, ayrıca Google Chrome, Python 3.11+ ve Python için
 Playwright (`python3 -m pip install playwright`) gerekir. Doğrulamayı masaüstünde kendiniz tamamlamak için
@@ -146,6 +153,32 @@ Chrome ile açılan sayfayı Vein okumadan önce sonuna kadar kaydırır; böyle
 de gelir. Bu, en çok yaklaşık on saniye ya da kalan sürenin yarısı kadar sürer; hangisi kısaysa o geçerlidir.
 Ardından sayfanın `display: none` ile ekranda göstermediği metni atlar: iletiler, şablonlar, menüler gibi.
 Dolu bir tablosu, iki başlığı ya da onu açan bir düğmesi olan kapalı bölümler ise kalır.
+
+### Yalnızca ana içerik
+
+`--main-content`, sayfanın metnini çevreleyen bölümleri atlar. Metin, JSON, Markdown ve erişilebilirlik ağacıyla çalışır.
+
+```sh
+echo '<nav><a href="/">Ana sayfa</a></nav><main><h1>Çay</h1><p>Demleyin.</p></main><footer>Hakkımızda</footer>' |
+  vein parse https://example.com/ --markdown --main-content
+```
+
+```text
+# Çay
+
+Demleyin.
+```
+
+Vein, HTML ve ARIA'nın söylediğine bakar: `<main>`, `<article>`, `<nav>`, `<footer>`, `role="navigation"` gibi. Uzunca bir
+metnin öncesinde ve sonrasında yalnızca bağlantıdan oluşan listeler de atlanır; bir başlık ya da birkaç sözcük onları
+tanıtıyorsa kalırlar. Dil seçenekleri de atlanır. Çoğunlukla bağlantıdan oluşan sayfalar kalır. Hiçbir kural tek bir site için
+yazılmadı; bu yüzden bölümlerinin ne olduğunu söylemeyen bir sayfadan daha çok şey kalır. Metnin yerini biliyorsanız
+`--select` kullanın.
+
+`--accept-markdown` önce siteye sorar. Bazı sitelerde sayfanın Markdown sürümü vardır; Vein onu yazdırır. HTML her
+zamanki gibi dönüştürülür; böyle bir istek için sayfası olmayan siteden Vein bir kez daha, HTML olarak ister. Hiçbir
+tarayıcı böyle sormaz, yani site okuyanın bir program olduğunu anlayabilir. Sitenin Markdown'ı, sayfanın göstermediği şeyler de
+söyleyebilir; örneğin yapay zekâ ajanlarına yönergeler. Ona web'den gelen herhangi bir metin gibi davranın.
 
 ### Erişilebilirlik ağacı
 
@@ -168,8 +201,8 @@ echo '<nav aria-label="Ana menü"><a href="/cay" aria-current="page">Çay</a></n
   - button "Daha" expanded=false
 ```
 
-Kendi rolü olmayan bir kutu, `tabindex` veya ARIA özniteliği varsa `generic` olarak görünür. `hidden` veya
-`aria-hidden="true"` olan öğeler ve kapalı bir `<details>` veya `<dialog>` içindekiler atlanır. Parola alanının değeri
+Kendi rolü olmayan bir kutu, `tabindex` veya ARIA özniteliği varsa `generic` olarak görünür. `hidden`,
+`aria-hidden="true"` veya onları gizleyen bir satır içi stili olan öğeler ve kapalı bir `<details>` veya `<dialog>` içindekiler atlanır. Parola alanının değeri
 hiçbir zaman yazılmaz. Ağaç Chrome'un kendi ağacından değil HTML'den çıkarılır; bu yüzden stil dosyasının gizlediğini
 ancak `--browser` eklerseniz bilir.
 
@@ -210,7 +243,8 @@ Claude Desktop ve diğer çoğu istemcide yapılandırma dosyasına şunu ekleyi
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. Varsayılan olarak 23 araç vardır:
+Sayfa bir kez indirilir, sonra ona istendiği kadar soru sorulabilir. `browser_markdown`, `main_content` ile menüleri, kenar
+çubuklarını, üst ve alt bilgileri atlar. Varsayılan olarak 23 araç vardır:
 
 | Ne için | Araçlar (hepsi `browser_` ile başlar) |
 |---|---|
@@ -249,6 +283,9 @@ ayrı bir sunucu sürecine bağlayın.
   üçlüsü) giderse Vein, `--header` ile verilen `Authorization`, `Cookie` ve `Proxy-Authorization`
   başlıklarını göndermez. Diğer başlıklar varsayılan olarak iletilir. Özel başlıkların ilk siteyle
   sınırlı kalması için `--same-origin-redirects` kullanın.
+- **Bir sayfa terminalinize yazamaz.** Metin, Markdown, bağlantılar ve iletilerde, sayfadaki denetim karakterlerinin yerinde boşluk
+  olur; bunlar yoksa renkleri değiştirebilir ya da sahte bir komut satırı çizebilirdi. JSON ve erişilebilirlik ağacı onları
+  kaçırarak yazar. HTML, betik metni ve diğer dosyalar dosyada ve boru hattında olduğu gibi kalır, yalnızca terminalde temizlenir.
 - **Sertifikalar her zaman denetlenir.** Bunu kapatan bir seçenek yoktur.
 
 ## Neler çalışıyor

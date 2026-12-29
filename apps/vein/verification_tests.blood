@@ -1,0 +1,50 @@
+/// Tests of telling a check of the visitor from the page.
+namespace vein
+
+priv fn checks(page: str) -> bool { is_verification(html.parse_html(page)) }
+
+/// Whether the words only sound like a check.
+priv fn sounds(page: str) -> bool {
+    let t = html.parse_html(page)
+    mark_unshown(mut t)
+    assert !is_verification(t)
+    sounds_like_verification(t)
+}
+
+test "a page with the parts of a check is one, in any language" {
+    for part in ["<form id=challenge-form></form>", "<div id=challenge-error-text>x</div>", "<div id=px-captcha></div>",
+        "<iframe src='/_Incapsula_Resource?x=1'></iframe>", "<iframe src='https://geo.captcha-delivery.com/captcha/?x=1'></iframe>"] {
+        assert checks("<h1>Bir dakika</h1>$part")
+    }
+    assert checks("<p>Bekleyin</p><script>window._cf_chl_opt = {}</script>")
+}
+
+test "words alone only make it likely" {
+    for page in ["<title>Just a moment...</title>", "<title>Access Denied</title><p>Reference 1", "<p>Please verify you are human",
+        "<p>Our systems have detected unusual traffic from your computer network.", "<p>Robot olmadığınızı doğrulayın</p>"] { assert sounds(page) }
+    let text = std.text.repeat("Sites ask you to verify you are human. ", 40)
+    for page in ["<title>Access denied</title><p>$text</p><script>window._cf_chl_opt = {}</script>", "", "<title>A moment</title><p>Hello</p>",
+        "<title>Contact</title><form><input name=mail><div class=cf-turnstile></div><button>Send</button></form>",
+        "<p>Text</p><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script>",
+        "<p>Text</p><noscript>Please enable JavaScript and cookies to continue</noscript>",
+        "<form><input name=user>Sign in with your name and the password that you chose<p style='display:none'>Verify you are human</p></form>"] {
+        assert !sounds(page)
+    }
+}
+
+test "the advice is something that works" {
+    let site = std.url.parse("https://a.example/")?
+    let o = Options { url: site.text.clone() }
+    assert advice(o, site) == ". --browser opens it in Chrome"
+    // --browser would start with the address that was asked for.
+    assert advice(Options { url: "http://a.example/" }, site) == ""
+    assert advice(o, std.url.parse("http://a.example/")?) == "" && advice(o, std.url.parse("https://a.example:8443/")?) == ""
+    for args in [["--cookie", "a=b"], ["--header", "a: b"], ["--proxy", "http://p"], ["--user-agent", "x"], ["--timeout", "9"]] {
+        let .Fetch(own) = parse_command(["fetch", "a", "--json", args[0].clone(), args[1].clone()])? else { assert false; return }
+        assert (advice(own, site) == "") == (args[0] != "--timeout")
+    }
+    o.chrome = .Headless
+    assert advice(o, site) == ". With --show-browser you can pass a check yourself"
+    o.chrome = .Window
+    assert advice(o, site) == "" && advice(Options { is_saved: true }, site) == ""
+}

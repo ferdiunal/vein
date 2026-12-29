@@ -255,15 +255,20 @@ def session(pw, profile, gate, **options):
         os.close(lock)
 
 
+# What only the check of a visitor has. verification.blood knows the same ones.
+CHECKS = ("#challenge-form, #challenge-error-text, #px-captcha, iframe[src*='_Incapsula_Resource'], "
+          "iframe[src*='captcha-delivery.com']")
+
 # Nothing here clicks a check or submits a form. In a window, the visitor can do that. The status is the one
 # of the document that is shown now. After `patience` milliseconds, an image that never arrives no longer
 # holds up the page.
 READY = r"""
 patience => (document.readyState === 'complete'
         || document.readyState === 'interactive' && performance.now() > patience)
-    && !document.querySelector('#challenge-form')
+    && !document.querySelector(CHECKS)
+    && document.title !== 'Just a moment...'
     && performance.getEntriesByType('navigation')[0].responseStatus < 400
-"""
+""".replace("CHECKS", f'"{CHECKS}"')
 
 # Pages load some parts only when they come into view. This goes down until the end stays the end and
 # nothing more arrives, or for `most` milliseconds, since a feed may never end. What a page draws only

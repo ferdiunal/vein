@@ -56,8 +56,8 @@ and uses the URL to resolve links. It makes no network requests.
 vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.html
 ```
 
-`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--accessibility`, `--select`, `--require` and
-`--output`. The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
+`fetch` and `parse` accept `--dump`, `--json`, `--markdown`, `--accessibility`, `--main-content`, `--select`,
+`--require` and `--output`. The other options apply to `fetch` only. To read JSON-LD embedded in a page, use
 `--select 'script[type="application/ld+json"]' --dump content`.
 
 | Option | What it does |
@@ -69,11 +69,13 @@ vein parse https://httpbin.org/html --require h1 --select h1 --dump text < page.
 | `--browser` | Open the page in Chrome, without a window, for JSON, Markdown or the accessibility tree |
 | `--show-browser` | The same with a window, to pass a recognised verification yourself |
 | `--no-browser` | Use Vein's HTTP client only, without Chrome or Python. This is the default |
+| `--main-content` | Leave out menus, side bars, headers and footers. See [below](#only-the-main-content) |
 | `--select CSS` | Print only the elements that match |
 | `--require CSS` | Fail before writing output if the HTML has no matching element |
 | `--output FILE`, `-o` | Write to a file |
 | `--timeout SECONDS` | One limit for everything together. The default is 30 |
 | `--browser-headers` | Send Chrome's user agent, client hints and navigation headers |
+| `--accept-markdown` | Ask the site for Markdown of its own. Needs `--markdown`. See [below](#only-the-main-content) |
 | `--profile FOLDER` | Open the page in Chrome with your own profile. See [below](#use-your-own-chrome-profile) |
 | `--header "Name: value"` | Add or replace a header. Can be repeated |
 | `--cookie "name=value"` | A cookie for the site of the URL, subdomains included. Can be repeated, and takes `a=1; b=2` |
@@ -124,13 +126,18 @@ document title stay available. A JSON response from an API passes through unchan
 The text skips scripts, styles and elements with the `hidden` attribute. It also skips an
 `aria-hidden` element that repeats the short text right before it. The
 native client reads the HTML the server sends and does not evaluate stylesheets or
-JavaScript. Markdown keeps headings, lists, links, code with its language, images that have
+JavaScript. It does read inline styles: a box with `display: none` or `visibility: hidden` in its `style`
+is left out. It stays if a reader can open it: with a heading, a button or a closed ARIA control right before it, or
+with a link to it. When such boxes hold most of the page's text, they all stay, since they wait for a script. Without
+Chrome, `--select` prints what it names, whatever its style. Markdown keeps headings, lists, links, code with its language, images that have
 a description, and tables. Tables that only arrange a page are read through as text. Use
 `--select` to print only a part of the page.
 
 JSON, Markdown and accessibility requests use browser headers. Vein fetches the HTML directly and does not
 start Chrome by itself. Add `--browser` for a page that builds itself with JavaScript. HTTP
-errors and detected verification pages produce a nonzero exit status and no result.
+errors and detected verification pages produce a nonzero exit status and no result. The message says when
+`--browser` or `--show-browser` may help. If only the words of a short page sound like a verification, Vein prints
+the page and says so on standard error.
 
 Chrome rendering needs `vein-browser.py` next to the executable, Google Chrome,
 Python 3.11+ and Playwright for Python (`python3 -m pip install playwright`). Use
@@ -146,6 +153,32 @@ scrolling are included. This takes about ten seconds at most, or half of the tim
 that is shorter. Vein then leaves out text that the page keeps off the screen with
 `display: none`, such as messages, templates and menus. A closed section stays if it has a
 filled table, two headings or a control that opens it.
+
+### Only the main content
+
+`--main-content` leaves out what surrounds the text of a page. It works with text, JSON, Markdown and the
+accessibility tree.
+
+```sh
+echo '<nav><a href="/">Home</a></nav><main><h1>Tea</h1><p>Steep it.</p></main><footer>About us</footer>' |
+  vein parse https://example.com/ --markdown --main-content
+```
+
+```text
+# Tea
+
+Steep it.
+```
+
+Vein goes by what HTML and ARIA say: `<main>`, `<article>`, `<nav>`, `<footer>`, `role="navigation"` and the like.
+Before and after a longer text, lists of nothing but links go too, unless a heading or a few words announce them. So
+does a choice of languages. Pages that are mostly links stay. No rule is made for one site, so more is left of a
+page that does not say what its parts are. Use `--select` when you know where the text is.
+
+`--accept-markdown` asks the site first. Some sites have a Markdown version of a page, and Vein prints that
+one. HTML is converted as usual, also when a site has no page for such a request and Vein asks again for HTML. No
+browser asks this way, so a site can tell that a program is reading. The site's Markdown can also say things that the
+page does not show, such as instructions for AI agents. Treat it like any other text from the web.
 
 ### Accessibility tree
 
@@ -168,7 +201,7 @@ echo '<nav aria-label="Main"><a href="/tea" aria-current="page">Tea</a></nav>
 ```
 
 A box without a role of its own appears as `generic` when it has a `tabindex` or an ARIA attribute. Elements with
-`hidden` or `aria-hidden="true"` are left out, as is what is in a closed `<details>` or `<dialog>`. The value of a
+`hidden`, `aria-hidden="true"` or an inline style that hides them are left out, as is what is in a closed `<details>` or `<dialog>`. The value of a
 password field is never shown. The tree comes from the HTML and not from Chrome's own tree, so it does not know what
 a style sheet hides unless you add `--browser`.
 
@@ -208,7 +241,8 @@ For Claude Desktop and most other clients, add this to their configuration file:
 { "mcpServers": { "vein": { "command": "/path/to/vein", "args": ["mcp"] } } }
 ```
 
-A page is loaded once and can then be asked many questions. By default there are 23 tools:
+A page is loaded once and can then be asked many questions. With `main_content`, `browser_markdown` leaves out
+menus, side bars, headers and footers. By default there are 23 tools:
 
 | To | Tools, each starting with `browser_` |
 |---|---|
@@ -244,6 +278,9 @@ when the program ends. Run a separate server per assistant to keep their tabs an
 - **Check which headers follow redirects.** When a redirect leads to another origin, Vein drops
   `Authorization`, `Cookie` and `Proxy-Authorization` headers given with `--header`. Other headers go along
   by default. Use `--same-origin-redirects` to keep custom headers on the original site.
+- **A page cannot write to your terminal.** Text, Markdown, links and messages have a space where a page has a control
+  character, which could otherwise change colours or fake a prompt. JSON and the accessibility tree escape them. HTML,
+  script text and other files keep them in a file or a pipe, and lose them only in a terminal.
 - **Certificates are always checked.** There is no option to turn that off.
 
 ## What works

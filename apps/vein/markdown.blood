@@ -359,7 +359,9 @@ priv fn Markdown.end_line(mut m: Markdown) {
     }
 }
 
-priv fn Markdown.words(mut m: Markdown, s: str) {
+priv fn Markdown.words(mut m: Markdown, text: str) {
+    // Before the words are told apart, so that what follows a control character still counts as a start.
+    let s = plain(text)
     let at: u64 = 0
     while at < s.len() {
         if std.text.is_ascii_space(s.byte(at)) { m.space = true; at += 1; continue }
@@ -376,7 +378,7 @@ priv fn Markdown.words(mut m: Markdown, s: str) {
 /// An image without a description is decoration, or says nothing to a reader of text.
 priv fn Markdown.image(mut m: Markdown, node: dom.Node, base: std.url.Url) {
     let .Some(raw) = node.get_attribute("alt") else { return }
-    let description = single_line(raw)
+    let description = single_line(plain(raw.to_owned()))
     if description.is_empty() { return }
     let .Some(source) = image_address(node, base) else { m.words(description); return }
     m.read += source.len()
@@ -418,7 +420,8 @@ priv fn fence_for(text: str, least: u64) -> str {
     std.text.repeat("`", width)
 }
 
-priv fn Markdown.code(mut m: Markdown, text: str) {
+priv fn Markdown.code(mut m: Markdown, code: str) {
+    let text = plain(code)
     let line = if m.is_cell { single_line(text).replace("|", "\\|") } else { text.replace("\n", " ") }
     if line.trim().is_empty() { return }
     let fence = fence_for(line, 1)
@@ -427,7 +430,8 @@ priv fn Markdown.code(mut m: Markdown, text: str) {
     m.out.push("$fence$pad$line$pad$fence")
 }
 
-priv fn Markdown.code_block(mut m: Markdown, text: str, language: str) {
+priv fn Markdown.code_block(mut m: Markdown, code: str, language: str) {
+    let text = plain(code)
     if text.is_empty() { return }
     let fence = fence_for(text, 3)
     m.line(2)

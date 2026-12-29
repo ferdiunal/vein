@@ -56,3 +56,12 @@ test "the text of one element does not depend on what comes before it" {
 test "many nested copies take no longer than their size" {
     assert text_of("${std.text.repeat("<div>a</div><div aria-hidden=true>", 20_000)}b").len() == 40_001
 }
+
+test "no page can send commands to a terminal" {
+    assert plain("a\u{1b}[31mb\u{7f}c\u{9b}2Jd\u{0}") == "a [31mb c 2Jd "
+    // Lines, tabs and all other text stay, also what shares a byte with a control character.
+    assert plain("bir\n\tiki ğüş \u{a0}\u{2028}»") == "bir\n\tiki ğüş \u{a0}\u{2028}»"
+    assert plain("") == ""
+    // The line ends of other systems.
+    assert plain("a\r\nb\rc\r\r\nd\r") == "a\nb\nc\n\nd\n"
+}

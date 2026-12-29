@@ -29,6 +29,9 @@ const site = {
   '/length': () => page('<p><b>749,00 km</b><b aria-hidden=true>749,00km</b></p>'),
   '/nested': () => page('<section>'.repeat(110) + ('<div aria-hidden=true>'.repeat(200) + '</div>'.repeat(200)).repeat(2300)),
   '/attributes': () => page('<section>'.repeat(470) + `<u ${Array.from({ length: 2000 }, (_, i) => 'a' + i).join(' ')}></u>${'<i aria-hidden=true>'.repeat(14)}x${'</i>'.repeat(14)}`.repeat(240)),
+  '/styled': () => page(`<p>${'Uzun metin. '.repeat(9)}</p><div class=a style="display:none"><p>Gizli</p><button>Al</button></div>`),
+  '/framed': () => page('<nav>Menü</nav><main><p>Metin</p></main><footer>Son</footer>'),
+  '/check': () => page('<title>Just a moment...</title><p>Verify you are human</p>'),
   '/slow': () => page('late'),
 }
 const server = http.createServer((request, response) => {
@@ -184,6 +187,16 @@ Merhaba dünya\n\nİstanbul ve istanbul\n\nİkinciagainOutTop\n\nbir\niki\n\nAra
 
   has('404', await call('browser_navigate', { url: base + '/nothing' }), `Navigated to ${base}/nothing ""\nThe server answered 404.`)
   has('a page made by scripts', await call('browser_navigate', { url: base + '/app' }), 'The page shows nothing without JavaScript, which Vein does not run yet.')
+  has('a check', await call('browser_navigate', { url: base + '/check' }), '\nThis looks like a check of the visitor and not like the page.')
+  await call('browser_navigate', { url: base + '/framed' })
+  same('main content', await call('browser_markdown', { main_content: true }), 'Metin')
+  same('the whole page again', await call('browser_markdown'), 'Menü\n\nMetin\n\nSon')
+  same('main_content is a flag', await call('browser_markdown', { main_content: 'yes' }), 'Error: main_content must be true or false')
+  await call('browser_navigate', { url: base + '/styled' })
+  for (const tool of ['browser_snapshot', 'browser_markdown', 'browser_accessibility_tree']) same(`an inline style in ${tool}`, (await call(tool)).includes('Gizli'), false)
+  same('a selector finds it all the same', await call('browser_extract', { schema: { 'a[]': '.a', p: '.a p' } }), '{"a":["Gizli\\n\\nAl"],"p":"Gizli"}')
+  for (const selector of ['.a', '.a button']) has(`the tree of ${selector}`, await call('browser_accessibility_tree', { selector }), '- button "Al" ref=')
+  same('the rest of the tree has not changed', (await call('browser_accessibility_tree')).includes('Gizli'), false)
   await call('browser_navigate', { url: base + '/big' })
   same('text is cut', (await call('browser_markdown')).slice(3990), 'x'.repeat(10) + '\n...(truncated, 296000 more characters)')
   same('no answer is endless', (await call('browser_markdown', { max_chars: 1e9 })).slice(199_990), 'x'.repeat(10) + '\n...(truncated, 100000 more characters)')

@@ -30,5 +30,5 @@ priv fn browser_fetch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std
     let .Ok(final_url) = try std.url.parse(result.stdout[..end]) else { return report("invalid browser URL") }
     if final_url.scheme != "https" || !final_url.userinfo.is_empty() { return report("the browser ended up at an address that is not public HTTPS") }
     output(Page { url: final_url.clone(), status: 200, content_type: .Some("text/html; charset=utf-8"),
-        body: std.bytes.of_str(result.stdout[end + 1..]) }, o)
+        body: std.bytes.of_str(result.stdout[end + 1..]), is_rendered: true }, o)
 }

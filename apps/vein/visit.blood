@@ -21,6 +21,8 @@ pub struct Page {
     pub body: Vec<u8> = []
     /// Why the body is not complete.
     pub broken: Option<str> = .None
+    /// Chrome made it and marked what is off the screen.
+    pub is_rendered: bool = false
 }
 
 /// Why there is no page.
@@ -99,8 +101,16 @@ priv fn follow(client: wire.Client, mut v: Visit, mut trail: Trail, start: std.u
         if url.scheme != "http" && url.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${url.scheme}" } }
         refuse_private_host(v.options, url)?
         if is_page && v.options.obey_robots { obey_robots(client, mut v, mut trail, url, sends_credentials)? }
-        let (page, target) = load(client, v, mut trail, url, if is_page { v.options.max_body } else { MAX_ROBOTS }, sends_credentials)?
-        if v.options.verbose { std.sys.Stdio.eprintln("vein: ${page.status} ${url.text}") }
+        let max_body = if is_page { v.options.max_body } else { MAX_ROBOTS }
+        let asks_markdown = is_page && v.options.accept_markdown && !names_header(v.options, "Accept")
+        let answer = load(client, v, mut trail, url, max_body, sends_credentials, asks_markdown)?
+        // Some sites have no page at all for who takes Markdown. One that wants a sign-in or fewer requests gets no
+        // second one.
+        let is_missing = match answer.0.status { 401 | 407 | 429 => false, n => n >= 400 && n < 500 }
+        if asks_markdown && is_missing {
+            answer = load(client, v, mut trail, url, max_body, sends_credentials, false)?
+        }
+        let (page, target) = answer
         let .Some(location) = target else { return page }
         if count == limit { fail VisitError { message: "more than $limit redirects" } }
         count += 1
@@ -119,6 +129,11 @@ priv fn origin(url: std.url.Url) -> str {
     "${url.scheme}://${url.host}:$port"
 }
 
+priv fn names_header(o: Options, name: str) -> bool {
+    for (own, _) in o.headers { if own.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
 /// Headers from `--header` that only the origin the user named may see.
 priv fn is_credential(name: str) -> bool {
     name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
@@ -126,8 +141,8 @@ priv fn is_credential(name: str) -> bool {
 }
 
 /// One request. The second part is where a redirect points to.
-priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, max_body: u64, sends_credentials: bool) -> (Page, Option<str>)
-    needs { wire.Services, wire.Resolver }
+priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, max_body: u64, sends_credentials: bool, asks_markdown: bool) -> (Page, Option<str>)
+    needs { wire.Services, wire.Resolver, std.sys.Stdio }
     fails { VisitError } {
     let request = wire.Request.new("GET", url)
     let now = std.sys.Clock.now()
@@ -143,6 +158,7 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
             request.headers.insert("User-Agent", v.options.user_agent)?
             request.headers.insert("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
         }
+        if asks_markdown { request.headers.insert("Accept", "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8")? }
         request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
         if cookies != "" { request.headers.insert("Cookie", cookies)? }
         for (name, value) in v.options.headers {
@@ -159,6 +175,7 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
         }
         .Ok(answer) => {
             defer wire.Response.close(move answer)
+            if v.options.verbose { say("${answer.status} ${url.text}") }
             if !v.options.no_cookies {
                 for value in answer.headers.values("set-cookie") {
                     keep_cookie(mut trail, std.text.from_utf8_lossy(value), url)

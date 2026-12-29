@@ -17,10 +17,11 @@ pub fn main() -> u8 {
                     provide { wire.Services, Guarded } { fetch(o) }
                 }
             }
+            // It lives long and opens many pages of the same few sites.
             .Ok(.Mcp(o)) => if looks_up_any(o) {
-                provide { wire.Services, wire.Resolver.System } { serve(o) }
+                provide { wire.Services, wire.Resolver.System, wire.Resolver.Remembered(wire.REMEMBER_NS) } { serve(o) }
             } else {
-                provide { wire.Services, Guarded } { serve(o) }
+                provide { wire.Services, Guarded, wire.Resolver.Remembered(wire.REMEMBER_NS) } { serve(o) }
             }
         }
     }
@@ -57,20 +58,29 @@ priv fn fetch(asked: Options) -> u8
 }
 
 priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("vein: $message")
+    say(message)
     1
 }
 
+/// A message can repeat what a server sent.
+priv fn say(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vein: ${plain(message)}") }
+
 priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     if reads_page(o.dump) {
-        if page.status >= 400 { return report("the server answered ${page.status}") }
+        // Too many requests or a missing sign-in stay that in Chrome too.
+        let is_refusal = page.status == 403 || page.status == 503
+        if page.status >= 400 { return report("the server answered ${page.status}${if is_refusal { advice(o, page.url) } else { "" }}") }
         if page.broken is .Some(why) { return report("the page is not complete: $why") }
     }
-    if page.status >= 400 { std.sys.Stdio.eprintln("vein: the server answered ${page.status}") }
-    if page.broken is .Some(why) { std.sys.Stdio.eprintln("vein: the page is not complete: $why") }
+    if page.status >= 400 { say("the server answered ${page.status}") }
+    if page.broken is .Some(why) { say("the page is not complete: $why") }
     try {
         let text = render(page, o)?
-        match o.output { .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?, .None => std.sys.Stdio.write_out(text)? }
+        match o.output {
+            .Some(file) => std.sys.Fs.write(file, std.bytes.of_str(text))?
+            // Source goes to a program or a file as it is, but not to a terminal.
+            .None => std.sys.Stdio.write_out(if std.sys.Stdio.is_tty(1) { plain(text) } else { text })?
+        }
         if page.broken is .None { 0 } else { 1 }
     } catch {
         VisitError { message } => report(message)
@@ -80,7 +90,7 @@ priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 }
 
 /// What to print of a page.
-priv fn render(page: Page, o: Options) -> str needs { std.sys.Random } fails { selectors.SelectorError, VisitError, std.sys.IoError } {
+priv fn render(page: Page, o: Options) -> str needs { std.sys.Random, std.sys.Stdio } fails { selectors.SelectorError, VisitError, std.sys.IoError } {
     if o.dump is .Json && !page.url.userinfo.is_empty() {
         fail VisitError { message: "JSON output needs a URL without credentials" }
     }
@@ -89,11 +99,11 @@ priv fn render(page: Page, o: Options) -> str needs { std.sys.Random } fails { s
         if o.require is .Some(_) { fail VisitError { message: "--require needs an HTML page" } }
         let raw = encoding.decode_non_html(page.body, page.content_type)
         if o.dump is .Json {
-            if (try std.json.Value.parse(raw)) is .Ok(_) { return "$raw\n" }
+            if (try std.json.Value.parse(raw)) is .Ok(_) { return "${escape_controls(raw)}\n" }
             let data = DocumentText { title: "", text: raw }
             return json_line(data)
         }
-        return raw
+        return if o.dump is .Text | .Markdown { plain(raw) } else { raw }
     }
     let t = html.parse_html(encoding.decode_response(page.body, page.content_type))
     if o.require is .Some(css) {
@@ -103,19 +113,27 @@ priv fn render(page: Page, o: Options) -> str needs { std.sys.Random } fails { s
             .Ok(.Some(_)) => ()
         }
     }
-    let roots: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
+    let selected: Vec<dom.NodeId> = match o.select { .Some(css) => selectors.query_selector_all(t, css)?, .None => [t.document()] }
     let base = if o.dump is .Links | .Markdown | .Json { document_base(t, page.url) } else { page.url.clone() }
     // This looks at the whole document, also when only a part of it will be printed.
-    if reads_page(o.dump) && selectors.query_selector(t, "#challenge-form")? is .Some(_) {
-        fail VisitError { message: "the response is a verification page" }
+    if reads_page(o.dump) && is_verification(t) {
+        fail VisitError { message: "the response is a verification page${advice(o, page.url)}" }
     }
+    if !page.is_rendered && o.dump is .Text | .Json | .Markdown | .Accessibility {
+        mark_unshown(mut t)
+        if o.select is .Some(_) { let _ = show_selected(mut t, selected) }
+    }
+    if reads_page(o.dump) && sounds_like_verification(t) { say("this may be a check of the visitor and not the page${advice(o, page.url)}") }
+    if o.main_content { set_hidden(mut t, furniture(t), true) }
+    let roots: Vec<dom.NodeId> = []
+    for id in selected { if !o.main_content || !is_below_hidden(t, id) { roots.push(id) } }
     if o.dump is .Json { return json_line(TitledPage { title: title_of(t), data: page_data(t, roots, page.url.text, base) }) }
     if o.dump is .Accessibility { return accessibility(read_document(page, t)?, roots, false, std.u64.MAX) }
     let out: str = ""
     for id in roots {
         match o.dump {
             .Html => out.push(if o.select is .Some(_) { t.outer_html(id) } else { t.inner_html(id) })
-            .Text => out.push(visible_text(t, id))
+            .Text => out.push(plain(visible_text(t, id)))
             .Content => out.push(t.text_content(id))
             .Links => out.push(links_below(t, id, base)?)
             .Markdown => if !is_below_hidden(t, id) { out.push(markdown(t, id, base)) }

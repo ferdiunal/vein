@@ -166,6 +166,8 @@ class Site(BaseHTTPRequestHandler):
             "/calls": ARTICLE + CALLS % self.server.udp.getsockname(),
             "/login": "<title>Giriş</title>",
             "/check-200": ARTICLE if passed else CHALLENGE + PASSES,
+            "/check-other": ARTICLE if passed else "<title>Kontrol</title><div id=px-captcha></div>" + PASSES,
+            "/check-title": ARTICLE if passed else "<title>Just a moment...</title>" + PASSES,
             "/check-403": ARTICLE if passed else "<title>Kontrol</title>" + PASSES,
         }
         if self.path in ("/never", "/slow"):
@@ -206,6 +208,9 @@ def check_addresses(helper):
     wrong = [a for a in public if not module.public_addresses(a)] + [a for a in private if module.public_addresses(a)]
     for address in wrong:
         print(f"FAIL address {address}")
+    if module.CHECKS not in Path(__file__).with_name("verification.blood").read_text():
+        print("FAIL the helper and verification.blood know different checks")
+        wrong.append("checks")
     return wrong
 
 
@@ -445,7 +450,7 @@ def check(binary, root, pool):
 
     refuses("a missing page", fetch("/missing", "--json"), "answered 404")
     refuses("a check without a visitor", fetch("/challenge", "--json", "--timeout", "4"), "--show-browser")
-    for path in ["/check-200", "/check-403"]:
+    for path in ["/check-200", "/check-other", "/check-title", "/check-403"]:
         shows(f"{path} after the visitor passed", fetch(path, "--json", "--show-browser"), title="Yazı")
     for path in ["/missing", "/to-missing", "/challenge"]:
         refuses(f"{path} in a window", fetch(path, "--json", "--show-browser", "--timeout", "4"), "timed out")

@@ -10,7 +10,9 @@ stage="out/vein-$version"
 mkdir -p "$stage/licenses"
 
 blood check > /dev/null
-blood build vein.main --release -o "$stage/vein" > /dev/null
+# By default Blood builds for processors from 2013 on (x86-64-v3). This runs on any x86-64, and parsing pages took as
+# long with it as without.
+BLOOD_CPU=generic blood build vein.main --release -o "$stage/vein" > /dev/null
 [ "$("$stage/vein" --version)" = "vein $version" ]
 node apps/vein/check.mjs "$stage/vein"
 node apps/vein/check_mcp.mjs "$stage/vein"
