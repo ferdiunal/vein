@@ -10,7 +10,8 @@ HTML ayrıştırıcısı, DOM'u, CSS seçicileri, karakter kodlamaları ve ağ k
 
 Vein bir sayfayı indirir ya da HTML'i standart girdiden okur. Sonucu HTML, metin, bağlantı listesi, JSON
 veya Markdown olarak standart çıktıya yazar. Bir CSS seçicisiyle sonucu daraltabilir ya da
-yazmadan önce eşleşme arayabilirsiniz. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
+yazmadan önce eşleşme arayabilirsiniz. [Bütün bir sitenin](#bütün-bir-site) sayfalarını listeleyebilir ya da
+Markdown olarak kaydedebilirsiniz. [Neler çalışıyor](#neler-çalışıyor) bölümüne bakın.
 
 ```console
 $ vein fetch https://tr.wikipedia.org/wiki/Toplardamar --select '#firstHeading, .mw-heading2 h2' --dump text
@@ -227,6 +228,68 @@ vein fetch https://example.com/hesap --markdown --profile chrome-kopyam
 - Eklentiler kapalı kalır, son seferki sekmeler yüklenmeden kapatılır.
 - Klasörü alan herkes sizin adınıza giriş yapmış olabilir. Onu gizli tutun ve depolara eklemeyin.
 
+## Bütün bir site
+
+`vein map` bir sitenin sayfalarını listeler. `vein crawl` onları açar ve her biri için bir Markdown dosyası yazar.
+
+```sh
+vein map https://example.com/ > sayfalar.txt
+vein crawl https://example.com/docs/ --output belgeler --depth 2 --main-content
+```
+
+`map` önce verdiğiniz sayfayı ve bağlantılarını, sonra site haritalarındakileri listeler: `robots.txt` dosyasında adı geçenleri ve
+`/sitemap.xml` dosyasını. Başka sayfa açmaz; bu yüzden hızlıdır ama bir adresin hâlâ çalışıp çalışmadığını bilemez.
+
+`crawl` verdiğiniz sayfadan başlar ve en yakın sayfalardan başlayarak bağlantıları izler. Her dosyanın başında
+sayfanın adresi ve başlığı vardır:
+
+```text
+---
+url: "https://example.com/docs/cay"
+title: "Çay"
+---
+
+# Çay
+
+Demleyin.
+```
+
+Standart çıktıya her sayfa için dosyanın adını ve adresi içeren bir satır yazılır. Hangi sayfaların neden kaydedilmediği standart hataya yazılır.
+
+| Seçenek | Ne yapar |
+|---|---|
+| `--limit SAYI` | `crawl` en çok bu kadar sayfa açar, varsayılan 100. `map` en çok bu kadar adres listeler, varsayılan 5.000 |
+| `--depth SAYI` | `crawl` ilk sayfadan kaç bağlantı uzağa gider. Varsayılan 3; 0 yalnızca o sayfayı kaydeder |
+| `--delay SANİYE` | İki istek arasındaki bekleme. Varsayılan 1; `0.5` de olur |
+| `--output`, `-o` | `crawl` için klasör (zorunlu), `map` için dosya. Aynı adlı dosyaların üzerine yazılır |
+| `--main-content` | `crawl` için: [yalnızca ana içerik](#yalnızca-ana-içerik). Menülerdeki bağlantılar yine izlenir |
+
+`fetch` komutunun istek seçenekleri burada da geçerlidir: `--header`, `--cookies`, `--proxy`, `--timeout`, `--verbose` gibi. Chrome
+seçenekleri ve `--accept-markdown` kullanılamaz.
+
+- **Site nedir?** Kayıtlı bir alan adı ve altındaki her ad: `example.com`, `www.example.com` ve `blog.example.com`, sayfanızın
+  portunda. `siz.github.io` gibi adlar farklı kişilere aittir, bu yüzden her biri ayrı bir sitedir. Başka siteye giden yönlendirme
+  izlenmez. `--allow-private-network` verildiğinde özel adreslere yalnızca ilk sayfası da özel bir adreste olan site gidebilir. İlk sayfaya
+  giden yönlendirmeler `fetch` ile aynıdır, ama ondan sonra internetteki bir site, kendi alan adındaki bir adla Vein'i modeminize yönlendiremez.
+  Hem genel hem özel adresi olan bir ad genel sayılır ve yalnızca genel adresleri kullanılır. Sunucu yalnızca özel adreste
+  dinliyorsa ad yerine o adresi verin.
+- **Her sayfa bir kez.** Yalnızca `www`, `http` veya `#bölüm` kısmı farklı olan adresler tek sayfadır; aynı yere yönlendirenler
+  de öyle. `<link rel="canonical">` ile başka bir sayfayı gösteren sayfa, o sayfa için aynı başlık ve metin zaten kaydedildiyse
+  atlanır. Farklıysa ikisi de kaydedilir, çünkü birçok site yanlış sayfayı gösterir.
+- **`robots.txt` burada da size kalmış.** `--obey-robots` yasaklanan sayfaları atlar ve `Crawl-delay` ile istenen kadar, en çok
+  30 saniye bekler. Size ait olmayan sitelerde kullanın. Vein kaç adresin yasaklandığını yazar, `--verbose` ile hangileri olduğunu da.
+- **Vein kendini tanıtır.** `fetch --markdown` komutunun tersine ikisi de Vein'in kendi kullanıcı aracısını gönderir. Site bunu
+  reddederse `--browser-headers` kullanabilirsiniz.
+- **Yoğun sunucuya zaman tanır.** 429, 502, 503 veya 504 yanıtından sonra Vein `Retry-After` ne diyorsa o kadar, en çok 30 saniye
+  bekleyip yeniden dener, en fazla iki kez. Kopan bir bağlantıdan sonra bir kez daha dener. Bir sunucu daha uzununu isterse veya art arda beş adresi tam yanıt vermezse o sunucunun kalanı atlanır.
+  Bu, ilk sayfanın sunucusuysa çıkış kodu 1 olur. Hangi sunucuda olursa olsun art arda 25 adres böyle kalırsa tarama yine 1 koduyla
+  biter. Kaydedilenler kalır.
+- **Size ait olan sitede kalır.** `--header` ile verilen `Authorization`, `Cookie` ve `Proxy-Authorization` yalnızca verdiğiniz adresin
+  sunucusuna, diğer başlıklar sitenin bütün sunucularına gider. Başka yerdeki bir site haritasına veya `robots.txt` dosyasına yalnızca
+  kullanıcı aracınız gider, çerezler ve diğer başlıklar gitmez. İlk sayfanın yönlendirmeleri `fetch` ile aynıdır: bu üçü dışındaki başlıklar iletilir.
+- **Betik gerektiren sayfalar.** Kendini JavaScript ile kuran bir sayfanın burada metni olmaz ve Vein bunu bildirir. Böyle bir sayfa
+  için `vein fetch --browser` kullanın.
+
 ## Yapay zekâ asistanıyla kullanım
 
 `vein mcp`, Claude gibi asistanların sayfa açıp okumasını sağlar. Bunun için
@@ -272,7 +335,7 @@ ayrı bir sunucu sürecine bağlayın.
 - **Varsayılan kullanıcı aracısı `Vein/0.7.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
-- **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda `--obey-robots` kullanın.
+- **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda ve `vein crawl` ile `--obey-robots` kullanın.
   `--browser-headers` ile birlikte sayfaya hem Vein için hem de gönderilen kullanıcı aracısı için izin
   verilmiş olmalıdır.
 - **Vein'in kendi HTTP istemcisi, siz izin vermedikçe özel ağ adreslerini reddeder.** Bu, yönlendirmeden sonra ve herkese açık bir ad
@@ -296,6 +359,7 @@ ayrı bir sunucu sürecine bağlayın.
 | CSS seçicileri | Tamam; `:has()`, `:is()` ve `:nth-child()` dahil |
 | Karakter kodlamaları | Tamam. Web'in 39 kodlamasının hepsi; hangisi olduğunu tarayıcılar gibi bulur |
 | Çerezler, `robots.txt`, yönlendirmeler | Tamam |
+| Bir sitenin sayfalarını listeleme ve kaydetme | JavaScript gerektirmeyen sayfalar için tamam |
 | Yapay zekâ asistanları için MCP sunucusu | Sayfa okumak için tamam. Tıklama ve yazma JavaScript bekliyor |
 | TLS 1.2 ve 1.3 üzerinden HTTP/2 ve HTTP/1.1, proxy'ler, gzip, deflate, Brotli, Zstandard | Tamam |
 | JavaScript (V8) | Betikler, değerler ve geri çağrılar `pkg/v8` içinde çalışıyor. Web API'leri henüz yok |
@@ -322,6 +386,7 @@ blood test pkg/html apps/vein                 # bazı paketlerin testleri
 blood test                                    # V8 dahil tüm paketler
 node apps/vein/check.mjs ./vein               # programı küçük bir yerel siteye karşı dener
 node apps/vein/check_mcp.mjs ./vein           # aynısı, vein mcp için
+node apps/vein/check_crawl.mjs ./vein         # vein map ve vein crawl komutlarını saldırgan sitelere karşı dener
 python3 apps/vein/browser_test.py ./vein      # aynısını vein-browser.py için Chrome ile yapar
 ```
 

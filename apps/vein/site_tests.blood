@@ -1,0 +1,262 @@
+namespace vein
+
+priv fn at(address: str) -> std.url.Url fails { std.Malformed } { std.url.parse(address)? }
+
+test "a site is a registered domain with all its hosts" {
+    let site = Site.of(at("https://www.a.test/start")?)
+    for address in ["https://a.test/", "http://www.a.test/x", "https://deep.blog.a.test/", "https://a.test:443/"] {
+        std.test.assert_msg(site.holds(at(address)?), address)
+    }
+    assert !Site.of(at("https://a.test:3000/")?).holds(at("https://a.test/")?)
+    for address in ["https://b.test/", "https://xa.test/", "https://a.test.evil.test/", "https://test/", "ftp://a.test/", "mailto:x@a.test", "javascript:1", "https://a.test:8443/"] {
+        std.test.assert_msg(!site.holds(at(address)?), address)
+    }
+}
+
+test "hosts below a public suffix belong to different people" {
+    let site = Site.of(at("https://one.github.io/")?)
+    assert site.holds(at("https://one.github.io/x")?)
+    assert !site.holds(at("https://two.github.io/")?)
+    assert !site.holds(at("https://github.io/")?)
+}
+
+test "an address without a domain is a site of its own" {
+    let site = Site.of(at("http://127.0.0.1:8080/")?)
+    assert site.holds(at("http://127.0.0.1:8080/x")?)
+    assert !site.holds(at("http://127.0.0.2:8080/")?)
+    assert !site.holds(at("http://127.0.0.1:9090/")?)
+    assert Site.of(at("http://localhost/")?).holds(at("http://localhost/x")?)
+    assert Site.of(at("http://[::1]/")?).holds(at("http://[::1]/x")?)
+}
+
+test "one page has one address" {
+    let cases: Vec<(str, str)> = [
+        ("HTTP://A.test:80/x/../b#part", "http://a.test/b"), ("https://a.test", "https://a.test/"), ("https://a.test/b?", "https://a.test/b?")
+        ("https://user:secret@a.test/", "https://a.test/"), ("https://a.test/%7eme/%c3%bc?q=%2d%2f", "https://a.test/%7eme/%c3%bc?q=%2d%2f")
+        ("https://a.test/%zz%2", "https://a.test/%zz%2"), ("https://a.test:8443/", "https://a.test:8443/"), ("https://a.test/a?b=1&a=2", "https://a.test/a?b=1&a=2")
+    ]
+    for (address, wanted) in cases {
+        let found = bare_address(at(address)?)
+        std.test.assert_msg(found.text == wanted, "$address became ${found.text}")
+        assert bare_address(found).text == found.text
+    }
+}
+
+test "http, https and www lead to the same page" {
+    let same = page_key(at("https://a.test/b?c")?)
+    for address in ["http://a.test/b?c", "https://www.a.test/b?c#d", "http://www.a.test:80/b?c"] { std.test.assert_msg(page_key(at(address)?) == same, address) }
+    for address in ["https://a.test/b", "https://a.test/b/?c", "https://a.test/B?c", "https://m.a.test/b?c", "https://a.test:81/b?c"] {
+        std.test.assert_msg(page_key(at(address)?) != same, address)
+    }
+}
+
+test "escapes that mean the same are the same" {
+    for (one, other) in [("/%7eme/%c3%bc?q=%2d%2f", "/~me/%C3%BC?q=-%2F"), ("/b?", "/b"), ("/%zz", "/%25zz")] {
+        std.test.assert_msg(page_key(at("https://a.test$one")?) == page_key(at("https://a.test$other")?), one)
+    }
+    // Only one pass, or an escaped escape would become another address.
+    for (one, other) in [("/%252e", "/%2e"), ("/%%32e%%32e/y", "/y"), ("/%2f", "//")] {
+        std.test.assert_msg(page_key(at("https://a.test/x$one")?) != page_key(at("https://a.test/x$other")?), one)
+    }
+}
+
+test "a file name shows where a page is from" {
+    assert file_name(at("https://www.a.test/")?) == "www.a.test.md"
+    assert file_name(at("https://a.test/blog/hello-world")?) == "a.test_blog_hello-world.md"
+    assert file_name(at("https://a.test/v1.2/")?) != file_name(at("https://a.test/v1.2")?)
+}
+
+test "different pages have different files" {
+    // Some file systems do not tell upper case from lower case.
+    let addresses = [
+        "https://a.test/a/b", "https://a.test/a_b", "https://a.test/a-b", "https://a.test/A/b", "https://a.test/a//b", "https://a.test/a/b/", "https://a.test/a?b"
+        "https://a.test/a%2Fb", "https://a.test/a%3Fb", "https://b.a.test/a", "https://a.test/a:b", "http://a.test:81/a/b"
+        "https://a.test/${std.text.repeat("x", 300)}", "https://a.test/${std.text.repeat("x", 301)}"
+    ]
+    let names: Vec<str> = []
+    for address in addresses {
+        let name = std.text.lower(file_name(at(address)?))
+        std.test.assert_msg(!names.contains(name), name)
+        names.push(name)
+    }
+}
+
+test "no address leads out of the folder" {
+    for address in [
+        "http://../../etc/passwd", "http://a.test/..%2f..%2fetc%2fpasswd", "http://a.test/%2e%2e/%2E%2E/x", "http://a.test/..\\..\\x", "http://a.test/%00", "http://a.test/a%0Ab"
+        "http://.a.test/", "http://a.test/~/.ssh/", "http://a.test/%E2%80%AE.md", "http://a.test/%C2%85", "http://[::1]/x", "http://-rf/", "http://a.test/${std.text.repeat("../a%2f", 400)}"
+        "http://a.test/con", "http://a.test/a*b|c;d$(e)`f`'g\"", "http://${std.text.repeat("a", 250)}/"
+    ] {
+        let name = file_name(at(address)?)
+        let is_plain = name.len() <= 200 && name.ends_with(".md") && std.text.is_ascii_alnum(name.byte(0))
+        for b in std.bytes.of_str(name) { if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '-' && b != '_' { is_plain = false } }
+        std.test.assert_msg(is_plain, name)
+    }
+}
+
+test "every page waits once, nearest first" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        for (address, depth) in [("https://a.test/", 0u64), ("https://a.test/2", 1), ("https://www.a.test/2#x", 1), ("https://a.test/3", 2)] { assert q.add(at(address)?, depth) }
+        assert q.len() == 3
+        let found: Vec<str> = []
+        while q.next() is .Some(w) { found.push("${w.depth} ${w.url.text}") }
+        assert found == ["0 https://a.test/", "1 https://a.test/2", "2 https://a.test/3"]
+        // One that has been there does not come back.
+        assert q.add(at("https://a.test/2")?, 1)
+        assert q.next() is .None
+    }
+}
+
+test "a page that is done under another address is not opened again" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        assert q.add(at("https://a.test/old")?, 1) && q.add(at("https://a.test/new")?, 1)
+        let .Some(_) = q.next() else { assert false; return }
+        // A redirect led there.
+        assert q.finish(at("https://a.test/new")?)
+        assert !q.finish(at("https://a.test/new")?)
+        assert q.next() is .None
+    }
+}
+
+test "a copy has the same text and names the same address" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        let list = at("https://a.test/list")?
+        let (red, blue) = (at("https://a.test/list?red")?, at("https://a.test/list/?blue")?)
+        let named: Option<std.url.Url> = .Some(list.clone())
+        assert !q.has_copy(red, named, ["red"])
+        q.keep(red, named, ["red"])
+        // The page that the other one named has the same text, or it has more.
+        assert q.has_copy(list, .None, ["red"]) && !q.has_copy(list, .None, ["red and blue"])
+        q.keep(list, .None, ["red and blue"])
+        assert q.has_copy(at("https://a.test/sale/list")?, named, ["red and blue"]) && q.has_copy(blue, named, ["red"])
+        // Many sites name one address on every page by mistake. That may cost no text.
+        assert !q.has_copy(blue, named, ["blue"]) && !q.has_copy(at("https://a.test/about")?, named, ["about us"])
+        // Without a claim, the same words may be on two pages.
+        assert !q.has_copy(at("https://a.test/soon")?, .None, ["red and blue"])
+    }
+}
+
+test "a page has one text at all its addresses" {
+    let (tea, mail) = (at("https://a.test/tea")?, at("https://u:p@a.test/tea?from=(mail)|x#top")?)
+    let named: Option<std.url.Url> = .Some(tea.clone())
+    let seen = "[Tea](https://a.test/tea) [\\[How\\]](https://a.test/tea?from=%28mail%29%7Cx#how) ![](https://a.test/tea?from=%28mail%29%7Cx)"
+    let marked = "[Tea](\u{1}) [\\[How\\]](\u{1}#how) ![](\u{1})"
+    assert with_own_address_marked(seen, mail, named) == marked
+    assert with_own_address_marked("[Tea](https://a.test/tea) [\\[How\\]](https://a.test/tea#how) ![](https://a.test/tea)", tea, .None) == marked
+    assert texts_of("T", seen, mail, named) == ["T\n$seen", "T\n$marked"]
+    // Longer addresses, other pages and words stay.
+    for text in [
+        "[a](https://a.test/tea/green)", "[a](https://a.test/tea?p=2)", "[a](https://a.test/)", "see (https://a.test/tea) and [b] (https://a.test/tea)", "https://a.test/tea#how"
+        "write \\[top\\](https://a.test/tea)", "[a]()", "[a](#x)", "](https://a.test/tea", "](", "(", "", "çay ]("
+    ] {
+        std.test.assert_msg(with_own_address_marked(text, tea, .None) == text, text)
+    }
+}
+
+test "a copy is found by either of its texts" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        let (list, red) = (at("https://a.test/list")?, at("https://a.test/list?red")?)
+        let named: Option<std.url.Url> = .Some(list.clone())
+        q.keep(list, .None, ["as it is", "marked"])
+        assert q.has_copy(red, named, ["as it is", "marked in another way"]) && q.has_copy(red, named, ["with its address", "marked"])
+        assert !q.has_copy(red, named, ["with its address", "marked in another way"]) && !q.has_copy(red, .None, ["as it is", "marked"])
+    }
+}
+
+test "another form of an address is there if the first one fails" {
+    provide { std.sys.Random.Fixed } {
+        let forms = ["http://a.test/b", "https://a.test/b", "http://www.a.test/b", "https://www.a.test/b"]
+        let q = Queue.with_forms()?
+        for form in forms { assert q.add(at(form)?, 1) && q.add(at(form)?, 1) }
+        assert q.len() == 4
+        assert q.next() is .Some(first) && first.url.text == "http://a.test/b"
+        let .Some(second) = q.next() else { assert false; return }
+        assert second.url.text == "https://a.test/b"
+        // This one worked, so the others are not needed.
+        assert q.finish(second.url)
+        assert q.next() is .None
+        // A list has each page once.
+        let list = Queue.new()?
+        for form in forms { assert list.add(at(form)?, 1) }
+        assert list.len() == 1
+    }
+}
+
+test "a silent host is left out alone" {
+    provide { std.sys.Random.Fixed } {
+        let hosts = Hosts.new()?
+        let (dead, live) = (at("http://old.a.test/1")?, at("http://a.test/1")?)
+        for i in 0u64..4 { assert !hosts.note(dead, false); assert !hosts.is_out(dead) }
+        // Any whole answer clears it.
+        assert !hosts.note(dead, true)
+        for i in 0u64..4 { assert !hosts.note(dead, false) }
+        assert hosts.note(dead, false) && hosts.is_out(dead) && !hosts.is_out(live)
+        assert !hosts.is_out(at("http://old.a.test:81/")?)
+        hosts.leave_out(live)
+        assert hosts.is_out(live)
+    }
+}
+
+test "a site where no host answers is given up" {
+    provide { std.sys.Random.Fixed } {
+        let hosts = Hosts.new()?
+        for i in 0u64..24 { let _ = hosts.note(at("http://h$i.a.test/")?, false) }
+        assert !hosts.are_hopeless()
+        let _ = hosts.note(at("http://h24.a.test/")?, false)
+        assert hosts.are_hopeless()
+        let _ = hosts.note(at("http://a.test/")?, true)
+        assert !hosts.are_hopeless()
+    }
+}
+
+test "a site cannot fill the memory with addresses" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        let long = std.text.repeat("x", 7_000)
+        let added: u64 = 0
+        while added < 20_000 && q.add(at("https://a.test/$added$long")?, 1) { added += 1 }
+        assert added > 1_000 && added < 10_000
+        // A longer one counts as none, and does not end the list.
+        let other = Queue.new()?
+        assert other.add(at("https://a.test/$long$long")?, 1) && other.len() == 0 && other.too_long == 1
+    }
+}
+
+test "two requests keep their distance" {
+    provide { std.sys.Clock.Test } {
+        let pace = Pace { gap_ns: 1_000_000_000 }
+        let start = std.sys.Clock.now()
+        assert pace.wait() < 1_000_000
+        pace.finish()
+        assert pace.wait() >= 900_000_000
+        assert std.sys.Clock.now() - start >= 900_000_000
+        // The site asked for more once.
+        pace.hold(5_000_000_000)
+        pace.finish()
+        assert pace.wait() >= 4_900_000_000
+        pace.finish()
+        assert pace.wait() < 1_100_000_000
+    }
+}
+
+test "a site can ask for longer pauses, but not for any length" {
+    let pace = Pace { gap_ns: 1_000_000_000 }
+    for (ms, wanted) in [(500u64, 1_000_000_000u64), (4_000, 4_000_000_000), (2_000, 4_000_000_000), (1_000_000_000, 30_000_000_000)] {
+        pace.slow_down(ms)
+        assert pace.gap_ns == wanted
+    }
+    // Whoever starts the walk may want more than that.
+    let patient = Pace { gap_ns: 60_000_000_000 }
+    patient.slow_down(1_000_000_000)
+    assert patient.gap_ns == 60_000_000_000
+}
+
+test "front matter has no way out of its quotes" {
+    let head = front_matter("https://a.test/?a='b'", "He said \"hi\"\\ \u{1b}[31m\u{85}\n---\nurl: evil\u{2028}\u{202e}\u{fffe}\u{ffff}\u{feff}x")
+    assert head == "---\nurl: \"https://a.test/?a='b'\"\ntitle: \"He said \\\"hi\\\"\\\\ [31m --- url: evil x\"\n---\n\n"
+    assert front_matter("https://a.test/", "") == "---\nurl: \"https://a.test/\"\n---\n\n"
+}

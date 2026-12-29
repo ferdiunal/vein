@@ -1,0 +1,100 @@
+/// Tests of where a walk may go. Names are answered here, so nothing is looked up.
+namespace vein
+
+priv layer KnownNames: wire.Resolver {
+    fn resolve(host: str, mut waiter: wire.Waiter) -> Vec<std.sys.IpAddr> fails { wire.Unresolved } {
+        let texts: Vec<str> = match host {
+            "public.test" => ["8.8.8.8"]
+            "private.test" => ["192.168.1.1"]
+            // It gets no more rights than a public one.
+            "mixed.test" => ["8.8.8.8", "10.0.0.1"]
+            _ => fail wire.Unresolved { blocked: false, message: "no such name" }
+        }
+        let found: Vec<std.sys.IpAddr> = []
+        for text in texts {
+            let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(text)
+            if ip is .Some(a) { found.push(a) }
+        }
+        found
+    }
+}
+
+priv fn walk_of(proxy: Option<str>) -> Visit needs { std.sys.Random } fails { std.sys.IoError } {
+    Visit { options: Options { proxy: proxy.clone() }, robots: net.RobotsCache.new()?, walks: true, may_be_private: true }
+}
+
+test "a site is private when its first page is on a private address" {
+    provide { std.sys.Host } {
+        provide { wire.Services, KnownNames } {
+            let v = walk_of(.None)?
+            for (address, wanted) in [
+                ("http://public.test/", Network.Public), ("http://private.test/", .Private), ("http://mixed.test/", .Both), ("http://gone.test/", .Public)
+                ("http://8.8.8.8/", .Public), ("http://10.1.2.3/", .Private), ("http://[::1]/", .Private), ("http://localhost/", .Private), ("http://a.localhost/", .Private)
+            ] {
+                std.test.assert_msg(network_of(v, std.url.parse(address)?) == wanted, address)
+            }
+        }
+    }
+}
+
+test "a proxy that looks names up keeps them to itself" {
+    provide { std.sys.Host } {
+        provide { wire.Services, KnownNames } {
+            for (proxy, wanted) in [("http://p.test", false), ("socks5h://p.test", false), ("socks4a://p.test", false), ("socks5://p.test", true), ("socks4://p.test", true)] {
+                let v = walk_of(.Some(proxy.clone()))?
+                std.test.assert_msg((network_of(v, std.url.parse("http://private.test/")?) is .Private) == wanted, proxy)
+                assert network_of(v, std.url.parse("http://127.0.0.1/")?) is .Private
+            }
+        }
+    }
+}
+
+test "only the proxy itself may be private behind the guard" {
+    provide { std.sys.Host } {
+        let hour = std.time.Duration { ns: 3_600_000_000_000 }
+        provide { wire.Services, GuardedBehind("127.0.0.1") } {
+            assert (try wire.addresses_of("127.0.0.1", hour)) is .Ok(_)
+            assert (try wire.addresses_of("127.0.0.2", hour)) is .Err(e) && e.kind is .Blocked
+        }
+        provide { wire.Services, GuardedBehind("") } {
+            assert (try wire.addresses_of("127.0.0.1", hour)) is .Err(e) && e.kind is .Blocked
+            assert (try wire.addresses_of("8.8.8.8", hour)) is .Ok(_)
+        }
+    }
+}
+
+priv fn addresses(texts: Vec<str>) -> Vec<std.sys.IpAddr> {
+    let found: Vec<std.sys.IpAddr> = []
+    for text in texts {
+        let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(text)
+        if ip is .Some(a) { found.push(a) }
+    }
+    found
+}
+
+test "a name with addresses of both kinds is reached at the public ones" {
+    // Offices and homes with IPv6 have such names.
+    let both = only_public(addresses(["192.168.1.1", "2606:4700::1", "fd00::1", "8.8.8.8", "127.0.0.1"]), "both.test")?
+    assert both == addresses(["2606:4700::1", "8.8.8.8"])
+    assert (try only_public(addresses(["192.168.1.1", "::1"]), "private.test")) is .Err(e) && e.blocked
+    // No address at all is no refusal.
+    assert only_public([], "empty.test")?.is_empty()
+}
+
+test "the proxy gets no right that a page on its host would share" {
+    provide { std.sys.Host } {
+        for (proxy, address, is_outside, wanted) in [
+            ("socks5://p.test:1080", "http://a.test/", false, "p.test"), ("socks5://p.test:1080", "http://a.test/", true, "p.test")
+            // Both are looked up here, and nobody could tell which one is meant.
+            ("socks5://p.test:1080", "http://p.test/admin", false, ""), ("socks4://p.test:1080", "http://P.test/admin", true, "")
+            // Such a proxy looks up the page itself, so only the proxy is asked about here.
+            ("http://p.test:3128", "http://p.test/", false, "p.test"), ("socks5h://p.test:1080", "http://p.test/", false, "p.test")
+            // It is no page of the site, so there is no reason to take the risk.
+            ("http://p.test:3128", "http://p.test/sitemap.xml", true, "")
+        ] {
+            let v = walk_of(.Some(proxy.clone()))?
+            std.test.assert_msg(excused_host(v.options, std.url.parse(address)?, is_outside)? == wanted, "$proxy $address")
+        }
+        assert excused_host(Options {}, std.url.parse("http://a.test/")?, false)? == ""
+    }
+}

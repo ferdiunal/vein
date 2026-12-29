@@ -68,6 +68,13 @@ priv fn recall(all: Vec<Remembered>, host: str) -> Vec<std.sys.IpAddr> {
 
 priv fn forget(move known: std.sync.Mutex<Vec<Remembered>>) { let _ = std.sync.Mutex.into_inner(move known) }
 
+/// The addresses that a request to `host` would try now. For a caller whose rules depend on where a host is.
+pub fn addresses_of(host: str, timeout: std.time.Duration) -> Vec<std.sys.IpAddr> needs { Services, Resolver } fails { Error } {
+    let w = new_waiter(.Some(timeout), .None)?
+    defer close_waiter(move w)
+    resolve(host, mut w)?
+}
+
 /// Asks the machine's resolver, but not for longer than the request may take.
 pub fn lookup(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> needs { Native, std.sys.Poll, std.sys.Clock } fails { Unresolved } {
     // An address needs no name server, and must not wait in line behind names that do.

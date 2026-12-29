@@ -145,6 +145,20 @@ test "unused connections expire, and a pool can be turned off" {
     }
 }
 
+test "after a disconnect the next request opens a connection" {
+    provide { Rig } {
+        let s = set_stage(Config {})?
+        defer strike(move s)
+        // The client hangs up on the first one, and the server hears that before the second one comes.
+        let heard = against(s.listener, [[.Hear, .Say { text: HELLO }, .Listen], [.Hear, .Say { text: HELLO }]]) {
+            assert fetch(s.client, get(url(s, "/"))?)?.1 == "hello"
+            s.client.disconnect()
+            assert fetch(s.client, get(url(s, "/"))?)?.1 == "hello"
+        }
+        assert heard.len() == 4
+    }
+}
+
 test "a response split at every byte reads the same" {
     provide { Rig } {
         let s = set_stage(Config {})?

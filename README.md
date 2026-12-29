@@ -9,7 +9,8 @@ parser, DOM, CSS selectors, character encodings and network stack, and compiles 
 
 Vein fetches a page or reads HTML from standard input. It prints HTML, text, links, JSON or
 Markdown to standard output. Use a CSS selector to narrow the result or require a match
-before printing. See [what works](#what-works).
+before printing. It can also list the pages of a [whole site](#a-whole-site) or save them as Markdown.
+See [what works](#what-works).
 
 ```console
 $ vein fetch https://en.wikipedia.org/wiki/Vein --select '#firstHeading, .shortdescription' --dump text
@@ -225,6 +226,68 @@ vein fetch https://example.com/account --markdown --profile my-chrome
 - Extensions stay off, and tabs of the last time are closed before they load.
 - Whoever has the folder can be signed in as you. Keep it private and out of repositories.
 
+## A whole site
+
+`vein map` lists the pages of a site. `vein crawl` opens them and writes one Markdown file for each.
+
+```sh
+vein map https://example.com/ > pages.txt
+vein crawl https://example.com/docs/ --output docs --depth 2 --main-content
+```
+
+`map` lists the page you give and its links, then what the sitemaps have: the ones that `robots.txt` names and
+`/sitemap.xml`. It opens no other page, so it is quick, but it cannot know whether an address still works.
+
+`crawl` starts at your page and follows links, nearest pages first. Each file starts with the address and title of
+its page:
+
+```text
+---
+url: "https://example.com/docs/tea"
+title: "Tea"
+---
+
+# Tea
+
+Steep it.
+```
+
+Standard output gets a line with the file and the address of each page. Standard error says which pages were not saved, and why.
+
+| Option | What it does |
+|---|---|
+| `--limit NUMBER` | `crawl` opens at most this many pages, 100 by default. `map` lists at most this many, 5,000 by default |
+| `--depth NUMBER` | How many links `crawl` follows from the first page. The default is 3, and 0 saves that page only |
+| `--delay SECONDS` | The pause between two requests. The default is 1, and `0.5` works too |
+| `--output`, `-o` | The folder for `crawl`, which needs one, or a file for `map`. Files of the same name are replaced |
+| `--main-content` | For `crawl`: [only the main content](#only-the-main-content). It still follows the links in menus |
+
+They also take the options of `fetch` for requests, such as `--header`, `--cookies`, `--proxy`, `--timeout` and `--verbose`,
+but not those for Chrome or `--accept-markdown`.
+
+- **What a site is.** A registered domain with all its hosts: `example.com`, `www.example.com` and `blog.example.com`, on the port
+  of your page. Hosts such as `you.github.io` belong to different people, so each is a site of its own. Redirects to another
+  site are not followed. With `--allow-private-network`, only a site whose first page is on a private address may use others
+  there. Redirects on the way to the first page work as in `fetch`, but after that a site on the internet cannot send Vein to
+  your router through a name in its domain. A name with public and private addresses counts as public, and only its public
+  addresses are used. If the server listens on the private one alone, give that address and not the name.
+- **Each page once.** Addresses that differ only in `www`, `http` or `#part` are one page, and so are those that lead to the
+  same place. A page that names another one with `<link rel="canonical">` is left out if the same title and text are saved for
+  that one. If they differ, both are saved, because many sites name the wrong page.
+- **`robots.txt` is up to you here too.** `--obey-robots` leaves out what it forbids and takes the pause of its `Crawl-delay`,
+  up to 30 seconds. Use it on sites that are not yours. Vein says how many addresses were forbidden, and which with `--verbose`.
+- **Vein says who it is.** Unlike `fetch --markdown`, both send Vein's own user agent. If a site refuses that, there is
+  `--browser-headers`.
+- **A busy server gets its pause.** After a 429, 502, 503 or 504, Vein waits as long as `Retry-After` says, up to 30 seconds, and
+  tries again, twice at most. After a broken connection it tries once more. If a host wants a longer pause, or five of its
+  addresses in a row give no whole answer, the rest of that host is left out. If it is the host of the first page, the exit
+  status is 1. After 25 such addresses in a row on any hosts, the crawl ends with status 1 too. What was saved stays.
+- **What is yours stays with the site.** `Authorization`, `Cookie` and `Proxy-Authorization` from `--header` go to the host of your
+  URL only, and other headers to all hosts of the site. A sitemap or `robots.txt` elsewhere gets your user agent, and no cookies or
+  other headers. Redirects of the first page work as in `fetch`: headers other than those three go along.
+- **Pages without scripts.** A page that builds itself with JavaScript has no text here, and Vein says so. Try
+  `vein fetch --browser` for it.
+
 ## Use it from an AI assistant
 
 `vein mcp` lets assistants such as Claude open and read pages, through the
@@ -269,7 +332,7 @@ when the program ends. Run a separate server per assistant to keep their tabs an
 - **The default user agent is `Vein/0.7.0 (+https://github.com/ferdiunal/vein)`.** Some sites serve
   different pages depending on the request headers. `--browser-headers` changes HTTP headers only.
   Vein keeps its own TLS stack and reports a 403 without retrying.
-- **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own.
+- **`robots.txt` is up to you.** Use `--obey-robots` in programs that follow links on their own, and with `vein crawl`.
   With `--browser-headers`, the page must be allowed for both Vein and the user agent sent.
 - **The native HTTP client refuses private addresses** unless you allow them, also after a redirect and also when a public
   name points to one. So a page cannot send Vein to your router or to a cloud's metadata service. With a
@@ -291,6 +354,7 @@ when the program ends. Run a separate server per assistant to keep their tabs an
 | CSS selectors | Done, with `:has()`, `:is()` and `:nth-child()` |
 | Character encodings | Done. All 39 of the web, found out as browsers do |
 | Cookies, `robots.txt`, redirects | Done |
+| Listing and saving the pages of a site | Done for pages that need no JavaScript |
 | MCP server for AI assistants | Done for reading pages. Clicking and typing need JavaScript |
 | HTTP/2 and HTTP/1.1 over TLS 1.2 and 1.3, proxies, gzip, deflate, Brotli, Zstandard | Done |
 | JavaScript (V8) | Scripts, values and callbacks work inside `pkg/v8`. No web APIs yet |
@@ -315,6 +379,7 @@ blood test pkg/html apps/vein                 # the tests of some packages
 blood test                                    # all packages, including V8
 node apps/vein/check.mjs ./vein               # the program against a small local site
 node apps/vein/check_mcp.mjs ./vein           # the same for vein mcp
+node apps/vein/check_crawl.mjs ./vein         # vein map and vein crawl against hostile sites
 python3 apps/vein/browser_test.py ./vein      # the same with Chrome, for vein-browser.py
 ```
 

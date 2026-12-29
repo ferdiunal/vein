@@ -29,13 +29,13 @@ selectors, network stack and renderer, with V8 for JavaScript.
 | `pkg/encoding` | The 39 encodings of the web, and finding out which one a page has | done |
 | `pkg/brotli` | Blood's own Brotli decoder, plus output for streams that were cut off | done |
 | `pkg/h2` | HTTP/2 without sockets, from Blood's own `http` package | done |
-| `pkg/net` | Cookies, `robots.txt`, blocklists, public suffixes | done |
+| `pkg/net` | Cookies, `robots.txt`, sitemaps, blocklists, public suffixes | done |
 | `pkg/wire` | Connections: DNS, TLS, proxies, HTTP/1.1, HTTP/2, decompression | done |
 | `pkg/net` client | Requests as a browser makes them: redirects, cookies, CORS, cache | next |
 | `pkg/v8` | V8 behind our own C interface (`shim.cc`) | scripts, values, callbacks, limits |
 | `pkg/js` | Web APIs, event loop, modules | |
 | `pkg/browser` | Pages, frames, navigation | |
-| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON, Markdown and accessibility output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients |
+| `apps/vein` | The `vein` command | Native `fetch` and offline `parse` share HTML, text, link, JSON, Markdown and accessibility output. An optional Chrome helper pipes rendered HTML to `fetch`. `mcp` serves pages to AI clients. `map` and `crawl` go through a site |
 | `pkg/mcp` | The server side of the Model Context Protocol, without input or output | done |
 | `pkg/cdp` | DevTools protocol server | |
 | `pkg/render`, `pkg/webgl` | Layout, painting, WebGL | |
@@ -112,7 +112,9 @@ Chrome's own folder is refused, since Chrome protects it from being driven, and 
 
 **`robots.txt` is off by default.** A browser opens the page that its user asks for and does not read
 `robots.txt`, and `vein fetch` does the same. `--obey-robots` turns the check on, for programs that follow
-links on their own.
+links on their own. `vein map` and `vein crawl` do follow links, and still leave the choice to the user: one option
+means the same in every command, and people crawl their own sites, where test servers often forbid everything. What
+protects a site by default is the pause, the limit and an honest user agent.
 
 **No tracker list comes with it.** The well-known lists have licences that this project cannot pass on.
 `net.Blocklist` reads a list of domains or a hosts file that the user brings.
@@ -170,6 +172,56 @@ answered one after another.
   lists. A few sentences in pages of up to 1,000 bytes of text only bring a warning: a contact form can have them too.
 - **Control characters.** They become spaces before Markdown is written, so that what follows one cannot start a heading
   or a list. JSON escapes them, those from U+0080 to U+009F too, since some terminals obey those.
+
+## Going through a site
+
+`apps/vein/walk.blood` has `vein map` and `vein crawl`, `site.blood` what they need to know about addresses, and
+`pkg/net/sitemap.blood` reads sitemaps. It is written from RFC 9309, sitemaps.org, RFC 3986 and RFC 6596.
+
+- **It always ends.** Each round opens a page or drops an address for good, and `--limit` counts the pages that were asked
+  for, not the saved ones. An address gets at most three tries, each with its `--timeout`, and may ask for a minute of pauses in all,
+  with the `robots.txt` of every host on the way. `--delay` comes before each of its requests. Five addresses of a host in a row
+  without a whole answer end that host and no other, since old names of dead machines are common. After 25 of any host, the
+  walk is over. A body that is longer than Vein reads is no such failure.
+- **Memory.** The queue holds 64 MiB of addresses, and what is known about each one is a hash. Rules of `robots.txt` have 64 MiB for all
+  hosts together, and the ones read first go first.
+- **Rules times links.** With `--obey-robots`, each link is compared with each rule, and both are up to the site. RFC 9309 wants
+  500 KiB of rules to count, and a full queue of links made for them would take 20 minutes. So the walk ends when this took a
+  minute in all, and says so. 28,000 plain rules and 20,000 links took 22 seconds.
+- **One request at a time.** With a pause between requests, more of them at once would save little, and cookies, rules and
+  the queue would need locks. The pause starts when an answer is complete, so a slow server gets more rest. It goes
+  before every request, also for redirects and `robots.txt`, and takes nothing from `--timeout`. `pkg/wire` does not try again by itself here.
+- **What one page is.** The key of a page has no scheme, `www.`, fragment or credentials, and its escapes are in one form. An
+  address that turns out to lead to a known page is dropped after the redirect. Only one form may work, so `crawl` asks for each
+  form that the site links to, as the URL parser gives it, until one gives a page. `map` lists the first one.
+- **Copies.** Many sites name one address with `<link rel=canonical>` on all their pages by mistake, and losing text is worse than
+  an extra file. So a page is a copy only if the same title and text are saved for the address that it names, or for a page that names it.
+  Links of a page to itself and to its own parts have its address, which is no difference. Nor is a link to the address that it
+  names, or code with a link to either, so pages that say the same and differ in those alone are one. Links to other pages are a
+  difference. The price is a file for each order of the same list. Standard error has a line for each copy.
+- **File names.** `a-z`, `0-9`, `.`, `-` and `_`, starting with a letter or a digit, at most 136 bytes. There is no slash, so nothing leads
+  out of the folder, and nothing starts with a dot. If anything was replaced or cut, 48 bits of a SHA-256 of the key follow. A site that
+  finds two addresses with the same name only replaces a page of its own. Files are written next to their place and then renamed, so a
+  symbolic link in the folder is replaced and not followed.
+- **Private addresses.** The site is where the redirects of the first page end. `--allow-private-network` lets the first page be on
+  a private address, as in `fetch`, and only then the rest of the site may be there too. Otherwise a site on the internet could
+  give a name in its domain the address of a router. A name with addresses of both kinds counts as public and is reached at the
+  public ones alone, so an intranet with IPv6 can be read and a hostile name leads to its own server. When the redirects lead
+  back to a public host, the connections made before are closed. The port is part of the site, since a machine has many services.
+- **Other hosts.** Pages come from the site alone. Its `robots.txt` may redirect elsewhere, and a sitemap may be elsewhere over https,
+  since anyone on the way could name one over http. Neither may be on a private network. Such requests use a client of their
+  own, because an open connection needs no lookup. They carry the user agent and nothing else of the user, no cookies either: the
+  site picks the address. A proxy that looks names up itself has to do this check itself. The proxy may be on a private address,
+  but a page on its host may not use that.
+- **Sitemaps.** At most 100 files of 50 MiB and 50,000 entries. The reader is no XML parser: Blood's `pkg/xml` stops at the first
+  mistake, and this one goes on with the next tag. It takes linear time and does not expand entities.
+- **Nothing is lost in silence.** Standard error has a line for each page that was not saved, each sitemap that gave nothing, and each
+  limit that was reached. Where a site could make thousands of them, there is one line with a number and an example. A message
+  is always one line, without control characters and direction marks, so a site cannot write messages of its own.
+- **Rules that cannot be read.** RFC 9309 lets a server that cannot answer forbid everything, and a walk takes a 429 and half a file
+  the same way. Such addresses are counted apart from those that the rules forbid, with the reason, and are not tried again. A
+  single page of `fetch` or `mcp` does not wait for such a server, and opens after a 429 as it always did.
+- **A crash ends the walk.** Pages are written as they come, so what was saved stays.
 
 ## The DevTools server
 
@@ -251,5 +303,5 @@ The deadline on the whole process has to cover the first two.
 export PATH="$PWD/.toolchain/blood-0.0.22:$PATH"
 blood check && blood test && blood lint       # the tests of pkg/wire need node, python3 and cc
 blood build e2e.main --release -o out/e2e && pkg/e2e/run.sh out/e2e 12 1 4 16
-blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein && node apps/vein/check_mcp.mjs out/vein
+blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein && node apps/vein/check_mcp.mjs out/vein && node apps/vein/check_crawl.mjs out/vein
 ```

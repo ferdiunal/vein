@@ -291,6 +291,17 @@ priv fn drop_idle_sessions(c: Client) needs { Services } {
     release_sessions(move old)
 }
 
+/// Takes every connection out of the pool, so that each next request looks its host up again. A request that is under
+/// way keeps its connection.
+pub fn Client.disconnect(c: Client) needs { Services } {
+    let old = new_pool()
+    c.pool.with_mutex { mut p =>
+        std.mem.swap(mut p.idle, mut old.idle)
+        std.mem.swap(mut p.sessions, mut old.sessions)
+    }
+    close_pool(move old)
+}
+
 /// Opens a connection that reaches the server of `url`, through the proxy if there is one, and with TLS if
 /// the URL asks for it.
 priv fn connect(c: Client, url: std.url.Url, proxy: Option<Proxy>, alpn: [u8], mut w: Waiter) -> Conn needs { Services, Resolver } fails { Error } {
