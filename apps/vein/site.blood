@@ -161,18 +161,61 @@ pub fn Queue.finish(mut q: Queue, url: std.url.Url) -> bool {
     true
 }
 
-/// Whether the `text` of the page at `url` was saved, for the same page. `named` is the address that the page says is
-/// its own, if that is another one.
+/// Whether one of the `texts` of the page at `url` was saved, for the same page. `named` is the address that the page
+/// says is its own, if that is another one.
 ///
 /// Many sites name one address on all their pages by mistake, so the word of the site alone is not enough.
-pub fn Queue.has_copy(q: Queue, url: std.url.Url, named: Option<std.url.Url>, text: str) -> bool {
-    q.kept.contains_str(text_key(named ?? url, text))
+pub fn Queue.has_copy(q: Queue, url: std.url.Url, named: Option<std.url.Url>, texts: Vec<str>) -> bool {
+    for text in texts { if q.kept.contains_str(text_key(named ?? url, text)) { return true } }
+    false
 }
 
 /// Notes what was saved of a page.
-pub fn Queue.keep(mut q: Queue, url: std.url.Url, named: Option<std.url.Url>, text: str) {
-    q.kept.insert(text_key(url, text), true)
-    if named is .Some(other) { q.kept.insert(text_key(other, text), true) }
+pub fn Queue.keep(mut q: Queue, url: std.url.Url, named: Option<std.url.Url>, texts: Vec<str>) {
+    for text in texts {
+        q.kept.insert(text_key(url, text), true)
+        if named is .Some(other) { q.kept.insert(text_key(other, text), true) }
+    }
+}
+
+/// Two forms of what the page at `url` says, and a copy has one of them too: as it is, and with [[OWN]] for its address.
+pub fn texts_of(title: str, text: str, url: std.url.Url, named: Option<std.url.Url>) -> Vec<str> {
+    ["$title\n$text", "$title\n${with_own_address_marked(text, url, named)}"]
+}
+
+/// Stands for the address of a page. Text has no control characters, so no page can write it.
+priv const OWN: str = "\u{1}"
+
+/// A page links to its own parts and to itself, so its Markdown is another one at each of its addresses. With one mark
+/// for its address and the one that it names, there is only one.
+///
+/// The mark is short: with the named address in its place, a page full of links could grow a thousandfold.
+priv fn with_own_address_marked(text: str, url: std.url.Url, named: Option<std.url.Url>) -> str {
+    let own = [markdown_address(bare_address(url).text), match named { .Some(n) => markdown_address(bare_address(n).text), .None => "" }]
+    let out: str = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at = text.find_byte_in(at, text.len(), '(') + 1
+        if at >= text.len() { break }
+        // The addresses are written without parentheses, so none starts within another.
+        if at < 2 || text.byte(at - 2) != ']' { continue }
+        // Words that look like a link have a `\` there. Whoever reads them sees the address.
+        if at > 2 && text.byte(at - 3) == '\\' { continue }
+        for address in own {
+            let end = at + address.len()
+            if address == "" || end >= text.len() || !text[at..].starts_with(address) { continue }
+            // Or it is only the start of a longer one.
+            if text.byte(end) != ')' && text.byte(end) != '#' { continue }
+            out.push(text[from..at])
+            out.push(OWN)
+            from = end
+            at = end
+            break
+        }
+    }
+    out.push(text[from..])
+    out
 }
 
 priv fn text_key(url: std.url.Url, text: str) -> str { short_hash("${short_hash(text)} ${page_key(url)}") }

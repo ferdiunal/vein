@@ -195,8 +195,10 @@ answered one after another.
   address that turns out to lead to a known page is dropped after the redirect. Only one form may work, so `crawl` asks for each
   form that the site links to, as the URL parser gives it, until one gives a page. `map` lists the first one.
 - **Copies.** Many sites name one address with `<link rel=canonical>` on all their pages by mistake, and losing text is worse than
-  an extra file. So a page is a copy only if the same title and text are saved for the address that it names, or for a page that names it. The
-  price is a file for each order of the same list. Standard error has a line for each copy.
+  an extra file. So a page is a copy only if the same title and text are saved for the address that it names, or for a page that names it.
+  Links of a page to itself and to its own parts have its address, which is no difference. Nor is a link to the address that it
+  names, or code with a link to either, so pages that say the same and differ in those alone are one. Links to other pages are a
+  difference. The price is a file for each order of the same list. Standard error has a line for each copy.
 - **File names.** `a-z`, `0-9`, `.`, `-` and `_`, starting with a letter or a digit, at most 136 bytes. There is no slash, so nothing leads
   out of the folder, and nothing starts with a dot. If anything was replaced or cut, 48 bits of a SHA-256 of the key follow. A site that
   finds two addresses with the same name only replaces a page of its own. Files are written next to their place and then renamed, so a

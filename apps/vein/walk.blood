@@ -165,8 +165,8 @@ priv fn save_pages(mut v: Visit, mut trail: Trail, start: std.url.Url) -> u8
         is_deeper = is_deeper || sheet.is_deeper
         if sheet.problem != "" { say("$name: ${sheet.problem}") }
         if sheet.text == "" { continue }
-        let whole = "${sheet.title}\n${sheet.text}"
-        if queue.has_copy(page.url, sheet.named, whole) {
+        let texts = texts_of(sheet.title, sheet.text, page.url, sheet.named)
+        if queue.has_copy(page.url, sheet.named, texts) {
             say("$name: a copy of a page that is saved, with the same title, text and canonical address")
             continue
         }
@@ -174,7 +174,7 @@ priv fn save_pages(mut v: Visit, mut trail: Trail, start: std.url.Url) -> u8
         let file = file_name(page.url)
         std.sys.Fs.write_atomic(std.path.join(folder, file), std.bytes.of_str("${front_matter(address, sheet.title)}${sheet.text}"))?
         std.sys.Stdio.write_out("$file $address\n")?
-        queue.keep(page.url, sheet.named, whole)
+        queue.keep(page.url, sheet.named, texts)
         saved += 1
     }
     say_why_it_ends(v, hosts)

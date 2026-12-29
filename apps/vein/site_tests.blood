@@ -126,16 +126,44 @@ test "a copy has the same text and names the same address" {
         let list = at("https://a.test/list")?
         let (red, blue) = (at("https://a.test/list?red")?, at("https://a.test/list/?blue")?)
         let named: Option<std.url.Url> = .Some(list.clone())
-        assert !q.has_copy(red, named, "red")
-        q.keep(red, named, "red")
+        assert !q.has_copy(red, named, ["red"])
+        q.keep(red, named, ["red"])
         // The page that the other one named has the same text, or it has more.
-        assert q.has_copy(list, .None, "red") && !q.has_copy(list, .None, "red and blue")
-        q.keep(list, .None, "red and blue")
-        assert q.has_copy(at("https://a.test/sale/list")?, named, "red and blue") && q.has_copy(blue, named, "red")
+        assert q.has_copy(list, .None, ["red"]) && !q.has_copy(list, .None, ["red and blue"])
+        q.keep(list, .None, ["red and blue"])
+        assert q.has_copy(at("https://a.test/sale/list")?, named, ["red and blue"]) && q.has_copy(blue, named, ["red"])
         // Many sites name one address on every page by mistake. That may cost no text.
-        assert !q.has_copy(blue, named, "blue") && !q.has_copy(at("https://a.test/about")?, named, "about us")
+        assert !q.has_copy(blue, named, ["blue"]) && !q.has_copy(at("https://a.test/about")?, named, ["about us"])
         // Without a claim, the same words may be on two pages.
-        assert !q.has_copy(at("https://a.test/soon")?, .None, "red and blue")
+        assert !q.has_copy(at("https://a.test/soon")?, .None, ["red and blue"])
+    }
+}
+
+test "a page has one text at all its addresses" {
+    let (tea, mail) = (at("https://a.test/tea")?, at("https://u:p@a.test/tea?from=(mail)|x#top")?)
+    let named: Option<std.url.Url> = .Some(tea.clone())
+    let seen = "[Tea](https://a.test/tea) [\\[How\\]](https://a.test/tea?from=%28mail%29%7Cx#how) ![](https://a.test/tea?from=%28mail%29%7Cx)"
+    let marked = "[Tea](\u{1}) [\\[How\\]](\u{1}#how) ![](\u{1})"
+    assert with_own_address_marked(seen, mail, named) == marked
+    assert with_own_address_marked("[Tea](https://a.test/tea) [\\[How\\]](https://a.test/tea#how) ![](https://a.test/tea)", tea, .None) == marked
+    assert texts_of("T", seen, mail, named) == ["T\n$seen", "T\n$marked"]
+    // Longer addresses, other pages and words stay.
+    for text in [
+        "[a](https://a.test/tea/green)", "[a](https://a.test/tea?p=2)", "[a](https://a.test/)", "see (https://a.test/tea) and [b] (https://a.test/tea)", "https://a.test/tea#how"
+        "write \\[top\\](https://a.test/tea)", "[a]()", "[a](#x)", "](https://a.test/tea", "](", "(", "", "çay ]("
+    ] {
+        std.test.assert_msg(with_own_address_marked(text, tea, .None) == text, text)
+    }
+}
+
+test "a copy is found by either of its texts" {
+    provide { std.sys.Random.Fixed } {
+        let q = Queue.new()?
+        let (list, red) = (at("https://a.test/list")?, at("https://a.test/list?red")?)
+        let named: Option<std.url.Url> = .Some(list.clone())
+        q.keep(list, .None, ["as it is", "marked"])
+        assert q.has_copy(red, named, ["as it is", "marked in another way"]) && q.has_copy(red, named, ["with its address", "marked"])
+        assert !q.has_copy(red, named, ["with its address", "marked in another way"]) && !q.has_copy(red, .None, ["as it is", "marked"])
     }
 }
 

@@ -187,6 +187,29 @@ try {
   has('it says what it left out', r.err, 'vein: http://copies.test/tea: a copy of a page that is saved, with the same title, text and canonical address\n')
   same('a page that names its own address', saved(r), 'http://copies.test/,http://copies.test/tea?from=home,http://copies.test/cups,http://copies.test/cups?page=2')
 
+  // A page links to its own parts and to itself, and that is no difference. `?from=(home)` is how a campaign marks a link.
+  const parts = (more = '') => page(`<title>Çay</title><link rel=canonical href="/tea"><a href="/tea">Çay</a> <a href="#how">Nasıl</a> <a href="/tea#top" title="Yukarı">Yukarı</a> <a href="/tea/green">Yeşil</a>${more}<p id=how>Demle.</p>`)
+  for (const order of [['/tea?from=(home)', '/tea', '/tea?from=mail'], ['/tea', '/tea?from=mail', '/tea?from=(home)']]) {
+    hosts = { 'parts.test': { '/': page(links(...order)), '/tea?from=(home)': parts(), '/tea?from=mail': parts(), '/tea': parts(), '/tea/green': page('<p>Yeşil</p>') } }
+    r = await crawl('http://parts.test/')
+    same(`links of a page to itself, ${order[0]} first`, saved(r), `http://parts.test/,http://parts.test${order[0]},http://parts.test/tea/green`)
+  }
+  hosts = { 'parts.test': { '/': page(links('/tea', '/tea?p=2')), '/tea': parts('<a href="/a">Devamı</a>'), '/tea?p=2': parts('<a href="/b">Devamı</a>') } }
+  same('links to other pages are a difference', saved(await crawl('http://parts.test/')), 'http://parts.test/,http://parts.test/tea,http://parts.test/tea?p=2')
+  // Links to the other orders of a list, on each of them.
+  const teas = page('<link rel=canonical href="/l"><p>Çaylar</p>' + links('/l?s=a', '/l?s=b'))
+  hosts = { 'orders.test': { '/l': teas, '/l?s=a': teas, '/l?s=b': teas } }
+  same('a list in three orders', saved(await crawl('http://orders.test/l')), 'http://orders.test/l')
+  // Both pages name the front page by mistake, and only one of them has its address where the other has none.
+  for (const [a, b] of [
+    ['<p>Yaz: [top]()</p>', '<p>Yaz: [top](http://wrong.test/b)</p>'], ['<p>Yaz: [top](#x)</p>', '<p>Yaz: [top](http://wrong.test/b#x)</p>'],
+    ['<p>Yaz: [top](http://wrong.test/a)</p>', '<p>Yaz: [top](http://wrong.test/b)</p>'], ['<pre>[top]()</pre>', '<pre>[top](http://wrong.test/b)</pre>'],
+  ]) {
+    const named = (body) => page('<link rel=canonical href="/">' + body)
+    hosts = { 'wrong.test': { '/': page('<p>Ana</p>' + links('/a', '/b')), '/a': named(a), '/b': named(b) } }
+    same(`no text is lost: ${b}`, saved(await crawl('http://wrong.test/')), 'http://wrong.test/,http://wrong.test/a,http://wrong.test/b')
+  }
+
   // The same mistake with other addresses than `/`. No text may be lost for it.
   for (const [start, named] of [['/en/', '/en/'], ['/', '/index.php'], ['/', '/en/?a=1'], ['/', '/about']]) {
     const all = (text, ...more) => page(`<link rel=canonical href="${named}"><p>${text}</p>` + links(...more))
