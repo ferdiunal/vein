@@ -22,6 +22,52 @@ pub layer Resolver.System: Resolver needs { Native, std.sys.Poll, std.sys.Clock 
     fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved } { lookup(host, mut waiter)? }
 }
 
+/// How long the addresses of a host are good. The system's resolver does not say how long they are, and Chrome
+/// takes a minute then too.
+pub const REMEMBER_NS: u64 = 60_000_000_000
+priv const MAX_REMEMBERED: u64 = 256
+
+priv struct Remembered {
+    host: str
+    found: Vec<std.sys.IpAddr>
+    until: u64
+}
+
+/// Goes around another resolver and gives its last answers again for `keep_ns`. A failure is asked for anew.
+///
+/// Put it around the layer that has the policy. Then it only knows addresses that may be dialled.
+pub layer Resolver.Remembered(keep_ns: u64): Resolver needs { Resolver, std.sys.Clock } {
+    let known: std.sync.Mutex<Vec<Remembered>> = std.sync.Mutex.new([])
+    defer forget(move known)
+
+    fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved } {
+        let name = std.text.ascii_lower_str(host)
+        let now = std.sys.Clock.now()
+        let before = known.with { mut all =>
+            all.retain { r => r.until > now }
+            recall(all, name)
+        }
+        if !before.is_empty() { return before }
+        let found = Resolver.resolve(host, mut waiter)?
+        if !found.is_empty() {
+            known.with { mut all =>
+                // Another thread may have asked at the same time.
+                all.retain { r => r.host != name }
+                if all.len() >= MAX_REMEMBERED { let _ = all.try_remove(0) }
+                all.push(Remembered { host: name.clone(), found: found.clone(), until: now + keep_ns })
+            }
+        }
+        found
+    }
+}
+
+priv fn recall(all: Vec<Remembered>, host: str) -> Vec<std.sys.IpAddr> {
+    for r in all { if r.host == host { return r.found.clone() } }
+    []
+}
+
+priv fn forget(move known: std.sync.Mutex<Vec<Remembered>>) { let _ = std.sync.Mutex.into_inner(move known) }
+
 /// Asks the machine's resolver, but not for longer than the request may take.
 pub fn lookup(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> needs { Native, std.sys.Poll, std.sys.Clock } fails { Unresolved } {
     // An address needs no name server, and must not wait in line behind names that do.

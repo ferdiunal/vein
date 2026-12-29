@@ -68,6 +68,8 @@ connection, and 20 answers that each took 300 ms arrived in 311 ms.
   browsers: Chrome sends it twice, and so does Firefox over HTTP/1.1 but not over HTTP/2.
 - **Looking names up.** The system's resolver cannot be interrupted, so it runs on threads, 64 for names
   that somebody waits for and 256 with those that were given up. An IP address never waits for them.
+  `Resolver.Remembered` keeps the last 256 answers for a minute, as Chrome does. `vein mcp` puts it around the layer
+  that refuses private addresses, so it only knows addresses that passed. A host that moves is found again after a minute.
 - **Limits.** The caller sets one deadline and one limit on the decoded body. What arrived before a
   timeout stays available, so a slow page can still be shown in part.
 

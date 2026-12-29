@@ -17,10 +17,11 @@ pub fn main() -> u8 {
                     provide { wire.Services, Guarded } { fetch(o) }
                 }
             }
+            // It lives long and opens many pages of the same few sites.
             .Ok(.Mcp(o)) => if looks_up_any(o) {
-                provide { wire.Services, wire.Resolver.System } { serve(o) }
+                provide { wire.Services, wire.Resolver.System, wire.Resolver.Remembered(wire.REMEMBER_NS) } { serve(o) }
             } else {
-                provide { wire.Services, Guarded } { serve(o) }
+                provide { wire.Services, Guarded, wire.Resolver.Remembered(wire.REMEMBER_NS) } { serve(o) }
             }
         }
     }

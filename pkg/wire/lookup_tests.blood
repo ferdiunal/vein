@@ -1,0 +1,59 @@
+/// Tests of remembering the addresses of a host.
+namespace wire
+
+/// Gives each question a new address and says how many there were when it is asked for `count.test`.
+priv layer Asked: Resolver {
+    let count: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    defer drop_count(move count)
+
+    fn resolve(host: str, mut waiter: Waiter) -> Vec<std.sys.IpAddr> fails { Unresolved } {
+        if host == "count.test" { fail Unresolved { message: "${count.load(.SeqCst)}" } }
+        let n = count.fetch_add(1, .SeqCst)
+        if host == "missing.test" { fail Unresolved { message: "no such name" } }
+        if host == "empty.test" { return [] }
+        [.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, n.to_u8()]))]
+    }
+}
+
+priv fn drop_count(move count: std.sync.Atomic<u32>) { let _ = std.sync.Atomic.into_inner(move count) }
+
+priv fn addresses(host: str) -> str needs { Services, Resolver } {
+    let .Ok(w) = move try new_waiter(.None, .None) else { return "no waiter" }
+    defer close_waiter(move w)
+    match move try Resolver.resolve(host, mut w) {
+        .Ok(found) => std.text.join(found.map({ ip => std.text.show(ip) }), " ")
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a name is looked up once a minute" {
+    provide { Services, Asked, Resolver.Remembered(REMEMBER_NS) } {
+        let first = addresses("a.test")
+        assert first.contains("10.0.0.0") && addresses("a.test") == first && addresses("A.test") == first
+        assert addresses("b.test").contains("10.0.0.1") && addresses("a.test") == first
+        assert addresses("count.test") == "2"
+    }
+}
+
+test "an answer that is too old is asked for again" {
+    provide { Services, Asked, Resolver.Remembered(1) } {
+        assert addresses("a.test").contains("10.0.0.0") && addresses("a.test").contains("10.0.0.1")
+    }
+}
+
+test "a name without an address is asked for each time" {
+    provide { Services, Asked, Resolver.Remembered(REMEMBER_NS) } {
+        for _ in 0..2 { assert addresses("missing.test") == "no such name" && addresses("empty.test") == "" }
+        assert addresses("count.test") == "4"
+    }
+}
+
+test "only so many names are remembered, and the oldest goes first" {
+    provide { Services, Asked, Resolver.Remembered(REMEMBER_NS) } {
+        for i in 0..MAX_REMEMBERED + 1 { let _ = addresses("h$i.test") }
+        let _ = addresses("h1.test")
+        assert addresses("count.test") == "${MAX_REMEMBERED + 1}"
+        let _ = addresses("h0.test")
+        assert addresses("count.test") == "${MAX_REMEMBERED + 2}"
+    }
+}
