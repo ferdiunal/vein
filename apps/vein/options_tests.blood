@@ -136,7 +136,7 @@ test "parse distinguishes a malformed URL from a bare host with a URL in its pat
     }
 }
 
-priv fn requirement_error(page: Page, css: str) -> str needs { std.sys.Random } {
+priv fn requirement_error(page: Page, css: str) -> str needs { std.sys.Random, std.sys.Stdio } {
     try { let _ = render(page, Options { require: .Some(css.clone()) })?; "" } catch {
         VisitError { message } => message
         selectors.SelectorError { .. } => "unexpected --select error"
@@ -218,4 +218,26 @@ test "mistakes are named" {
     assert refusal(["fetch", "a", "--timeout", "0"]) == "--timeout takes 1 to 86400 seconds"
     assert refusal(["fetch", "a", "--timeout", "x"]) == "--timeout takes a number of seconds, not x"
     assert refusal(["fetch", "a", "--header", "x"]) == "--header takes \"Name: value\", not x"
+}
+
+test "the main content is for readers" {
+    for format in ["text", "json", "markdown", "accessibility"] {
+        let .Fetch(o) = parse_command(["fetch", "a", "--main-content", "--dump", format.clone()])? else { assert false; return }
+        assert o.main_content
+    }
+    assert refusal(["fetch", "a", "--main-content"]) == "--main-content needs text, JSON, Markdown or accessibility output"
+    assert refusal(["parse", "a", "--dump", "links", "--main-content"]) != "" && refusal(["mcp", "--main-content"]) == "--main-content is not for mcp"
+}
+
+test "asking a site for Markdown" {
+    let .Fetch(o) = parse_command(["fetch", "a", "--markdown", "--accept-markdown", "--main-content"])? else { assert false; return }
+    assert o.accept_markdown
+    for format in ["html", "text", "json"] {
+        assert refusal(["fetch", "a", "--accept-markdown", "--dump", format.clone()]) == "--accept-markdown needs Markdown output"
+    }
+    for flag in ["--select", "--require"] {
+        assert refusal(["fetch", "a", "--markdown", "--accept-markdown", flag.clone(), "p"]) == "--accept-markdown cannot be used with --select or --require, which need HTML"
+    }
+    assert refusal(["fetch", "a", "--markdown", "--accept-markdown", "--browser"]).starts_with("--browser cannot use")
+    assert refusal(["mcp", "--accept-markdown"]) == "--accept-markdown is not for mcp" && refusal(["parse", "a", "--accept-markdown"]) == "--accept-markdown is only for fetch"
 }

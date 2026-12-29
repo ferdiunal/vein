@@ -63,7 +63,8 @@ priv fn read_text(t: dom.DomTree, root: dom.NodeId, mut steps: u64, reading: Rea
         }
         let name: str = match node.as_element() { .Some(q) => q.local.clone(), .None => "" }
         if !is_done && is_left_out(node, name) { continue }
-        if !is_done && reading != .OffScreen && is_off_screen(node) { continue }
+        // Who asks for the root itself gets it.
+        if !is_done && id != root && reading != .OffScreen && is_off_screen(node) { continue }
         if !is_done && id != root && is_second_copy(t, node, root, mut steps) { continue }
         if reading is .NoTables && name == "table" { text.break_lines(1); continue }
         if reading is .Name && !is_done {
@@ -117,6 +118,48 @@ priv fn Text.settle(mut t: Text) {
     }
     t.breaks = 0
     t.space = false
+}
+
+/// The first control character from `from` on, or the end of the text. Line feeds and tabs do not count. The
+/// ones from U+0080 to U+009F are two bytes long, and some terminals obey them like an escape.
+priv fn find_control(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < ' ' && b != '\n' && b != '\t' || b == 0x7f { return at }
+        if b == 0xc2 && at + 1 < text.len() && text.byte(at + 1) < 0xa0 { return at }
+        at += 1
+    }
+    at
+}
+
+/// `text` with a space for each control character. A page could otherwise write to the reader's terminal:
+/// colours, a window title or a prompt that is not one. Lines end with a line feed, whatever ended them before.
+priv fn plain(text: str) -> str {
+    if text.contains("\r") { return plain(text.replace("\r\n", "\n").replace("\r", "\n")) }
+    replace_controls(text, { _ => " " })
+}
+
+/// The same for JSON, where an escape keeps the value as it is. JSON has no other control characters in its texts,
+/// and a carriage return between them has to stay.
+priv fn escape_controls(json: str) -> str {
+    replace_controls(json, { c => if c < ' ' { std.text.from_utf8_lossy([c]) } else { "\\u00${std.enc.hex_str([c])}" } })
+}
+
+priv fn replace_controls(text: str, with: u8 -> str) -> str {
+    let at = find_control(text, 0)
+    if at == text.len() { return text.clone() }
+    let out: str = ""
+    let start: u64 = 0
+    while at < text.len() {
+        let is_long = text.byte(at) == 0xc2
+        out.push(text[start..at])
+        out.push(with(if is_long { text.byte(at + 1) } else { text.byte(at) }))
+        start = if is_long { at + 2 } else { at + 1 }
+        at = find_control(text, start)
+    }
+    out.push(text[start..])
+    out
 }
 
 priv fn single_line(text: str) -> str {

@@ -159,3 +159,10 @@ test "markdown ends soon after its limit" {
     assert markdown(wide, wide.document(), base, 50_000).len() < 200_000
     assert markdown(wide, wide.document(), base).len() < 8_000_000
 }
+
+test "control characters are white space in markdown and cannot start a block" {
+    assert markdown_of("<p>a&#27;[31mb&#x7f;c</p>")? == "a \\[31mb c"
+    assert markdown_of("<p>&#27;# no heading</p><p>x<br>&#27;- no item</p>")? == "\\# no heading\n\nx  \n\\- no item"
+    assert markdown_of("<code>a&#27;[2Jb</code><pre>c\n\td&#27;[0m</pre>")? == "`a [2Jb`\n\n```\nc\n\td [0m\n```"
+    assert markdown_of("<img src=/a.png alt='x&#27;]0;y'>")? == "![x \\]0;y](https://docs.example/a.png)"
+}

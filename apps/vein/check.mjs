@@ -52,12 +52,23 @@ const site = {
   '/bir-cay': ({ headers }) => hasBrowserHeaders(headers)
     ? html('<title>Çay</title><h1>Bir Çay</h1>' + ld({ '@graph': [recipe] })) : [403, {}, 'refused'],
   '/challenge': () => html('<form id="challenge-form"><button>Continue</button></form>'),
+  '/either': ({ headers: h }) => h.accept?.startsWith('text/markdown') ? [200, { 'content-type': 'text/markdown; charset=utf-8' }, '# Kaynak\u001b[1m\n'] : html('<h1>Sayfa</h1>'),
+  '/html-only': ({ headers: h }) => h.accept?.includes('markdown') ? [404, {}, 'no'] : html('<h1>Sayfa</h1>'),
+  '/to-html-only': () => to('/html-only'),
+  '/limited': () => [429, { 'content-type': 'text/html' }, '<p>slow down</p>'],
+  '/crlf': () => [200, { 'content-type': 'text/plain' }, 'a \r\nb\r\n'],
+  '/odd-json': () => [200, { 'content-type': 'application/json' }, '{\r\n"a": "x\u009b2Jy\u007f"}'],
+  '/unauthorized': () => [401, {}, 'no'],
+  '/forbidden': () => [403, { 'content-type': 'text/html' }, '<p>no</p>'],
   '/interstitial': () => html(interstitial),
   '/headers': ({ headers: h }) => html(`<p>${h['user-agent']} ${h.accept} ${h['sec-fetch-mode']}</p>`),
   '/loop': () => to('/loop'),
   '/file': () => to('file:///etc/passwd'),
   '/missing': () => [404, { 'content-type': 'text/html' }, '<p>nothing here</p>'],
   '/data': () => [200, { 'content-type': 'application/json' }, '{"a":"<b>ş</b>"}'],
+  '/commands': () => html('<p>a\u001b[31mb\u009b2Jc</p>'),
+  '/commands.txt': () => [200, { 'content-type': 'text/plain; charset=utf-8' }, 'a\u001b[31mb'],
+  '/commands-ahead': () => to('http://[\u009b2J'),
   '/cut': () => [200, { 'content-type': 'text/html', 'content-length': '1000' }, '<p>half', 'cut'],
   '/robots.txt': () => [200, { 'content-type': 'text/plain' },
     'User-agent: *\nDisallow: /\n\nUser-agent: Chrome\nDisallow: /based\n\nUser-agent: Vein\nDisallow: /private\nDisallow: /three\n'],
@@ -80,9 +91,10 @@ const server = http.createServer(answer)
 // The same site on another port, which makes it another origin.
 const elsewhere = http.createServer(answer)
 
-const run = (args, env = {}, input = '') =>
+const run = (args, env = {}, input = '') => run2(program, args, env, input)
+const run2 = (command, args, env = {}, input = '') =>
   new Promise((done, reject) => {
-    const child = execFile(program, args, { env: { ...process.env, ...env }, timeout: 30000 }, (error, out, err) => done({ code: error ? error.code : 0, out, err }))
+    const child = execFile(command, args, { env: { ...process.env, ...env }, timeout: 30000 }, (error, out, err) => done({ code: error ? error.code : 0, out, err }))
     // Usage errors can close the pipe before the command reads anything.
     child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') reject(error) })
     child.stdin.end(input)
@@ -127,6 +139,27 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   same('json stays as it is', (await open('/data')).out, '{"a":"<b>ş</b>"}')
   same('valid non-HTML JSON passes through', (await open('/data', '--json')).out.trim(), '{"a":"<b>ş</b>"}')
 
+  // A page must not reach the terminal of the reader with commands: colours, titles, a cleared screen.
+  const commands = '<title>t&#27;]0;x&#7;</title><p title="&#27;[1m">a&#27;[31mb&#155;2Jc</p><a href="/x">l&#27;[2Jk</a>'
+  const C1 = /[\0-\x08\x0b-\x1f\x7f-\x9f]/
+  same('text without commands', (await parse(commands, '--dump', 'text')).out, 'a [31mb›2Jc\n\nl [2Jk\n')
+  for (const format of ['text', 'markdown', 'links', 'json', 'accessibility']) {
+    for (const input of [commands, commands.replace(/&#(27|7|155);/g, (_, n) => String.fromCodePoint(+n))]) {
+      same(`no commands in ${format}`, C1.test((await parse(input, '--dump', format)).out), false)
+    }
+  }
+  const raw = '<p>a\u001b[31mb\u009b2Jc</p>'
+  same('a JSON value keeps every character', JSON.parse((await parse(raw, '--json')).out).text, 'a\u001b[31mb\u009b2Jc')
+  same('HTML for a program stays as it is', (await parse(raw)).out, `<html><head></head><body>${raw}</body></html>\n`)
+  const inTerminal = (...args) => run2('python3', ['-c', 'import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)', program, ...args])
+  r = await inTerminal('fetch', base + '/commands', '--allow-private-network')
+  same('HTML in a terminal', `${r.code} ${r.out}`, '0 <html><head></head><body><p>a [31mb 2Jc</p></body></html>\r\n')
+  r = await inTerminal('fetch', base + '/commands.txt', '--allow-private-network')
+  same('plain text in a terminal', `${r.code} ${r.out}`, '0 a [31mb')
+  same('plain text for a program', (await open('/commands.txt')).out, 'a\u001b[31mb')
+  r = await open('/commands-ahead')
+  same('no commands in a message', C1.test(r.err.trimEnd()), false)
+
   // The default output is stdout. No helper, display or files are needed for these requests.
   r = await open('/bir-cay', '--json', '--no-browser')
   const page = checkJSON('JSON on stdout', r, {
@@ -153,6 +186,14 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   })
   same('nothing hidden in the JSON', JSON.stringify(seen).includes('Gizli'), false)
   same('what is off the screen as Markdown', (await parse(off + '<h2>Açık</h2>', '--markdown')).out, '## Açık\n')
+  // An inline style says the same without Chrome. Source and links stay as the server sent them.
+  const styled = `<p>${'Uzun metin. '.repeat(9)}</p><div style="display:none"><h2>Gizli</h2><a href="x">Gizli</a></div>`
+  for (const format of ['text', 'markdown', 'json', 'accessibility']) {
+    r = await parse(styled, '--dump', format)
+    same(`an inline style in ${format}`, `${r.code} ${r.out.includes('Uzun')} ${r.out.includes('Gizli')}`, '0 true false')
+  }
+  same('an inline style in HTML', (await parse(styled)).out, `<html><head></head><body>${styled}</body></html>\n`)
+  same('an inline style in links', (await parse(styled, '--dump', 'links')).out, `${base}/science/x\n`)
   same('Markdown skips a match below a hidden element',
     (await parse('<div hidden><p class=x>Gizli</p></div><p class=x>Açık</p>', '--markdown', '--select', '.x')).out, 'Açık\n')
   // A visible page can have more than one value for a metadata key or more than one JSON-LD script.
@@ -201,6 +242,14 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
 `)
   same('a part of the tree', (await parse('<div hidden><button>Gizli</button></div><button>Açık</button>', '--accessibility', '--select', 'button')).out, '- button "Açık"\n')
   same('no tree of an error page', (await open('/missing', '--accessibility')).out, '')
+  const framed = `<title>Çay</title><nav><a href="/">Ana</a><img src="logo.png" alt="Logo"></nav><main><h1>Çay</h1><p class=x>Demle</p></main><footer><p class=x>Son</p></footer>`
+  same('main content as text', (await parse(framed, '--dump', 'text', '--main-content')).out, 'Çay\n\nDemle\n')
+  same('main content as Markdown', (await parse(framed, '--markdown', '--main-content')).out, '# Çay\n\nDemle\n')
+  same('main content in the tree', (await parse(framed, '--accessibility', '--main-content')).out.includes('contentinfo'), false)
+  checkJSON('main content as JSON', await parse(framed, '--json', '--main-content'), { title: 'Çay', text: 'Çay\n\nDemle', links: [], images: [] })
+  for (const format of ['text', 'markdown']) same(`selection in the main content as ${format}`, (await parse(framed, '--dump', format, '--main-content', '--select', '.x')).out, 'Demle\n')
+  same('everything without the option', (await parse(framed, '--dump', 'text')).out, 'Ana\n\nÇay\n\nDemle\n\nSon\n')
+  same('no main content of the source', (await parse(framed, '--main-content')).code, 2)
   const nested = '<table><tr><td>Dış<table><tr><td>İç</table><td>Son</table>'
   checkJSON('independent nested tables', await parse(nested, '--json'), { tables: [[['Dış', 'Son']], [['İç']]] })
   r = await parse('<h1>Fincan</h1><form id="challenge-form"></form>', '--json', '--select', 'h1')
@@ -209,6 +258,21 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   same('reject credentials in JSON URL', r.code !== 0 && !r.out && !/account|secret/.test(r.err), true)
   r = await parse(document, '--json', '--require', '.absent')
   same('JSON requires a match before output', `${r.code} ${r.out}`, '1 ')
+  // Chrome opens https only, so there is nothing to try here.
+  same('a check', (await open('/challenge', '--json')).err, 'vein: the response is a verification page\n')
+  same('a refusal', (await open('/forbidden', '--markdown')).err, 'vein: the server answered 403\n')
+  r = await parse('<p>Verify you are human</p>', '--markdown')
+  same('words of a check', `${r.code} ${r.out}${r.err}`, '0 Verify you are human\nvein: this may be a check of the visitor and not the page\n')
+  same('the text of a check', (await parse('<p>Verify you are human</p>', '--dump', 'text')).err, '')
+  same('a hidden message of a form', (await parse('<p>Sign in with your name and password</p><p style="display:none">Verify you are human</p>', '--json')).err, '')
+  // A page of three closed answers, and one that a selector names.
+  const answers = `<p>${'Uzun metin. '.repeat(30)}</p>` + [1, 2, 3].map(i => `<div class=q>Soru ${i}</div><div class=a style="display:none"><p>Yanıt ${i}</p></div>`).join('')
+  for (const format of ['text', 'markdown']) same(`selected ${format} in spite of its style`, (await parse(answers, '--dump', format, '--select', '.a')).out, 'Yanıt 1\nYanıt 2\nYanıt 3\n')
+  same('selected JSON in spite of its style', JSON.parse((await parse(answers, '--json', '--select', '.a p')).out).text, 'Yanıt 1\nYanıt 2\nYanıt 3')
+  same('lines of other systems', (await open('/crlf', '--dump', 'text')).out, 'a \nb\n')
+  same('lines of other systems as source', (await open('/crlf')).out, 'a \r\nb\r\n')
+  r = await open('/odd-json', '--json')
+  same('JSON of a site without commands', `${C1.test(r.out.replaceAll('\r', ''))} ${JSON.parse(r.out).a}`, 'false x\u009b2Jy\u007f')
   for (const path of ['/missing', '/cut', '/challenge']) {
     for (const flag of ['--json', '--markdown']) {
       const result = await open(path, flag, '--no-browser')
@@ -216,6 +280,24 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
     }
   }
 
+  for (const [path, expected, asked] of [
+    ['/either', '0 # Kaynak [1m\n', '/either'],
+    ['/html-only', '0 # Sayfa\n', '/html-only,/html-only'],
+    ['/to-html-only', '0 # Sayfa\n', '/to-html-only,/html-only,/html-only'],
+    ['/missing', '1 vein: the server answered 404\n', '/missing,/missing'],
+    ['/limited', '1 vein: the server answered 429\n', '/limited'],
+    ['/unauthorized', '1 vein: the server answered 401\n', '/unauthorized'],
+  ]) {
+    hits = []
+    r = await open(path, '--markdown', '--accept-markdown')
+    same(`Markdown from the site at ${path}`, `${r.code} ${r.out}${r.err}`, expected)
+    same(`requests to ${path}`, hits.join(), asked)
+  }
+  same('no Markdown from the site by default', (await open('/either', '--markdown')).out, '# Sayfa\n')
+  same('--header wins over --accept-markdown', (await open('/either', '--markdown', '--accept-markdown', '--header', 'Accept: text/html')).out, '# Sayfa\n')
+  hits = []
+  await open('/missing', '--markdown', '--accept-markdown', '--header', 'accept: text/html')
+  same('one request with an Accept header of the user', hits.join(), '/missing')
   hits = []
   r = await open('/article', '--dump', 'text')
   same('no retry on refusal', `${r.code} ${r.out}${r.err}${hits}`, '0 refused\nvein: the server answered 403\n/article')

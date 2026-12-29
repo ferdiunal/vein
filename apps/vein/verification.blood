@@ -1,0 +1,54 @@
+/// Telling a check of the visitor from the page that was asked for. Such a check often comes with status 200.
+namespace vein
+
+/// What only the pages of these services have. `vein-browser.py` waits for the same ones to go.
+priv const CHECKS: str = "#challenge-form, #challenge-error-text, #px-captcha, iframe[src*='_Incapsula_Resource'], iframe[src*='captcha-delivery.com']"
+
+/// A check has little text. In a longer page, the words below are what it is about.
+priv const MAX_CHECK: u64 = 1_000
+
+/// Whether the page is a check for sure.
+priv fn is_verification(t: dom.DomTree) -> bool {
+    if (try selectors.query_selector(t, CHECKS)) is .Ok(.Some(_)) { return true }
+    if short_page(t) is .None { return false }
+    let .Ok(scripts) = try selectors.query_selector_all(t, "script:not([src])") else { return false }
+    for id in scripts { if t.text_content(id).contains("_cf_chl_opt") { return true } }
+    false
+}
+
+/// Whether the words sound like a check. A short page of another kind can have them too, such as a form.
+priv fn sounds_like_verification(t: dom.DomTree) -> bool {
+    let .Some(text) = short_page(t) else { return false }
+    let title = std.text.lower(title_of(t))
+    for known in ["just a moment...", "attention required! | cloudflare", "access denied"] { if title == known { return true } }
+    let said = std.text.lower(text)
+    for words in ["verify you are human", "verify that you are human", "unusual traffic from your computer network", "robot olmadığınızı",
+        "insan olduğunuzu doğrula"] {
+        if said.contains(words) { return true }
+    }
+    false
+}
+
+/// The text of a page that has little.
+priv fn short_page(t: dom.DomTree) -> Option<str> {
+    let steps = 20 * MAX_CHECK
+    let text = read_text(t, t.document(), mut steps, .All)
+    if steps == 0 || text.len() > MAX_CHECK { .None } else { .Some(text) }
+}
+
+/// What to try when a site turned the request for `url` away, for the end of a message. Chrome cannot take over the
+/// options that change a request.
+priv fn advice(o: Options, url: std.url.Url) -> str {
+    let .Ok(asked) = try std.url.parse(o.url) else { return "" }
+    let is_plain = o.headers.is_empty() && o.cookies.is_empty() && o.cookie_file is .None && o.proxy is .None
+        && (o.user_agent == AGENT || o.user_agent == net.StealthPlatform.host().user_agent())
+        && !o.accept_markdown && !o.obey_robots && !o.allow_private && !o.no_cookies && !o.same_origin_redirects
+    if o.is_saved || !is_plain || !opens_in_chrome(asked) || !opens_in_chrome(url) { return "" }
+    match o.chrome {
+        .Off => ". --browser opens it in Chrome"
+        .Headless => ". With --show-browser you can pass a check yourself"
+        .Window => ""
+    }
+}
+
+priv fn opens_in_chrome(url: std.url.Url) -> bool { url.scheme == "https" && (url.port ?? 443) == 443 && url.userinfo.is_empty() }

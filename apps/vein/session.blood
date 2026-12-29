@@ -63,16 +63,25 @@ pub fn Session.run(mut s: Session, name: str, arguments: str) -> str
         "browser_reload" => s.reload()?
         "browser_snapshot" => snapshot(s.page()?, args.count("max_chars", DEFAULT_CHARS)?)
         "browser_markdown" => {
-            let d = s.page()?
+            let around = if args.flag("main_content")? { furniture(s.page()?.tree) } else { [] }
             let max_chars = args.count("max_chars", DEFAULT_CHARS)?
-            clipped(markdown(d.tree, body_of(d.tree), document_base(d.tree, d.url), MAX_MARKDOWN), std.num.min(max_chars, MAX_ANSWER))
+            s.hide(around, true)
+            let d = s.page()?
+            let text = markdown(d.tree, body_of(d.tree), document_base(d.tree, d.url), MAX_MARKDOWN)
+            // The other tools read the whole page.
+            s.hide(around, false)
+            clipped(text, std.num.min(max_chars, MAX_ANSWER))
         }
         "browser_accessibility_tree" => {
             let d = s.page()?
             let max_chars = std.num.min(args.count("max_chars", DEFAULT_CHARS)?, MAX_ANSWER)
             let roots: Vec<dom.NodeId> = match args.optional_text("selector")? { .Some(css) => select(d.tree, css)?, .None => [d.tree.document()] }
             if roots.is_empty() { return "Nothing matches." }
-            clipped(accessibility(d, roots, true, MAX_MARKDOWN), max_chars)
+            let active = s.active
+            let shown = show_selected(mut s.tabs[active].page.tree, roots)
+            let tree = accessibility(s.page()?, roots, true, MAX_MARKDOWN)
+            mark_off_screen(mut s.tabs[active].page.tree, shown)
+            clipped(tree, max_chars)
         }
         "browser_links" => links(s.page()?, args.count("limit", 100)?, args.flag("internal_only")?)?
         "browser_interactive_elements" => controls(s.page()?, args.count("limit", 100)?)
@@ -216,6 +225,7 @@ priv fn summary(d: Document) -> str {
     let out = "${d.url.text} ${quoted(d.title)}"
     if d.status >= 400 { out.push("\nThe server answered ${d.status}.") }
     if d.broken is .Some(why) { out.push("\nThe page is not complete: $why") }
+    if is_verification(d.tree) || sounds_like_verification(d.tree) { out.push("\nThis looks like a check of the visitor and not like the page.") }
     let has_script = (try selectors.query_selector(d.tree, "script")) is .Ok(.Some(_))
     if has_script && visible_text(d.tree, body_of(d.tree)).trim() == "" {
         out.push("\nThe page shows nothing without JavaScript, which Vein does not run yet.")
@@ -227,6 +237,12 @@ priv fn summary(d: Document) -> str {
 priv fn Session.page(s: Session) -> view Document fails { ToolError } {
     if s.tabs.is_empty() || s.tabs[s.active].is_blank { fail ToolError { message: "no page is open. Call browser_navigate first" } }
     s.tabs[s.active].page
+}
+
+priv fn Session.hide(mut s: Session, ids: Vec<dom.NodeId>, on: bool) {
+    if ids.is_empty() { return }
+    let active = s.active
+    set_hidden(mut s.tabs[active].page.tree, ids, on)
 }
 
 // ---- Reading ----

@@ -142,7 +142,7 @@ priv fn end_line(mut out: str, mut line: Line) {
 
 /// A text in quotes, on one line for every reader.
 priv fn shown(text: str) -> str {
-    quoted(text).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029").replace("\u{85}", "\\u0085")
+    quoted(text).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
 }
 
 /// What `node` says about the elements in it.

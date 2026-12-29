@@ -53,6 +53,7 @@ priv fn open_document(page: Page, number: u64) -> Document needs { std.sys.Rando
     } else {
         fail ToolError { message: "${page.url.text} is ${page.content_type ?? ""}, which Vein cannot show" }
     }
+    mark_unshown(mut tree)
     let broken = page.broken.clone()
     if broken is .None && tree.is_document_incomplete() { broken = .Some("it has too many elements, so only the first part was read") }
     Document { broken, weight, number, ..read_document(page, tree)? }
@@ -102,7 +103,7 @@ priv fn first_chars(text: str, count: u64) -> str {
     text[..at].clone()
 }
 
-priv fn quoted(text: str) -> str { std.json.encode(text) }
+priv fn quoted(text: str) -> str { escape_controls(std.json.encode(text)) }
 
 // ---- Controls ----
 

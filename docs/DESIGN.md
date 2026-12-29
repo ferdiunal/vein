@@ -151,6 +151,33 @@ answered one after another.
 - **A crash ends the session.** A bug in Blood code ends the process, and its tabs and cookies are gone. The
   client starts a new one. In a trial, 15,000 pages of random tags caused none.
 
+## Reading a page
+
+- **What an inline style hides.** `apps/vein/screen.blood` marks it the way `vein-browser.py` marks what Chrome keeps off
+  the screen, so every output needs to know one mark only. More stays than in Chrome, because no script ran: also a box
+  that a link on the page leads to or that comes right after a heading, a button or another control that is not open, and
+  everything if the hidden boxes hold more than half of the text. A page that starts hidden waits for its script. What a
+  selector names loses the mark, in `vein mcp` for as long as the answer takes. Pages from Chrome are not marked twice.
+- **The main content.** `apps/vein/content.blood` takes out the elements around `<main>`, or around the only `<article>` if
+  it has half of the text. Loose text next to them stays, since only elements can be hidden. The page's only `<h1>` and
+  its JSON-LD stay wherever they are. If a `<main>` has little text and no prose, and there is prose elsewhere,
+  both stay. Without either element, only the parts that HTML and ARIA set apart go. A list counts as furniture when nine
+  tenths of it are links, it comes before the first or after the last block of prose, no words before it or at its start
+  announce it and the content has three such blocks. Losing text is worse than keeping a menu, so each rule leaves things in when in doubt.
+  No rule knows class names.
+- **Checks of the visitor.** `apps/vein/verification.blood` refuses a page only for parts that the pages of the known
+  services have and no others. `vein-browser.py` waits for the same parts to go, and `browser_test.py` compares the two
+  lists. A few sentences in pages of up to 1,000 bytes of text only bring a warning: a contact form can have them too.
+- **Control characters.** They become spaces before Markdown is written, so that what follows one cannot start a heading
+  or a list. JSON escapes them, those from U+0080 to U+009F too, since some terminals obey those.
+
+## The DevTools server
+
+`pkg/cdp` is not written yet. It will listen on a port of this machine, and every page in the user's own browser can send
+requests there. So it must refuse a request whose `Origin` is a website, and one whose `Host` is not a loopback
+address, `localhost` or a name that the user allowed: a name that a page points at 127.0.0.1 shows in `Host`. This goes
+for WebSocket handshakes too, which browsers send to any origin. `vein mcp` talks over standard input and has no such port.
+
 ## V8
 
 `pkg/v8` drives V8 through `shim.cc`, a small C++ file of our own. For now it links Fedora's

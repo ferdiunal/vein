@@ -1,0 +1,291 @@
+/// The main content of a page: what is left without its menus, side bars, headers and footers. HTML and ARIA say
+/// what those are, and no rule knows the class names of any site.
+namespace vein
+
+/// What came up to one place of the page. The difference of two says what is between them.
+@derive(Copy)
+priv struct Tally {
+    nodes: u32 = 0
+    /// Bytes of text, and how many of them are in links.
+    words: u32 = 0
+    linked: u32 = 0
+    links: u32 = 0
+    /// Links that name the language they lead to.
+    languages: u32 = 0
+    headings: u32 = 0
+    tables: u32 = 0
+    /// Blocks that are read and not picked from.
+    prose: u32 = 0
+}
+
+/// The page in numbers. What a reader does not see counts for nothing.
+priv struct Survey {
+    /// Before and after each node.
+    starts: Vec<Tally>
+    ends: Vec<Tally>
+    total: Tally = Tally {}
+    mains: Vec<dom.NodeId> = []
+    articles: Vec<dom.NodeId> = []
+    titles: Vec<dom.NodeId> = []
+    /// Where structured data is, and each block of prose that no menu, header or footer has.
+    data: Vec<u32> = []
+    prose: Vec<u32> = []
+    /// Where the links to other languages are, and the languages.
+    languages: Vec<(u32, str)> = []
+}
+
+@derive(Copy)
+priv struct SurveyStep {
+    id: dom.NodeId
+    is_done: bool = false
+    is_link: bool = false
+    is_main: bool = false
+    is_article: bool = false
+    is_around: bool = false
+}
+
+/// How long the text of a block is that is read.
+priv const PROSE: u32 = 80
+
+priv fn survey(t: dom.DomTree) -> Survey {
+    let s = Survey { starts: Vec.filled(t.node_slot_count(), Tally {}), ends: Vec.filled(t.node_slot_count(), Tally {}) }
+    let now = Tally {}
+    let todo: Vec<SurveyStep> = [SurveyStep { id: t.document() }]
+    while todo.try_pop() is .Some(at) {
+        let .Some(node) = t.node(at.id) else { continue }
+        let i = at.id.index()
+        if at.is_done {
+            s.ends[i] = now
+            let .Some(q) = node.as_element() else { continue }
+            let from = s.starts[i]
+            let is_read = match q.local { "p" | "pre" | "li" | "dd" | "blockquote" | "td" | "div" => true, _ => false }
+            let words = now.words - from.words
+            if is_read && now.prose == from.prose && words - (now.linked - from.linked) >= PROSE {
+                now.prose += 1
+                s.ends[i].prose = now.prose
+                if !at.is_around { s.prose.push(from.nodes) }
+            }
+            if words == 0 { continue }
+            // Only the outermost ones count.
+            if is_main(node, q.local) && !at.is_main { s.mains.push(at.id) }
+            if q.local == "article" && !at.is_article { s.articles.push(at.id) }
+            if q.local == "h1" { s.titles.push(at.id) }
+            continue
+        }
+        if node.next_sibling is .Some(next) { todo.push(SurveyStep { id: next, ..at }) }
+        now.nodes += 1
+        s.starts[i] = now
+        // For a node that is skipped. Any other gets its end later.
+        s.ends[i] = now
+        if node.data is .Text(text) {
+            let length = text.trim().len().to_u32()
+            now.words += length
+            if at.is_link { now.linked += length }
+            s.ends[i] = now
+            continue
+        }
+        let inside = at
+        if node.as_element() is .Some(q) {
+            if q.local == "script" && is_structured_data(node) { s.data.push(now.nodes) }
+            if is_unseen(q.local) || is_hidden(node) { continue }
+            inside.is_main = at.is_main || is_main(node, q.local)
+            inside.is_article = at.is_article || q.local == "article"
+            inside.is_around = at.is_around || is_landmark(node, q.local) || match q.local { "header" | "footer" | "aside" => true, _ => false }
+            if q.local == "a" && node.get_attribute("href") is .Some(_) {
+                inside.is_link = true
+                now.links += 1
+                if node.get_attribute("hreflang") is .Some(to) { now.languages += 1; s.languages.push((now.nodes, to.to_owned())) }
+            }
+            if is_heading(q.local) { now.headings += 1 }
+            if q.local == "table" { now.tables += 1 }
+        }
+        todo.push(SurveyStep { is_done: true, ..at })
+        if node.first_child is .Some(child) { todo.push(SurveyStep { id: child, ..inside }) }
+    }
+    s.total = now
+    s
+}
+
+priv fn is_main(node: dom.Node, name: str) -> bool { name == "main" || declared_role(node) == "main" }
+
+priv fn is_structured_data(script: dom.Node) -> bool { attribute(script, "type").trim().eq_ignore_ascii_case("application/ld+json") }
+
+@derive(Copy)
+priv struct ContentStep {
+    id: dom.NodeId
+    /// Around the content, where only what is kept on purpose stays.
+    is_outside: bool
+    /// In the main element, an article or a section. A header or a footer there belongs to that.
+    is_in_section: bool = false
+    /// A heading says what this is, or the author does.
+    is_introduced: bool = false
+}
+
+/// The outermost elements that are not the main content. It is empty when nothing else would be left.
+priv fn furniture(t: dom.DomTree) -> Vec<dom.NodeId> {
+    let s = survey(t)
+    // Some pages fill an empty main element later, or put only a notice there.
+    let passed_over: Vec<dom.NodeId> = []
+    if !s.has_prose_in_main() && !s.prose.is_empty() {
+        let words: u32 = 0
+        for id in s.mains { words += s.between(id).words }
+        if words.to_u64() * 4 < s.total.words.to_u64() { passed_over = std.mem.replace(mut s.mains, []) }
+    }
+    // One article with most of the text is what the page is about, also when nothing says so.
+    if s.mains.is_empty() && s.articles.len() == 1 && s.between(s.articles[0]).words * 2 >= s.total.words { s.mains = s.articles.clone() }
+    let kept = s.data.clone()
+    // One that was passed over is no furniture either.
+    for ids in [s.mains.clone(), passed_over.clone()] { for id in ids { kept.push(s.starts[id.index()].nodes) } }
+    // The title is often above the main element. With several, nobody knows which one it is.
+    if s.titles.len() == 1 { kept.push(s.starts[s.titles[0].index()].nodes) }
+    kept.sort()
+    if !s.mains.is_empty() {
+        let inside: Vec<u32> = []
+        for at in s.prose { if s.is_in_main(at) { inside.push(at) } }
+        s.prose = inside
+    }
+    s.prose.sort()
+    let found: Vec<dom.NodeId> = []
+    let left = s.total.words
+    let todo: Vec<ContentStep> = [ContentStep { id: t.document(), is_outside: !s.mains.is_empty() }]
+    while todo.try_pop() is .Some(at) {
+        let .Some(node) = t.node(at.id) else { continue }
+        if node.next_sibling is .Some(next) { todo.push(ContentStep { id: next, ..at }) }
+        let inside = at
+        if node.as_element() is .Some(q) {
+            if is_unseen(q.local) || is_hidden(node) { continue }
+            let start = s.starts[at.id.index()].nodes
+            let next = first_index(kept.len(), { i => kept[i] < start })
+            let holds = next < kept.len() && kept[next] <= s.ends[at.id.index()].nodes
+            if holds && kept[next] == start {
+                if q.local == "h1" { continue }
+                inside.is_outside = false
+                inside.is_introduced = !passed_over.is_empty()
+            } else if !at.is_outside { inside.is_outside = is_furniture(t, s, node, q.local, at) }
+            if inside.is_outside && !holds {
+                found.push(at.id)
+                left -= s.between(at.id).words
+                continue
+            }
+            inside.is_in_section = !inside.is_outside && (at.is_in_section || q.local == "article" || q.local == "section" || is_main(node, q.local))
+            // Not the whole article below its title.
+            inside.is_introduced = inside.is_introduced || s.between(at.id).prose == 0 && is_announced(t, s, node)
+        }
+        if node.first_child is .Some(child) { todo.push(ContentStep { id: child, ..inside }) }
+    }
+    if left == 0 { [] } else { found }
+}
+
+/// The main elements are in the order of the page, and none is in another.
+priv fn Survey.is_in_main(s: Survey, at: u32) -> bool {
+    let i = first_index(s.mains.len(), { k => s.ends[s.mains[k].index()].nodes < at })
+    i < s.mains.len() && s.starts[s.mains[i].index()].nodes <= at
+}
+
+priv fn Survey.has_prose_in_main(s: Survey) -> bool {
+    for at in s.prose { if s.is_in_main(at) { return true } }
+    false
+}
+
+/// Whether the links from `start` up to `end` lead to three languages or more. A site in one language can name it
+/// in every link.
+priv fn Survey.has_languages(s: Survey, start: u32, end: u32) -> bool {
+    let first = first_index(s.languages.len(), { i => s.languages[i].0 < start })
+    let known: Vec<str> = []
+    for i in first..std.num.min(first + 64, s.languages.len()) {
+        let (at, language) = s.languages[i]
+        if at > end { break }
+        if !known.contains(language) { known.push(language.clone()) }
+        if known.len() == 3 { return true }
+    }
+    false
+}
+
+priv fn Survey.between(s: Survey, id: dom.NodeId) -> Tally {
+    let from = s.starts[id.index()]
+    let to = s.ends[id.index()]
+    Tally { nodes: to.nodes - from.nodes, words: to.words - from.words, linked: to.linked - from.linked, links: to.links - from.links,
+        languages: to.languages - from.languages, headings: to.headings - from.headings, tables: to.tables - from.tables, prose: to.prose - from.prose }
+}
+
+/// What HTML or ARIA sets apart from the content, wherever it is.
+priv fn is_landmark(node: dom.Node, name: str) -> bool {
+    match declared_role(node) {
+        "navigation" | "search" | "menu" | "menubar" | "toolbar" | "dialog" | "alertdialog" | "banner" | "contentinfo" => true
+        _ => name == "nav" || name == "search" || name == "dialog"
+    }
+}
+
+/// `s.prose` is that of the content only, in order.
+priv fn is_furniture(t: dom.DomTree, s: Survey, node: dom.Node, name: str, at: ContentStep) -> bool {
+    if is_landmark(node, name) { return true }
+    let from = s.starts[node.id.index()]
+    let size = s.between(node.id)
+    match name {
+        // One with a heading further down is that of a post.
+        "header" => if !at.is_in_section && (size.headings == 0 || is_child_of_body(t, node)) { return true }
+        "footer" | "aside" => if !at.is_in_section || size.links > 0 && size.linked * 2 >= size.words { return true }
+        // A link past the menus, before any text.
+        "a" => return !at.is_in_section && from.words == from.linked && attribute(node, "href").trim().starts_with("#")
+        _ => ()
+    }
+    if declared_role(node) == "complementary" && !at.is_in_section { return true }
+    let end = s.ends[node.id.index()].nodes
+    // A page that only offers languages has no prose.
+    if size.languages >= 3 && size.languages * 2 >= size.links && size.linked * 2 >= size.words && !s.prose.is_empty() && s.has_languages(from.nodes, end) { return true }
+    // Links before and after a text lead to other pages. In a page that has little text, they are the content. So are
+    // links in a sentence or a table, and those that something announces.
+    match name { "ul" | "ol" | "menu" | "div" | "section" => (), _ => return false }
+    if s.prose.len() < 3 || size.links < 3 || size.linked.to_u64() * 10 < size.words.to_u64() * 9 { return false }
+    if end >= s.prose[0] && from.nodes <= s.prose[s.prose.len() - 1] { return false }
+    size.headings == 0 && size.tables == 0 && !at.is_introduced && begins_with_link(t, s, node.id) && !is_announced(t, s, node)
+}
+
+/// Whether the first text in a box is that of a link. Other words would announce the links after them.
+priv fn begins_with_link(t: dom.DomTree, s: Survey, root: dom.NodeId) -> bool {
+    let at = t.next_in_subtree(root, root)
+    for _ in 0..64 {
+        let .Some(id) = at else { return false }
+        let .Some(n) = t.node(id) else { return false }
+        if n.is_text() && s.between(id).words > 0 { return s.between(id).linked > 0 }
+        at = t.next_in_subtree(root, id)
+    }
+    false
+}
+
+priv fn is_child_of_body(t: dom.DomTree, node: dom.Node) -> bool {
+    if node.parent is .Some(p) && t.node(p) is .Some(n) { n.is_html("body") } else { false }
+}
+
+/// Whether something right before `node` says what it is: a heading, a few words without a link, or a longer text
+/// that follows a heading or ends with a colon.
+priv fn is_announced(t: dom.DomTree, s: Survey, node: dom.Node) -> bool {
+    let .Some(id) = text_before(t, s, node) else { return false }
+    let .Some(n) = t.node(id) else { return false }
+    if n.as_element() is .Some(q) && (is_landmark(n, q.local) || q.local == "header" || q.local == "aside") { return false }
+    let size = s.between(id)
+    if size.prose == 0 { return size.headings > 0 || size.links == 0 }
+    if size.words > 1_000 || size.nodes > 1_000 { return false }
+    if t.text_content(id).trim().ends_with(":") { return true }
+    match text_before(t, s, n) { .Some(first) => s.between(first).headings > 0 && s.between(first).prose == 0, .None => false }
+}
+
+/// The nearest node before `node` in the same element that has text.
+priv fn text_before(t: dom.DomTree, s: Survey, node: dom.Node) -> Option<dom.NodeId> {
+    let before = node.prev_sibling
+    for _ in 0..8 {
+        let .Some(id) = before else { return .None }
+        if s.between(id).words > 0 { return .Some(id) }
+        before = match t.node(id) { .Some(n) => n.prev_sibling, .None => .None }
+    }
+    .None
+}
+
+/// Takes elements away from every reader of the page, or gives them back.
+priv fn set_hidden(mut t: dom.DomTree, ids: Vec<dom.NodeId>, on: bool) {
+    for id in ids {
+        let _ = t.with_node_mut(id, { mut n =>
+            if on { n.set_attribute("hidden", "") } else { n.remove_attribute_ns(.None, "hidden") }
+        })
+    }
+}

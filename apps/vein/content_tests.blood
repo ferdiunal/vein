@@ -1,0 +1,122 @@
+/// Tests of finding the main content of a page.
+namespace vein
+
+priv const WORDS: str = "This sentence stands for the text of an article, which is a good deal longer than any label."
+
+priv fn main_text(page: str) -> str {
+    let t = html.parse_html(page)
+    set_hidden(mut t, furniture(t), true)
+    visible_text(t, t.document())
+}
+
+test "the main element is the content" {
+    assert main_text("<a href=#m>Skip</a><header>Site<nav>Menu</nav></header><main id=m><p>Text</p></main><aside>Ads</aside><div>More</div><footer>End</footer>") == "Text"
+    assert main_text("<div><div>Side</div><div role=main>Text</div></div><p>After</p>") == "Text"
+    // One that is empty or hidden is none.
+    assert main_text("<main></main><main hidden>No</main><p>Text</p>") == "Text"
+    assert main_text("<nav>Menu</nav><main>One</main><p>Between</p><main>Two</main>") == "One\nTwo"
+}
+
+test "a main element without text does not win over text" {
+    assert main_text("<main><p>Loading</p></main><article><p>$WORDS</p><p>$WORDS</p></article>").contains(WORDS)
+    // Its own links are no list around that text, however it is wrapped.
+    let teas = "<main><ul><li><a href=a>Green</a><li><a href=b>Black</a><li><a href=c>White</a></ul></main>"
+    let consent = "<div><p>$WORDS</p><p>$WORDS</p><p>$WORDS</p></div>"
+    for page in ["<nav>Menu</nav>$teas$consent", "<div>$teas</div>$consent", "$consent<section>$teas</section>"] {
+        let text = main_text(page)
+        assert text.contains("Green\nBlack\nWhite") && !text.contains("Menu")
+    }
+    assert main_text("<nav>Menu</nav><main><p>Not found</p></main><footer><p>$WORDS</p></footer>") == "Not found"
+}
+
+test "a post without an article element keeps its title" {
+    let post = "<div class=post><header><h2>Post</h2>By Ada</header><div>$WORDS</div></div>"
+    assert main_text("<header><h2>Site</h2>Slogan</header>$post$post") == "Post\n\nBy Ada\n$WORDS\n\nPost\n\nBy Ada\n$WORDS"
+}
+
+test "the only first heading of a page belongs to its content" {
+    assert main_text("<header><a href=/>Site</a><h1>Title</h1></header><main>Text</main>") == "Title\n\nText"
+    assert main_text("<header><h1>Site</h1></header><main><h1>Title</h1>Text</main>") == "Title\n\nText"
+}
+
+test "without a main element the furniture goes and the rest stays" {
+    let page = "<a href=#c>Skip</a><header>Site</header><div role=navigation>Menu</div><div id=c><p>Text</p></div><form role=search>Find</form><aside>Ads</aside><footer>End</footer>"
+    assert main_text(page) == "Text"
+    assert main_text("<div role=banner>Site</div><p>Text</p><div role=contentinfo>End</div><dialog open>Cookies</dialog>") == "Text"
+    // One article with most of the text is as good as a main element.
+    assert main_text("<div>Menu</div><article><p>$WORDS</p></article><div>More</div>") == WORDS
+    assert main_text("<p>Intro</p><article>One</article><article>Two</article>") == "Intro\n\nOne\nTwo"
+}
+
+test "notes, headers and footers in the content stay unless they are links" {
+    let page = "<main><article><header><h2>Title</h2>By Ada</header><aside>Mind the gap</aside><p>Text</p><footer>Sources: a book</footer></article></main>"
+    assert main_text(page) == "Title\n\nBy Ada\nMind the gap\n\nText\n\nSources: a book"
+    assert main_text("<main><p>Text</p><aside><a href=a>One</a> <a href=b>Two</a></aside><footer><a href=c>Next page</a></footer><nav>On this page</nav></main>") == "Text"
+}
+
+test "blocks of links before and after the text go" {
+    let links = "<ul><li><a href=a>One</a><li><a href=b>Two</a><li><a href=c>Three</a></ul>"
+    let text = "<p>$WORDS</p><p>$WORDS</p><p>$WORDS</p>"
+    let read = "$WORDS\n\n$WORDS\n\n$WORDS"
+    assert main_text("<main>$links$text$links</main>") == read
+    assert main_text("<main><h1>Title</h1><div>$text$links</div></main>") == "Title\n\n$read"
+    // Between the text, after a heading, or in a page that has little else, they are the content.
+    assert main_text("<main><p>$WORDS</p>$links<p>$WORDS</p><p>$WORDS</p></main>").contains("Two")
+    assert main_text("<main>$text<h2>See also</h2>$links</main>").contains("Two")
+    assert main_text("<main>$text<section><h2>See also</h2>$links</section></main>").contains("Two")
+    assert main_text("<main><p>$WORDS</p>$links</main>").contains("Two")
+    assert main_text("<main>$links</main>") == "One\nTwo\nThree"
+    // So are links that a few words announce, a table and a sentence.
+    assert main_text("<main>$text<h2>Downloads</h2><p>Pick one:</p>$links</main>").contains("Two")
+    assert main_text("<main>$text<p>Downloads:</p>$links</main>").contains("Two")
+    assert main_text("<main>$text<div><p><b>Sources:</b></p>$links</div></main>").ends_with("Sources:\n\nOne\nTwo\nThree")
+    assert main_text("<main>$text<p>$WORDS Pick your platform:</p>$links</main>").contains("Two")
+    assert main_text("<main>$text<h2>Downloads</h2><p>$WORDS</p>$links</main>").contains("Two")
+    let files = "<table><tr><td><a href=a>tool-1.2-linux.tar.gz</a><td>1 MB<tr><td><a href=b>tool-1.2-macos.tar.gz</a><td>2 MB<tr><td><a href=c>tool-1.2-windows.zip</a><td>3 MB</table>"
+    assert main_text("<main>$text$files</main>").contains("windows") && main_text("<main>$text<div>$files</div></main>").contains("windows")
+    assert main_text("<main>$text<div><p>Sources: <a href=a>Ministry of Trade report</a>, <a href=b>Statistics office</a>, <a href=c>Interview of 3 May</a></p></div></main>").contains("Interview")
+}
+
+test "only text of the content says where the content ends" {
+    let links = "<div><a href=a>One</a> <a href=b>Two</a> <a href=c>Three</a></div>"
+    let text = "<p>$WORDS</p><p>$WORDS</p><p>$WORDS</p>"
+    let read = "$WORDS\n\n$WORDS\n\n$WORDS"
+    assert main_text("<header><p>$WORDS</p></header><main>$links$text$links</main><div>$WORDS</div>") == read
+    assert main_text("<header><p>$WORDS</p></header>$links$text$links<footer><p>$WORDS</p></footer>") == read
+}
+
+test "a choice of languages is no content wherever it is" {
+    let languages = "<ul><li><a hreflang=de href=a>Deutsch</a><li><a hreflang=fr href=b>Français</a><li><a hreflang=tr href=c>Türkçe</a></ul>"
+    assert main_text("<main><h1>Title</h1><div>3 languages$languages</div><p>$WORDS</p></main>") == "Title\n\n$WORDS"
+    // Links to pages in one language are no choice, and a page of languages has nothing else.
+    let news = "<ul><li><a hreflang=en href=a>One</a><li><a hreflang=en href=b>Two</a><li><a hreflang=en href=c>Three</a></ul>"
+    assert main_text("<main><h1>News</h1>$news<p>$WORDS</p></main>") == "News\n\nOne\nTwo\nThree\n\n$WORDS"
+    assert main_text("<main><h1>Choose</h1>$languages</main>") == "Choose\n\nDeutsch\nFrançais\nTürkçe"
+    assert main_text("<main><p>Read it in <a hreflang=de href=a>German</a>.</p></main>") == "Read it in German."
+}
+
+test "a page that is all furniture stays as it is" {
+    assert main_text("<nav><p>Menu</p></nav>") == "Menu" && main_text("") == ""
+}
+
+test "structured data around the content stays" {
+    let t = html.parse_html("<main>Text</main><div>More<script type='application/ld+json'>{\"a\":1}</script></div><footer>End</footer>")
+    set_hidden(mut t, furniture(t), true)
+    let .Ok(url) = try std.url.parse("https://docs.example/") else { assert false; return }
+    let data = page_data(t, [t.document()], url.text, url)
+    assert data.jsonld.len() == 1 && data.text.contains("Text") && !data.text.contains("End")
+}
+
+test "what was hidden for an answer is back after it" {
+    let t = html.parse_html("<nav>Menu</nav><main>Text</main><p hidden>No</p>")
+    let found = furniture(t)
+    set_hidden(mut t, found, true)
+    set_hidden(mut t, found, false)
+    assert visible_text(t, t.document()) == "Menu\nText"
+}
+
+test "deep and wide pages take no longer than their size" {
+    assert main_text("${std.text.repeat("<div><nav></nav>", 50_000)}<main>a</main>") == "a"
+    assert main_text("<nav>a</nav>${std.text.repeat("<main><p>$WORDS</p></main>", 20_000)}").len() > 20_000
+    assert main_text("<main>${std.text.repeat("<ul><li><a href=a>b</a>", 20_000)}</main>").len() > 20_000
+}

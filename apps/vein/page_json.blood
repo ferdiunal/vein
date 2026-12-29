@@ -40,7 +40,7 @@ priv struct DocumentText {
 }
 
 priv fn json_line<T: std.Json>(value: T) -> str {
-    let line = std.json.encode(value)
+    let line = escape_controls(std.json.encode(value))
     line.push("\n")
     line
 }

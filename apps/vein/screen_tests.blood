@@ -1,0 +1,105 @@
+/// Tests of what an inline style keeps off the screen.
+namespace vein
+
+priv fn seen_in(page: str) -> str {
+    let t = html.parse_html("<p>${std.text.repeat("Uzun metin. ", 40)}</p>|$page")
+    mark_unshown(mut t)
+    let text = visible_text(t, t.document())
+    let at = std.text.find(text, "|") ?? 0
+    let rest: str = text[at + 1..].clone()
+    rest.trim().clone()
+}
+
+test "an inline style hides text" {
+    for style in ["display:none", " Display : NONE ", "color:red;display:none", "display:none!important", "display:block;display:none", "visibility:hidden",
+        "background:url(a;b);display:none"] {
+        assert seen_in("<p>a</p><p style='$style'>b</p>") == "a"
+    }
+    for style in ["display:block", "display:none;display:block", "", "display", "x-display:none", "background:url(\"a;display:none\")",
+        "--a:\";display:none\"", "background:url(a;display:none)", "visibility:visible", "opacity:0"] {
+        assert seen_in("<p>a</p><p style='$style'>b</p>") == "a\n\nb"
+    }
+}
+
+test "what shows itself again in a box with hidden visibility stays" {
+    assert seen_in("<div style='visibility:hidden'>a<b style='visibility:visible'>b</b></div>") == "ab"
+    assert seen_in("<div style='display:none'>a<b style='visibility:visible'>b</b></div>") == ""
+}
+
+test "a closed section stays, since a reader can open it" {
+    assert seen_in("<div role=tabpanel style='display:none'>panel</div>") == "panel"
+    assert seen_in("<button aria-expanded=false aria-controls='x y'>More</button><div id=y style='display:none'>rest</div>") == "More\nrest"
+    // The style can be on a box around the panel, or on one in a panel that shows.
+    assert seen_in("<a aria-expanded=false aria-controls=y>More</a><div style='display:none'><div id=y>rest</div></div>") == "More\nrest"
+    assert seen_in("<a aria-expanded=false aria-controls=y>More</a><div id=y>rest<p style='display:none'>end</p></div>") == "More\nrest\n\nend"
+    assert seen_in("<div style='display:none'><h2>a</h2><h3>b</h3></div>") == "a\n\nb"
+    assert seen_in("<div style='display:none'><table><tr><td>a</table></div>") == "a"
+}
+
+test "messages, menus and open sections are no closed sections" {
+    assert seen_in("<div style='display:none'><h2>a</h2></div>") == ""
+    assert seen_in("<div style='display:none'><table><tr><td> </table>b</div>") == ""
+    assert seen_in("<a aria-expanded=true aria-controls=y>Less</a><div id=y style='display:none'>rest</div>") == "Less"
+    // The button is in the same box, so nothing on the screen opens it.
+    assert seen_in("<div style='display:none'><a aria-expanded=false aria-controls=y>More</a><p id=y>rest</div>") == ""
+    for around in ["nav", "dialog open", "div role=dialog", "div role=alert", "div role=menu"] {
+        assert seen_in("<$around><div style='display:none'><h2>a</h2><h2>b</h2></div></$around>") == ""
+        assert seen_in("<$around style='display:none'><h2>a</h2><h2>b</h2></$around>") == ""
+    }
+}
+
+test "a page that hides most of its text waits for a script to show it" {
+    for page in ["<body style='display:none'>a", "<div>b</div><div style='display:none'>much longer</div>", "<html style='visibility:hidden'>a"] {
+        let t = html.parse_html(page)
+        let before = visible_text(t, t.document())
+        mark_unshown(mut t)
+        assert before != "" && visible_text(t, t.document()) == before
+    }
+}
+
+test "several boxes that hide most of the text together wait for a script too" {
+    let part = "<section style='visibility:hidden'><h2>Part</h2><p>${std.text.repeat("Uzun metin. ", 10)}</p></section>"
+    let t = html.parse_html("<h1>Title</h1>$part$part$part$part")
+    let before = visible_text(t, t.document())
+    mark_unshown(mut t)
+    assert visible_text(t, t.document()) == before
+    // One large box that waits does not keep a message next to it.
+    let mixed = html.parse_html("<div style='display:none'>${std.text.repeat("Uzun metin. ", 40)}</div><p>a</p><p style='display:none'>b</p>")
+    mark_unshown(mut mixed)
+    let text = visible_text(mixed, mixed.document())
+    assert text.contains("Uzun") && text.ends_with("a")
+}
+
+test "a closed control right before a box opens it, and so does a link to it" {
+    assert seen_in("<button aria-expanded=false>Q</button><div style='display:none'>A</div>") == "Q\nA"
+    assert seen_in("<h3><button aria-expanded=false>Q</button></h3> <div style='display:none'>A</div>") == "Q\n\nA"
+    assert seen_in("<ul><li><a href='#one'>Tab</a></ul><div id=one style='display:none'>A</div>") == "Tab\n\nA"
+    assert seen_in("<button aria-expanded=true>Q</button><div style='display:none'>A</div>") == "Q"
+    assert seen_in("<button aria-expanded=false>Q</button><p>a</p><div style='display:none'>A</div>") == "Q\n\na"
+    assert seen_in("<a href='#'>Top</a><div style='display:none'>A</div>") == "Top"
+}
+
+test "a question right before a box opens it, with or without ARIA" {
+    for question in ["<h3>Q</h3>", "<button>Q</button>", "<div onclick='open(1)'>Q</div>", "<div><span role=button>Q</span></div>"] {
+        assert seen_in("$question<div style='display:none'>A</div>").ends_with("A")
+    }
+    assert seen_in("<h3><button aria-expanded=true>Q</button></h3><div style='display:none'>A</div>") == "Q"
+    assert seen_in("<p>Q</p><div style='display:none'>A</div>") == "Q"
+}
+
+test "what a selector names is shown" {
+    let t = html.parse_html("<p>${std.text.repeat("Uzun metin. ", 40)}</p><div id=x style='display:none'><p id=y>a</p><p style='display:none'>b</p></div><p id=z style='display:none'>c</p>")
+    mark_unshown(mut t)
+    let .Ok(.Some(y)) = try selectors.query_selector(t, "#y") else { assert false; return }
+    let .Ok(.Some(z)) = try selectors.query_selector(t, "#z") else { assert false; return }
+    assert visible_text(t, z) == "c"
+    let shown = show_selected(mut t, [y])
+    assert !is_below_hidden(t, y) && visible_text(t, t.document()).ends_with("a")
+    mark_off_screen(mut t, shown)
+    assert is_below_hidden(t, y)
+}
+
+test "nested hidden boxes take no longer than their size" {
+    let page = "<a aria-expanded=false aria-controls=y></a>${std.text.repeat("<div style='display:none'><i aria-expanded=false aria-controls=y></i>", 20_000)}<p id=y>b"
+    assert seen_in(page) == "b"
+}
