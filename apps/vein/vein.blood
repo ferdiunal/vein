@@ -17,6 +17,16 @@ pub fn main() -> u8 {
                     provide { wire.Services, Guarded } { fetch(o) }
                 }
             }
+            .Ok(.Map(o)) => if looks_up_any(o) {
+                provide { wire.Services, wire.Resolver.System, wire.Resolver.Remembered(wire.REMEMBER_NS) } { map(o) }
+            } else {
+                provide { wire.Services, Guarded, wire.Resolver.Remembered(wire.REMEMBER_NS) } { map(o) }
+            }
+            .Ok(.Crawl(o)) => if looks_up_any(o) {
+                provide { wire.Services, wire.Resolver.System, wire.Resolver.Remembered(wire.REMEMBER_NS) } { crawl(o) }
+            } else {
+                provide { wire.Services, Guarded, wire.Resolver.Remembered(wire.REMEMBER_NS) } { crawl(o) }
+            }
             // It lives long and opens many pages of the same few sites.
             .Ok(.Mcp(o)) => if looks_up_any(o) {
                 provide { wire.Services, wire.Resolver.System, wire.Resolver.Remembered(wire.REMEMBER_NS) } { serve(o) }
@@ -62,8 +72,8 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// A message can repeat what a server sent.
-priv fn say(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vein: ${plain(message)}") }
+/// A message can repeat what a server sent. It is one line, so nobody else can write one that looks like it.
+priv fn say(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vein: ${in_one_line(message)}") }
 
 priv fn output(page: Page, o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     if reads_page(o.dump) {

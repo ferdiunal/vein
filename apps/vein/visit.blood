@@ -14,6 +14,26 @@ priv layer Guarded: wire.Resolver needs { wire.Native, std.sys.Poll, std.sys.Clo
 
 priv fn private_message(host: str) -> str { "$host is on a private network. --allow-private-network allows that" }
 
+/// The same when the option is given.
+priv fn neighbour_message(host: str) -> str { "$host is on a private network. Only a site that starts on one may go there" }
+
+/// For a request that may not go to private addresses while others may. The user may have named one host that is
+/// allowed all the same: the proxy. A name that has public addresses too is reached at those.
+priv layer GuardedBehind(proxy: str): wire.Resolver needs { wire.Native, std.sys.Poll, std.sys.Clock } {
+    fn resolve(host: str, mut waiter: wire.Waiter) -> Vec<std.sys.IpAddr> fails { wire.Unresolved } {
+        let found = wire.lookup(host, mut waiter)?
+        if host == proxy { return found }
+        only_public(found, host)?
+    }
+}
+
+priv fn only_public(found: Vec<std.sys.IpAddr>, host: str) -> Vec<std.sys.IpAddr> fails { wire.Unresolved } {
+    let public: Vec<std.sys.IpAddr> = []
+    for ip in found { if !ssrf.is_forbidden_ip(ip) { public.push(ip) } }
+    if public.is_empty() && !found.is_empty() { fail wire.Unresolved { blocked: true, message: private_message(host) } }
+    public
+}
+
 pub struct Page {
     pub url: std.url.Url
     pub status: u16
@@ -23,6 +43,10 @@ pub struct Page {
     pub broken: Option<str> = .None
     /// Chrome made it and marked what is off the screen.
     pub is_rendered: bool = false
+    /// The body is longer than Vein reads. That is no fault of the server.
+    pub is_too_long: bool = false
+    /// How long the server wants to be left alone.
+    pub retry_after_ns: Option<u64> = .None
 }
 
 /// Why there is no page.
@@ -50,79 +74,143 @@ priv const MAX_REDIRECTS: u64 = 20
 /// RFC 9309 asks for at least 500 KiB.
 priv const MAX_ROBOTS: u64 = 524_288
 priv const MAX_ROBOTS_REDIRECTS: u64 = 5
+/// The most that sitemaps.org allows, without compression.
+priv const MAX_SITEMAP: u64 = 52_428_800
 
+/// What is asked for. Each has its own rules.
+@derive(Copy, Eq)
+priv enum Wanted { Page, Robots, Sitemap }
+
+/// What the requests of one visit share, or those of many visits to one site.
 priv struct Visit {
     options: Options
     /// When the time for everything is over.
-    deadline: u64
+    deadline: u64 = 0
     robots: net.RobotsCache
+    /// Many pages of one site are opened, so the site gets some rest and only pages are read.
+    walks: bool = false
+    pace: Pace = Pace { gap_ns: 0 }
+    /// Where the first page is, as far as its redirects have led.
+    site: Option<Site> = .None
+    /// The first page is there, so pages come from its site alone.
+    is_settled: bool = false
+    /// The user allows private addresses. For a walk, that is true only if its first page is on one: a site on the
+    /// internet has no business with the neighbours of whoever reads it, whatever the names in its domain lead to.
+    may_be_private: bool = false
+    /// The host of the first page if it has private addresses that are not used, since it has public ones too.
+    half_private: str = ""
+    /// The last visit ended because of `robots.txt`.
+    is_forbidden: bool = false
+    /// It could not be read, so nobody knows what it forbids.
+    is_unread: bool = false
+    /// The last request failed in a way that may be over soon.
+    is_brief: bool = false
+    /// How long this address may still make the walk wait.
+    patience_ns: u64 = PATIENCE_NS
+    /// How long the rules of `robots.txt` took so far.
+    rules_ns: u64 = 0
 }
 
 /// Fetches the page at `o.url`, wherever its redirects lead. Cookies come from `trail` and stay there.
 pub fn visit(o: Options, mut trail: Trail) -> Page
     needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
     fails { VisitError, std.sys.IoError } {
-    trail.requests = []
-    let v = Visit {
-        options: o.clone()
-        deadline: std.sys.Clock.now() + o.timeout_s * 1_000_000_000
-        robots: net.RobotsCache.new()?
-    }
-    let first = try std.url.parse(o.url)
-    let .Ok(url) = first else { fail VisitError { message: "this is not a URL: ${o.url}" } }
-    let proxy: Option<wire.Proxy> = match o.proxy {
-        .Some(text) => {
-            let parsed = try wire.Proxy.parse(text)
-            match parsed { .Ok(p) => .Some(p.clone()), .Err(e) => fail VisitError { message: "--proxy: ${e.reason}" } }
-        }
-        .None => .None
-    }
-    let opened = try wire.Client.open(wire.Config { proxy })
-    match move opened {
-        .Err(e) => fail VisitError { message: e.message }
-        .Ok(client) => {
-            defer wire.Client.close(move client)
-            follow(client, mut v, mut trail, url, MAX_REDIRECTS, true, true)?
-        }
-    }
+    let v = Visit { options: o.clone(), robots: net.RobotsCache.new()? }
+    let url = address_of(o)?
+    let client = open_client(o)?
+    defer wire.Client.close(move client)
+    open_page(client, mut v, mut trail, url, true)?
 }
 
-/// Fetches `start` and follows up to `limit` redirects. `robots.txt` itself is not a `page`.
+priv fn address_of(o: Options) -> std.url.Url fails { VisitError } {
+    let .Ok(url) = try std.url.parse(o.url) else { fail VisitError { message: "this is not a URL: ${o.url}" } }
+    url.clone()
+}
+
+priv fn parsed_proxy(o: Options) -> Option<wire.Proxy> fails { VisitError } {
+    let .Some(text) = o.proxy else { return .None }
+    let parsed = try wire.Proxy.parse(text)
+    match parsed { .Ok(p) => .Some(p.clone()), .Err(e) => fail VisitError { message: "--proxy: ${e.reason}" } }
+}
+
+priv fn open_client(o: Options) -> wire.Client needs { wire.Services, std.sys.TlsRoots } fails { VisitError } {
+    let proxy = parsed_proxy(o)?
+    let opened = try wire.Client.open(wire.Config { proxy })
+    match move opened { .Err(e) => fail VisitError { message: e.message }, .Ok(client) => client }
+}
+
+/// One visit of possibly many. The time for it starts now.
+priv fn open_page(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, is_trusted: bool) -> Page
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
+    fails { VisitError } {
+    start_visit(mut v, mut trail)
+    follow(client, mut v, mut trail, url, MAX_REDIRECTS, .Page, is_trusted)?
+}
+
+priv fn start_visit(mut v: Visit, mut trail: Trail) needs { std.sys.Clock } {
+    trail.requests = []
+    v.is_forbidden = false
+    v.is_unread = false
+    v.is_brief = false
+    v.deadline = std.sys.Clock.now() + v.options.timeout_s * 1_000_000_000
+}
+
+/// Fetches `start` and follows up to `limit` redirects.
 ///
 /// `is_trusted` says whether `start` may see the user's credentials. As in browsers, a redirect to another
 /// origin ends that, also when a later one leads back.
-priv fn follow(client: wire.Client, mut v: Visit, mut trail: Trail, start: std.url.Url, limit: u64, is_page: bool, is_trusted: bool) -> Page
-    needs { wire.Services, wire.Resolver, std.sys.Stdio }
+priv fn follow(client: wire.Client, mut v: Visit, mut trail: Trail, start: std.url.Url, limit: u64, wanted: Wanted, is_trusted: bool) -> Page
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
     fails { VisitError } {
     let url = start.clone()
     let sends_credentials = is_trusted
     let count: u64 = 0
     loop {
         if url.scheme != "http" && url.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${url.scheme}" } }
-        refuse_private_host(v.options, url)?
-        if is_page && v.options.obey_robots { obey_robots(client, mut v, mut trail, url, sends_credentials)? }
-        let max_body = if is_page { v.options.max_body } else { MAX_ROBOTS }
-        let asks_markdown = is_page && v.options.accept_markdown && !names_header(v.options, "Accept")
-        let answer = load(client, v, mut trail, url, max_body, sends_credentials, asks_markdown)?
+        if v.walks && !v.is_settled && wanted is .Page {
+            v.site = .Some(Site.of(url))
+            let was_private = v.options.allow_private
+            let network = if v.may_be_private { network_of(v, url) } else { Network.Public }
+            v.options.allow_private = network is .Private
+            v.half_private = if network is .Both { url.host.clone() } else { "" }
+            // An open connection needs no lookup, so none may be left from a hop that had more rights.
+            if was_private && !v.options.allow_private { client.disconnect() }
+        }
+        let reason = if v.may_be_private { neighbour_message(url.host) } else { private_message(url.host) }
+        refuse_private_host(url, v.options.allow_private && !is_foreign(v, url), reason)?
+        if wanted is .Sitemap && !trusts_sitemap(v, url) { fail VisitError { message: "a sitemap on another site needs https" } }
+        if !(wanted is .Robots) && v.options.obey_robots { obey_robots(client, mut v, mut trail, url, sends_credentials)? }
+        let asks_markdown = wanted is .Page && v.options.accept_markdown && !names_header(v.options, "Accept")
+        let answer = load(client, mut v, mut trail, url, wanted, sends_credentials, asks_markdown)?
         // Some sites have no page at all for who takes Markdown. One that wants a sign-in or fewer requests gets no
         // second one.
         let is_missing = match answer.0.status { 401 | 407 | 429 => false, n => n >= 400 && n < 500 }
         if asks_markdown && is_missing {
-            answer = load(client, v, mut trail, url, max_body, sends_credentials, false)?
+            answer = load(client, mut v, mut trail, url, wanted, sends_credentials, false)?
         }
         let (page, target) = answer
         let .Some(location) = target else { return page }
         if count == limit { fail VisitError { message: "more than $limit redirects" } }
         count += 1
         let next = try url.resolve(location)
-        let .Ok(to) = next else { fail VisitError { message: "a redirect to something that is not a URL: $location" } }
+        let .Ok(to) = next else { fail VisitError { message: "a redirect to something that is not a URL: ${first_chars(location, 200)}" } }
         if origin(to) != origin(url) {
             if v.options.same_origin_redirects { fail VisitError { message: "--same-origin-redirects refused a redirect to another origin" } }
             sends_credentials = false
         }
+        if wanted is .Page && v.is_settled && is_foreign(v, to) { fail VisitError { message: "it leads to another site: ${first_chars(to.text, 200)}" } }
         url = to.clone()
     }
 }
+
+/// Whether a walk has left its site. Robots rules and sitemaps may be elsewhere, but not on a private network, even
+/// if the site itself is on one.
+priv fn is_foreign(v: Visit, url: std.url.Url) -> bool {
+    match v.site { .Some(site) => !site.holds(url), .None => false }
+}
+
+/// Whoever answers for a site over http could name any sitemap there. Another host has to prove who it is.
+priv fn trusts_sitemap(v: Visit, url: std.url.Url) -> bool { url.scheme == "https" || !is_foreign(v, url) }
 
 priv fn origin(url: std.url.Url) -> str {
     let port = url.port ?? if url.scheme == "https" { 443 } else { 80 }
@@ -141,16 +229,23 @@ priv fn is_credential(name: str) -> bool {
 }
 
 /// One request. The second part is where a redirect points to.
-priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, max_body: u64, sends_credentials: bool, asks_markdown: bool) -> (Page, Option<str>)
-    needs { wire.Services, wire.Resolver, std.sys.Stdio }
+priv fn load(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, wanted: Wanted, sends_credentials: bool, asks_markdown: bool) -> (Page, Option<str>)
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
     fails { VisitError } {
     let request = wire.Request.new("GET", url)
+    // Waiting for the turn takes nothing from the time for the page.
+    v.deadline += v.pace.wait()
+    defer v.pace.finish()
     let now = std.sys.Clock.now()
     if now >= v.deadline { fail VisitError { message: "no answer within ${v.options.timeout_s} seconds" } }
     request.timeout = .Some(std.time.Duration { ns: (v.deadline - now).to_i64() })
-    request.max_body = max_body
+    request.max_body = match wanted { .Page => v.options.max_body, .Robots => MAX_ROBOTS, .Sitemap => MAX_SITEMAP }
+    // A walk tries again at its own pace.
+    request.retry = !v.walks
     lend(mut trail, url.host)
-    let cookies = if v.options.no_cookies { "" } else { trail.jar.get_cookie_header(url) }
+    // The site chose a host outside, and not the user. So nothing of the user goes there.
+    let is_outside = is_foreign(v, url)
+    let cookies = if v.options.no_cookies || is_outside { "" } else { trail.jar.get_cookie_header(url) }
     let added = try {
         if v.options.browser_headers {
             browser_headers(mut request.headers, v.options.user_agent)?
@@ -160,39 +255,101 @@ priv fn load(client: wire.Client, v: Visit, mut trail: Trail, url: std.url.Url, 
         }
         if asks_markdown { request.headers.insert("Accept", "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8")? }
         request.headers.insert("Accept-Language", "en-US,en;q=0.9")?
-        if cookies != "" { request.headers.insert("Cookie", cookies)? }
+        // Not all of them are ASCII, and browsers send them all the same.
+        if cookies != "" { request.headers.insert_bytes("Cookie", std.bytes.of_str(cookies))? }
         for (name, value) in v.options.headers {
+            if is_outside && !name.eq_ignore_ascii_case("User-Agent") { continue }
             if v.options.no_cookies && name.eq_ignore_ascii_case("Cookie") { continue }
             if sends_credentials || !is_credential(name) { request.headers.insert(name, value)? }
         }
     }
     if added is .Err(_) { fail VisitError { message: "a header has a character that cannot be sent" } }
-    let sent = try client.send(request)
+    // The walk may go to private addresses, or a proxy may, but this request may not.
+    let is_watched = v.walks && (v.may_be_private || v.options.proxy is .Some(_)) && (is_outside || !v.options.allow_private)
+    let behind = if is_watched { excused_host(v.options, url, is_outside)? } else { "" }
+    let sent = if is_watched && is_outside {
+        // A connection that is still open would need no lookup, so this client has none.
+        let other = open_client(v.options)?
+        let answer = provide { GuardedBehind(behind) } { try other.send(request) }
+        wire.Client.close(move other)
+        answer
+    } else if is_watched {
+        provide { GuardedBehind(behind) } { try client.send(request) }
+    } else {
+        try client.send(request)
+    }
     match move sent {
         .Err(e) => {
             trail.requests.push(Exchange { url: url.text.clone(), status: .None, size: 0 })
-            fail VisitError { message: "${url.host}: ${e.message}" }
+            v.is_brief = e.kind is .Connect | .Reset
+            if e.kind is .Blocked && v.may_be_private { fail VisitError { message: neighbour_message(url.host) } }
+            let hint = if url.host == v.half_private { ". It has public and private addresses, and only the public ones were tried" } else { "" }
+            fail VisitError { message: "${url.host}: ${e.message}$hint" }
         }
         .Ok(answer) => {
             defer wire.Response.close(move answer)
             if v.options.verbose { say("${answer.status} ${url.text}") }
-            if !v.options.no_cookies {
+            if !v.options.no_cookies && !is_outside {
                 for value in answer.headers.values("set-cookie") {
                     keep_cookie(mut trail, std.text.from_utf8_lossy(value), url)
                 }
             }
-            let page = Page { url: url.clone(), status: answer.status, content_type: answer.headers.get("content-type") }
+            let page = Page { url: url.clone(), status: answer.status, content_type: type_of(answer.headers, v.walks), retry_after_ns: wire.retry_after(answer.headers) }
             let is_redirect = match answer.status { 301 | 302 | 303 | 307 | 308 => true, _ => false }
-            if is_redirect && answer.headers.get("location") is .Some(to) {
+            if is_redirect && location_of(answer.headers) is .Some(to) {
                 trail.requests.push(Exchange { url: url.text.clone(), status: .Some(answer.status), size: 0 })
                 return (page, .Some(to))
             }
-            if (try answer.read_all(mut page.body)) is .Err(e) { page.broken = .Some(e.message.clone()) }
+            // A film or an error is no page, however long it is.
+            if v.walks && (page.status >= 300 || wanted is .Page && !is_page_type(page.content_type)) {
+                trail.requests.push(Exchange { url: url.text.clone(), status: .Some(answer.status), size: 0 })
+                return (page, .None)
+            }
+            if (try answer.read_all(mut page.body)) is .Err(e) {
+                page.broken = .Some(e.message.clone())
+                page.is_too_long = e.kind is .TooLarge
+            }
             trail.requests.push(Exchange { url: url.text.clone(), status: .Some(answer.status), size: page.body.len() })
             (page, .None)
         }
     }
 }
+
+/// The `Content-Type`. A walk also takes one with odd characters for what it says, since it reads pages only.
+priv fn type_of(headers: wire.Headers, takes_odd: bool) -> Option<str> {
+    if headers.get("content-type") is .Some(text) { return .Some(text) }
+    let all = headers.values("content-type")
+    if takes_odd && !all.is_empty() { .Some(std.text.from_utf8_lossy(all[0])) } else { .None }
+}
+
+/// Where a redirect leads. Some servers write it without the escapes that it needs, and browsers add them.
+priv fn location_of(headers: wire.Headers) -> Option<str> {
+    let all = headers.values("location")
+    if all.is_empty() { return .None }
+    let out: str = ""
+    for b in all[0] {
+        if b < ' ' && b != '\t' || b >= 0x7f { out.push("%${std.enc.hex_str_in([b], .Upper)}") } else { out.push_scalar(b.to_u32()) }
+    }
+    .Some(out)
+}
+
+/// The pause after which a walk asks again. `.None` when the answer will hardly change.
+priv fn pause_before_retry(page: Page) -> Option<u64> {
+    match page.status {
+        429 => .Some(page.retry_after_ns ?? BUSY_NS)
+        502 | 503 | 504 => .Some(page.retry_after_ns ?? BRIEF_NS)
+        _ => .None
+    }
+}
+
+/// The pause after "too many requests" when the server does not say how long.
+priv const BUSY_NS: u64 = 5_000_000_000
+/// The pause after an error that may be over soon.
+priv const BRIEF_NS: u64 = 1_000_000_000
+/// All pauses that one address can bring about, with those for the `robots.txt` of each host on the way.
+priv const PATIENCE_NS: u64 = 2 * MAX_PAUSE_NS
+/// How often a walk asks for the same thing when the server wants a pause first.
+priv const MAX_TRIES: u64 = 3
 
 /// Use the same header set throughout a visit, including redirects and robots.txt.
 priv fn browser_headers(mut headers: wire.Headers, agent: str) fails { wire.InvalidHeader } {
@@ -209,14 +366,38 @@ priv fn browser_headers(mut headers: wire.Headers, agent: str) fails { wire.Inva
     headers.insert("Sec-Fetch-Dest", "document")?
 }
 
+/// What the addresses of a host are. One with both could lead anywhere, so it has no more rights than a public one.
+@derive(Copy, Eq)
+priv enum Network { Public, Private, Both }
+
+/// Where `url` leads. Behind a proxy that looks names up itself, nobody here knows, and it counts as public.
+priv fn network_of(v: Visit, url: std.url.Url) -> Network needs { wire.Services, wire.Resolver } {
+    if (try refuse_private_host(url, false, "")) is .Err(_) { return .Private }
+    if (try parsed_proxy(v.options)) is .Ok(.Some(p)) && !looks_up_here(p) { return .Public }
+    let .Ok(found) = try wire.addresses_of(url.host, std.time.Duration { ns: (v.options.timeout_s * 1_000_000_000).to_i64() }) else { return .Public }
+    let private: u64 = 0
+    for ip in found { if ssrf.is_forbidden_ip(ip) { private += 1 } }
+    if private == 0 { .Public } else if private == found.len() { .Private } else { .Both }
+}
+
+/// Whether the names of pages are looked up on this machine and not by the proxy.
+priv fn looks_up_here(p: wire.Proxy) -> bool { p.scheme is .Socks4 | .Socks5 }
+
+/// The host that may be private although the page at `url` may not: that of the proxy. If the page is on that host too,
+/// a lookup does not say which of them it is for, so then there is none.
+priv fn excused_host(o: Options, url: std.url.Url, is_outside: bool) -> str fails { VisitError } {
+    let .Some(p) = parsed_proxy(o)? else { return "" }
+    if p.host == url.host && (is_outside || looks_up_here(p)) { "" } else { p.host.clone() }
+}
+
 /// A host that is an address needs no lookup, and with a proxy nothing is looked up here at all.
-priv fn refuse_private_host(o: Options, url: std.url.Url) fails { VisitError } {
-    if o.allow_private { return }
+priv fn refuse_private_host(url: std.url.Url, allows: bool, reason: str) fails { VisitError } {
+    if allows { return }
     let host = url.host
     let bare: view str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host[..host.len()] }
     let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare)
     let is_private = match address { .Some(ip) => ssrf.is_forbidden_ip(ip), .None => is_localhost(bare) }
-    if is_private { fail VisitError { message: private_message(url.host) } }
+    if is_private { fail VisitError { message: reason.clone() } }
 }
 
 priv fn is_localhost(host: str) -> bool {
@@ -224,26 +405,102 @@ priv fn is_localhost(host: str) -> bool {
     name == "localhost" || name.ends_with(".localhost")
 }
 
-/// RFC 9309 2.3.1: no `robots.txt` allows everything, and a server that cannot answer allows nothing.
-priv fn obey_robots(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, sends_credentials: bool)
-    needs { wire.Services, wire.Resolver, std.sys.Stdio }
+/// What stood in the way of a `robots.txt`.
+priv struct RobotsTrouble {
+    /// Why it could not be read. Empty if it was, or if there is none.
+    problem: str = ""
+    /// The pause that the server asked for instead.
+    pause_ns: u64 = 0
+}
+
+/// Reads the `robots.txt` of the origin of `url`, unless that is done. RFC 9309 2.3.1: none allows everything, and a
+/// server that cannot answer allows nothing.
+priv fn read_robots(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, sends_credentials: bool) -> RobotsTrouble
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
     fails { VisitError } {
     let origin = origin(url)
-    if !v.robots.contains(origin) {
-        let file = try url.resolve("/robots.txt")
-        let .Ok(address) = file else { fail VisitError { message: "this is not a URL: ${url.text}" } }
-        let rules: str = match try follow(client, mut v, mut trail, address, MAX_ROBOTS_REDIRECTS, false, sends_credentials) {
-            .Ok(p) => if p.status >= 200 && p.status < 300 { std.text.from_utf8_lossy(p.body) } else if p.status >= 500 { ALLOW_NOTHING } else { "" }
-            .Err(_) => ALLOW_NOTHING
+    if v.robots.contains(origin) { return RobotsTrouble {} }
+    let file = try url.resolve("/robots.txt")
+    let .Ok(address) = file else { fail VisitError { message: "this is not a URL: ${url.text}" } }
+    let trouble = RobotsTrouble {}
+    let rules: str = ""
+    let tries: u64 = 1
+    loop {
+        match try follow(client, mut v, mut trail, address, MAX_ROBOTS_REDIRECTS, .Robots, sends_credentials) {
+            .Ok(p) => {
+                let asked = pause_before_retry(p)
+                let ns = asked ?? 0
+                if v.walks && asked is .Some(_) && ns <= std.num.min(MAX_PAUSE_NS, v.patience_ns) && tries < MAX_TRIES {
+                    v.patience_ns -= ns
+                    v.pace.hold(ns)
+                    tries += 1
+                    continue
+                }
+                if p.status >= 200 && p.status < 300 { rules = std.text.from_utf8_lossy(p.body) }
+                if v.walks && p.broken is .Some(why) && !p.is_too_long { trouble.problem = "it is not complete: $why" }
+                if v.walks && (p.is_too_long || p.body.len() > 512_000) { say("${address.text}: it has more than 500 KiB, so only the first part counts") }
+                // A walk takes a busy server for one that cannot answer. A single page is no burden.
+                if p.status >= 500 || v.walks && p.status == 429 { trouble = RobotsTrouble { problem: "the server answered ${p.status}", pause_ns: ns } }
+            }
+            .Err(e) => {
+                if v.walks && v.is_brief && tries == 1 {
+                    v.pace.hold(BRIEF_NS)
+                    tries += 1
+                    continue
+                }
+                trouble.problem = e.message.clone()
+            }
         }
-        v.robots.parse_and_store(origin, rules, v.options.user_agent)
-        // A browser's Allow rule cannot overrule a restriction on Vein itself.
-        if v.options.browser_headers { v.robots.parse_and_store("vein:$origin", rules, AGENT) }
+        break
     }
-    let path: str = if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
-    if !v.robots.is_allowed(origin, path) || (v.options.browser_headers && !v.robots.is_allowed("vein:$origin", path)) {
+    if trouble.problem != "" {
+        // The sitemaps in a half of it still count, but the other half may forbid anything.
+        v.robots.parse_and_store("unread:$origin", rules, "")
+        rules = ALLOW_NOTHING
+    }
+    v.robots.parse_and_store(origin, rules, v.options.user_agent)
+    // A browser's Allow rule cannot overrule a restriction on Vein itself.
+    if v.options.browser_headers { v.robots.parse_and_store("vein:$origin", rules, AGENT) }
+    if v.walks && v.options.obey_robots {
+        v.pace.slow_down(std.num.max(v.robots.crawl_delay_ms(origin) ?? 0, v.robots.crawl_delay_ms("vein:$origin") ?? 0))
+        v.pace.finish()
+    }
+    trouble
+}
+
+priv fn obey_robots(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, sends_credentials: bool)
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
+    fails { VisitError } {
+    let trouble = read_robots(client, mut v, mut trail, url, sends_credentials)?
+    let origin = origin(url)
+    if !robots_allow(mut v, url) {
+        v.is_forbidden = true
+        // This is about the file and not about the page, which must not be asked for again.
+        v.is_brief = false
+        if v.robots.contains("unread:$origin") {
+            v.is_unread = true
+            let reason = if trouble.problem == "" { "" } else { ": ${trouble.problem}" }
+            fail VisitError { message: "robots.txt of ${url.host} cannot be read, so nothing there may be opened$reason" }
+        }
         fail VisitError { message: "robots.txt of ${url.host} does not allow this page" }
     }
+}
+
+/// What the rules of the origin of `url` say, if they were read. All else is allowed.
+priv fn robots_allow(mut v: Visit, url: std.url.Url) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let origin = origin(url)
+    let path: str = if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
+    let is_allowed = v.robots.is_allowed(origin, path) && (!v.options.browser_headers || v.robots.is_allowed("vein:$origin", path))
+    v.rules_ns += std.sys.Clock.now() - start
+    is_allowed
+}
+
+/// Whether a walk reads it: HTML, or text that somebody wrote to be read.
+priv fn is_page_type(content_type: Option<str>) -> bool {
+    if is_html(content_type) { return true }
+    let kind = std.text.ascii_lower_str(content_type ?? "")
+    kind.starts_with("text/plain") || kind.starts_with("text/markdown")
 }
 
 priv const ALLOW_NOTHING: str = "User-agent: *\nDisallow: /\n"

@@ -363,6 +363,14 @@ for (const s of [server, elsewhere]) await new Promise((ready) => s.listen(0, '1
   r = await open('/', '--obey-robots', '--same-origin-redirects')
   site['/robots.txt'] = savedRobots
   same('the same rule for robots.txt', `${r.code} ${hits}`, '1 /robots.txt')
+  // One page is no reason to wait.
+  for (const headers of [{}, { 'retry-after': '20' }]) {
+    site['/robots.txt'] = () => [429, headers, '']
+    const started = performance.now()
+    same('a busy robots.txt allows the page', (await open('/', '--obey-robots', '--select', 'b')).out, '<b>iki</b>\n')
+    same('and nobody waits for it', performance.now() - started < 2_000, true)
+  }
+  site['/robots.txt'] = savedRobots
   const secrets = ['--header', 'Authorization: Bearer key', '--header', 'proxy-authorization: Basic key', '--header', 'COOKIE: id=key', '--header', 'X-Test: yes']
   for (const [path, reached] of [
     ['/near', 'Bearer key Basic key id=key yes'],

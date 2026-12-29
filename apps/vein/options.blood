@@ -10,9 +10,14 @@ vein - written in Blood, flows like a vein
 
 Usage: vein fetch URL [options]
        vein parse URL [options] < page.html
+       vein map URL [options]
+       vein crawl URL --output FOLDER [options]
        vein mcp [options]
 
 parse reads up to 100 MiB of HTML from standard input. It uses the URL for links and makes no requests.
+map lists the pages of a site, from its sitemaps and from the links on the page at the URL.
+crawl opens the page at the URL, follows its links within the site and writes one Markdown file for each page.
+A site is a registered domain with all its hosts, such as example.com with www.example.com and blog.example.com.
 mcp lets an AI client open and read pages. The client starts it and talks to it over standard input and
 output (Model Context Protocol).
 
@@ -40,17 +45,31 @@ fetch only:
   --cookie "name=value"     A cookie for the site of the URL. Can be repeated
   --cookies FILE            Cookies of a browser: its JSON or a cookies.txt. Each goes only to its own site
 
-fetch and mcp:
+map and crawl:
+  --limit NUMBER            Open at most this many pages. Default: 100. For map, list at most this many. Default: 5000
+  --delay SECONDS           The pause between two requests. Default: 1
+  --output, -o              For map a file, for crawl a folder. Files of the same name are replaced
+
+crawl only:
+  --depth NUMBER            How many links to follow from the first page. Default: 3
+  --main-content            Leave out menus, side bars, headers and footers. Their links still count
+
+fetch, map, crawl and mcp:
   --timeout SECONDS         For everything a page takes together. Default: 30
-  --browser-headers         Send browser headers (automatic for JSON, Markdown and accessibility)
+  --browser-headers         Send browser headers (automatic for JSON, Markdown and accessibility, but not for
+                            map and crawl)
   --user-agent TEXT         Say something else than Vein/0.7.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
-  --obey-robots             Do not fetch what the site's robots.txt forbids
+  --obey-robots             Do not fetch what the site's robots.txt forbids. map and crawl then also take the pause
+                            that its Crawl-delay asks for, up to 30 seconds
   --same-origin-redirects   Stop if a redirect changes scheme, host or port
   --no-cookies              Neither store nor send cookies. Omit the cookie tools in mcp
-  --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1
+  --allow-private-network   Allow addresses such as 127.0.0.1 and 192.168.0.1. For map and crawl, only if the first
+                            page is on one
   --verbose                 Say on standard error what happens
+
+map and crawl also take --header, --cookie and --cookies.
 
 Chrome runs the scripts of a page, which Vein's HTTP client does not. It needs Python 3.11+, Playwright and
 Chrome, and cannot use custom headers, proxy, robots, private network, cookie or redirect options.
@@ -98,12 +117,23 @@ pub struct Options {
     pub is_saved: bool = false
     /// How many bytes of a page count. No option of the command line changes it.
     pub max_body: u64 = 104_857_600
+    /// How many pages crawl opens, or how many addresses map lists.
+    pub limit: u64 = 100
+    /// How many links crawl follows from the first page.
+    pub depth: u64 = 3
+    /// The pause between two requests of map and crawl.
+    pub delay_ms: u64 = 1_000
 }
+
+priv const MAX_LIMIT: u64 = 100_000
+priv const MAX_DELAY_MS: u64 = 3_600_000
 
 pub enum Command {
     Fetch(Options)
     Parse { options: Options, base: std.url.Url }
     Mcp(Options)
+    Map(Options)
+    Crawl(Options)
     Help
     Version
 }
@@ -120,8 +150,11 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     let command: str = args[0].clone()
     let offline = command == "parse"
     let serves = command == "mcp"
-    if !offline && !serves && command != "fetch" { fail UsageError { message: "unknown command: $command" } }
+    let walks = command == "map" || command == "crawl"
+    if !offline && !serves && !walks && command != "fetch" { fail UsageError { message: "unknown command: $command" } }
     let o = Options {}
+    if command == "map" { o.limit = 5_000 }
+    if command == "crawl" { o.dump = .Markdown }
     let explicit_agent = false
     let explicit_format = false
     let browser_option = ""
@@ -137,6 +170,12 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             }
             o.url = name
             continue
+        }
+        if is_for_walks(name) {
+            if name == "--depth" && command != "crawl" { fail UsageError { message: "--depth is only for crawl" } }
+            if !walks { fail UsageError { message: "$name is only for map and crawl" } }
+        } else if walks && is_for_one_page(name) || command == "map" && name == "--main-content" {
+            fail UsageError { message: "$name is not for $command" }
         }
         if offline && is_for_requests(name) { fail UsageError { message: "$name is only for fetch" } }
         if serves && !is_for_server(name) && (is_for_output(name) || is_for_requests(name)) { fail UsageError { message: "$name is not for mcp" } }
@@ -166,7 +205,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
             "--no-cookies" => { o.no_cookies = true; continue }
             "--allow-private-network" => { o.allow_private = true; continue }
             "--verbose" | "-v" => { o.verbose = true; continue }
-            _ => if !is_for_output(name) && !is_for_requests(name) { fail UsageError { message: "unknown option: ${before_sign(name)}" } }
+            _ => if !is_for_output(name) && !is_for_requests(name) && !is_for_walks(name) { fail UsageError { message: "unknown option: ${before_sign(name)}" } }
         }
         if at == args.len() { fail UsageError { message: "$name needs a value" } }
         let value: str = args[at].clone()
@@ -200,6 +239,18 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
                 let cookie_value: str = text[sign + 1..].trim().clone()
                 o.cookies.push((cookie_name, cookie_value))
             }
+            "--limit" => {
+                o.limit = number(value) ?? 0
+                if o.limit == 0 || o.limit > MAX_LIMIT { fail UsageError { message: "--limit takes 1 to $MAX_LIMIT addresses" } }
+            }
+            "--depth" => {
+                o.depth = number(value) ?? std.u64.MAX
+                if o.depth > MAX_LIMIT { fail UsageError { message: "--depth takes 0 to $MAX_LIMIT links" } }
+            }
+            "--delay" => {
+                o.delay_ms = net.milliseconds(value) ?? std.u64.MAX
+                if o.delay_ms > MAX_DELAY_MS { fail UsageError { message: "--delay takes 0 to 3600 seconds" } }
+            }
             "--timeout" => {
                 let seconds: Option<u64> = try std.num.parse_u64(value)
                 match seconds {
@@ -228,6 +279,7 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
         if !(o.dump is .Markdown) { fail UsageError { message: "--accept-markdown needs Markdown output" } }
         if o.select is .Some(_) || o.require is .Some(_) { fail UsageError { message: "--accept-markdown cannot be used with --select or --require, which need HTML" } }
     }
+    if command == "crawl" && o.output is .None { fail UsageError { message: "crawl needs a folder with --output" } }
     let structured = reads_page(o.dump)
     if o.profile is .Some(_) {
         if browser_option == "--no-browser" { fail UsageError { message: "--profile opens Chrome and cannot be used with --no-browser" } }
@@ -242,7 +294,8 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     if !(o.chrome is .Off) && (custom_headers || o.proxy is .Some(_) || o.obey_robots || o.allow_private || o.no_cookies || o.same_origin_redirects) {
         fail UsageError { message: "$browser_option cannot use custom headers or cookies, a proxy, --obey-robots, --allow-private-network, --no-cookies or --same-origin-redirects" }
     }
-    if structured { o.browser_headers = true }
+    // Who runs a site may want to know who walks through it.
+    if structured && !walks { o.browser_headers = true }
     if o.browser_headers && !explicit_agent { o.user_agent = net.StealthPlatform.host().user_agent() }
     // --header wins, including for the agent whose robots.txt rules apply.
     for (name, value) in o.headers {
@@ -252,14 +305,28 @@ pub fn parse_command(args: Vec<str>) -> Command fails { UsageError } {
     }
     if serves { return .Mcp(o) }
     o.url = with_scheme(o.url)
+    if walks { return if command == "map" { .Map(o) } else { .Crawl(o) } }
     .Fetch(o)
 }
+
+priv fn number(text: str) -> Option<u64> { try std.num.parse_u64(text) }
 
 /// For a message about something unexpected. After the sign may be the value of a cookie.
 priv fn before_sign(text: str) -> str { text[..text.find_byte_in(0, text.len(), '=')].clone() }
 
 priv fn is_for_output(name: str) -> bool {
     match name { "--select" | "--require" | "--main-content" | "--dump" | "--json" | "--markdown" | "--accessibility" | "--output" | "-o" => true, _ => false }
+}
+
+priv fn is_for_walks(name: str) -> bool { name == "--limit" || name == "--depth" || name == "--delay" }
+
+/// What map and crawl cannot do for many pages, or do in one way only.
+priv fn is_for_one_page(name: str) -> bool {
+    match name {
+        "--output" | "-o" | "--main-content" => false
+        "--browser" | "--show-browser" | "--no-browser" | "--profile" | "--accept-markdown" => true
+        _ => is_for_output(name)
+    }
 }
 
 /// A header may be a secret for one site, and a client of mcp can open any, so `--header` is not here. That

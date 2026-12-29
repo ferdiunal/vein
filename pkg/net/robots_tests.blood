@@ -319,3 +319,93 @@ test "a carriage return ends a line and robots.txt is always allowed" {
         assert !cache.is_allowed("b.test", "/robots.txt2")
     }
 }
+
+priv fn sitemaps_in(body: str) -> Vec<str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = RobotsCache.new()?
+    store_rules(mut cache, "a.test", body)
+    cache.sitemaps("a.test")
+}
+
+test "sitemaps count in every group and outside of all" {
+    provide { std.sys.Random.Fixed } {
+        let body: str = "Sitemap: https://a.test/1.xml\nUser-agent: Other\nDisallow: /\nSITEMAP :  https://b.test/2.xml.gz  # weekly\r\nsitemap:\nSitemaps: https://a.test/no.xml\nUser-agent: *\nSitemap: /3.xml"
+        assert sitemaps_in(body)? == ["https://a.test/1.xml", "https://b.test/2.xml.gz", "/3.xml"]
+        assert sitemaps_in("")? == []
+        assert RobotsCache.new()?.sitemaps("unknown.test") == []
+    }
+}
+
+test "a sitemap does not end a list of agents" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "a.test", "User-agent: Vein\nSitemap: /1.xml\nUser-agent: Other\nDisallow: /a\n")
+        assert !cache.is_allowed("a.test", "/a")
+    }
+}
+
+test "sitemaps past the size limit do not count" {
+    provide { std.sys.Random.Fixed } {
+        assert sitemaps_in("Sitemap: /1.xml\n${std.text.repeat("#", 500 * 1024)}\nSitemap: /2.xml\n")? == ["/1.xml"]
+    }
+}
+
+/// The pause that `body` asks Vein for, in milliseconds.
+priv fn delay_in(body: str) -> Option<u64> needs { std.sys.Random } fails { std.sys.IoError } {
+    let cache = RobotsCache.new()?
+    store_rules(mut cache, "a.test", body)
+    cache.crawl_delay_ms("a.test")
+}
+
+test "a crawl delay is a number of seconds" {
+    provide { std.sys.Random.Fixed } {
+        let numbers: Vec<(str, Option<u64>)> = [
+            ("10", .Some(10_000)), ("0.5", .Some(500)), ("1.2345", .Some(1_234)), (" 2 # slow", .Some(2_000)), ("0", .Some(0)), (".5", .Some(500))
+            ("3.", .Some(3_000)), ("99999999999999999999999999", .Some(1_000_000_000))
+            ("", .None), (".", .None), ("-1", .None), ("1e3", .None), ("nan", .None), ("5s", .None), ("1.5.2", .None), ("0x10", .None)
+        ]
+        for (text, wanted) in numbers { std.test.assert_msg(delay_in("User-agent: *\nCrawl-delay: $text\n")? == wanted, text) }
+        assert RobotsCache.new()?.crawl_delay_ms("unknown.test") is .None
+    }
+}
+
+test "a crawl delay belongs to its group" {
+    provide { std.sys.Random.Fixed } {
+        assert delay_in("User-agent: *\nCrawl-delay: 9\n\nUser-agent: Vein\nDisallow: /a\nCrawl-delay: 2\n")? == .Some(2_000)
+        assert delay_in("User-agent: *\nCrawl-delay: 9\n\nUser-agent: Vein\nDisallow: /a\n")? is .None
+        assert delay_in("User-agent: Other\nCrawl-delay: 9\n")? is .None
+        assert delay_in("Crawl-delay: 9\nUser-agent: *\nDisallow: /a\n")? is .None
+        // The longest one is the safe answer to two.
+        assert delay_in("User-agent: *\nCrawl-delay: 3\nCrawl-delay: 1\n")? == .Some(3_000)
+    }
+}
+
+test "a crawl delay does not end a list of agents" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        // RFC 9309 2.2.4: other records must not change how the known ones are read.
+        store_rules(mut cache, "a.test", "User-agent: Vein\nCrawl-delay: 1\nUser-agent: Other\nDisallow: /a\n")
+        assert !cache.is_allowed("a.test", "/a")
+        assert cache.crawl_delay_ms("a.test") == .Some(1_000)
+    }
+}
+
+test "a byte order mark is not part of the first line" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        store_rules(mut cache, "a.test", "\u{feff}User-agent: *\nDisallow: /a\n")
+        assert !cache.is_allowed("a.test", "/a")
+        assert sitemaps_in("\u{feff}Sitemap: /1.xml\n")? == ["/1.xml"]
+    }
+}
+
+test "rules of many sites have a limit together" {
+    provide { std.sys.Random.Fixed } {
+        let cache = RobotsCache.new()?
+        let large: str = "User-agent: *\nDisallow: /a\n${std.text.repeat("#", 500_000)}"
+        for i in 0u64..200 { store_rules(mut cache, "h$i.test", large) }
+        // The oldest are gone, the newest are there, and one that is stored twice counts once.
+        assert !cache.contains("h0.test") && cache.contains("h199.test") && cache.contains("h150.test")
+        for i in 0u64..200 { store_rules(mut cache, "h199.test", large) }
+        assert cache.contains("h150.test") && !cache.is_allowed("h199.test", "/a")
+    }
+}

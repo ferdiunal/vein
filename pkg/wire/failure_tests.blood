@@ -200,6 +200,8 @@ test "no value of Retry-After traps" {
             h.append("Retry-After", value)?
             let wait = retry_after(h)
             if value.contains(" 1700 0") && value.contains("01 Jan") { assert wait == .Some(0) }
+            // A number that fits nowhere still is a very long pause, and not none.
+            if value.starts_with("184467") || value.starts_with("9999999") { assert wait == .Some(1_000_000_000_000_000) }
         }
     }
 }

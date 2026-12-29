@@ -104,8 +104,9 @@ priv fn keep_cookie(mut trail: Trail, set_cookie: str, url: std.url.Url) needs {
     for i in 0..trail.brought.len() {
         let b = trail.brought[i].clone()
         if b.name != change.name { continue }
-        trail.brought[i].owners.push(change.domain.clone())
-        if change.host_only { continue }
+        // A server can set the same cookie again and again.
+        if !b.owners.contains(change.domain) { trail.brought[i].owners.push(change.domain.clone()) }
+        if change.host_only || b.settled.contains(change.domain) { continue }
         trail.brought[i].settled.push(change.domain.clone())
         for host in b.hosts {
             if host != change.domain && is_within(host, change.domain) && !b.owners.contains(host) {

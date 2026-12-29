@@ -1,0 +1,458 @@
+/// `vein map` and `vein crawl`: many pages of one site, one after another.
+namespace vein
+
+/// How many sitemaps are opened. A site can name more, and an index can lead to indexes without an end.
+priv const MAX_SITEMAPS: u64 = 100
+/// The most that sitemaps.org allows in one file.
+priv const MAX_ENTRIES: u64 = 50_000
+/// Where a file of `crawl` ends. A page can make its Markdown much longer than itself.
+priv const MAX_FILE: u64 = 8_388_608
+
+/// The server wants a pause. It gets no other request for that address, or none at all if the pause is long.
+priv struct TooBusy {
+    message: str
+    is_long: bool
+}
+
+/// Writes the pages of a site into a folder.
+priv fn crawl(asked: Options) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    walk_with(asked, false)
+}
+
+/// Prints the addresses of the pages of a site.
+priv fn map(asked: Options) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    walk_with(asked, true)
+}
+
+priv fn walk_with(asked: Options, only_lists: bool) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let o = Options { max_body: MAX_PAGE, ..asked.clone() }
+    // Which addresses are allowed depends on where the first page turns out to be.
+    let may_be_private = o.allow_private || ssrf.env_allows_private_network()
+    o.allow_private = false
+    try {
+        let start = address_of(o)?
+        if start.scheme != "http" && start.scheme != "https" { fail VisitError { message: "only http and https can be opened, not ${start.scheme}" } }
+        // They would end up in lists and files, and not all pages would get them.
+        if !start.userinfo.is_empty() { fail VisitError { message: "the URL of a site must not have credentials. --header \"Authorization: ...\" sends them to its first host" } }
+        let trail = begin(o)?
+        let v = Visit { options: o.clone(), robots: net.RobotsCache.new()?, walks: true, may_be_private, pace: Pace { gap_ns: o.delay_ms * 1_000_000 } }
+        if only_lists { return list_pages(mut v, mut trail, start)? }
+        std.sys.Fs.make_dir_all(o.output ?? ".")?
+        save_pages(mut v, mut trail, start)?
+    } catch {
+        VisitError { message } => report(message)
+        std.sys.IoError { .. } => report("cannot read or write a file")
+        std.os.Errno { .. } => report("the system gives no random numbers")
+    }
+}
+
+/// Asks for a page or a sitemap, and again after a pause if the answer may be better then.
+priv fn open_patiently(client: wire.Client, mut v: Visit, mut trail: Trail, url: std.url.Url, wanted: Wanted, is_trusted: bool) -> Page
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio }
+    fails { VisitError, TooBusy } {
+    v.patience_ns = PATIENCE_NS
+    let tries: u64 = 1
+    loop {
+        start_visit(mut v, mut trail)
+        match try follow(client, mut v, mut trail, url, MAX_REDIRECTS, wanted, is_trusted) {
+            .Err(e) => {
+                // Two are enough for a host that may be gone.
+                if !v.is_brief || tries == 2 { fail e.clone() }
+                v.pace.hold(BRIEF_NS)
+            }
+            .Ok(page) => {
+                let .Some(ns) = pause_before_retry(page) else { return page.clone() }
+                let is_asked = page.status == 429 || page.retry_after_ns is .Some(_)
+                if is_asked && ns > MAX_PAUSE_NS { fail TooBusy { message: "${page.url.host} asks for a pause of ${ns / 1_000_000_000} seconds", is_long: true } }
+                if tries == MAX_TRIES || ns > v.patience_ns {
+                    if is_asked { fail TooBusy { message: "${url.host} asks for a pause again and again", is_long: false } }
+                    return page.clone()
+                }
+                v.patience_ns -= ns
+                v.pace.hold(ns)
+            }
+        }
+        tries += 1
+    }
+}
+
+/// What came of asking for one address.
+priv struct Outcome {
+    page: Option<Page> = .None
+    /// Why there is nothing to read.
+    problem: str = ""
+}
+
+/// Asks for an address, and notes how its host answers.
+priv fn ask(client: wire.Client, mut v: Visit, mut trail: Trail, mut hosts: Hosts, url: std.url.Url, wanted: Wanted, is_trusted: bool) -> Outcome
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio } {
+    let is_busy = false
+    let is_long = false
+    let outcome: Outcome = try {
+        let page = open_patiently(client, mut v, mut trail, url, wanted, is_trusted)?
+        let problem = if page.status >= 300 { "the server answered ${page.status}" } else if page.broken is .Some(why) { "it is not complete: $why" } else { "" }
+        Outcome { page: .Some(page), problem }
+    } catch {
+        VisitError { message } => Outcome { problem: message }
+        TooBusy { message, is_long: long } => { is_busy = true; is_long = long; Outcome { problem: message } }
+    }
+    // A redirect may have led to another host, and then that one did not answer.
+    let n = trail.requests.len()
+    if n == 0 { return outcome }
+    let last = trail.requests[n - 1].clone()
+    let .Ok(asked) = try std.url.parse(last.url) else { return outcome }
+    let is_broken = outcome.page is .Some(p) && p.broken is .Some(_) && !p.is_too_long
+    if is_long {
+        hosts.leave_out(asked)
+        outcome.problem.push(", so the rest of it is left out")
+    } else if hosts.note(asked, !(is_busy || is_broken || last.status is .None)) {
+        say("no whole answer from $MAX_STRIKES addresses of ${asked.host} in a row, so the rest of it is left out")
+    }
+    outcome
+}
+
+// ---- crawl ----
+
+/// Nearest pages first. Every round opens a page or takes one from the queue for good, and there are at most
+/// `limit` of the first kind. So it ends, whatever the site does.
+priv fn save_pages(mut v: Visit, mut trail: Trail, start: std.url.Url) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs }
+    fails { VisitError, std.sys.IoError, std.os.Errno } {
+    let o = v.options.clone()
+    let folder = o.output ?? "."
+    let client = open_client(o)?
+    defer wire.Client.close(move client)
+    let hosts = Hosts.new()?
+    let queue = Queue.with_forms()?
+    let _ = queue.add(start, 0)
+    let forbidden: u64 = 0
+    let unread: u64 = 0
+    let opened: u64 = 0
+    let saved: u64 = 0
+    let has_room = true
+    let is_deeper = false
+    while opened < o.limit && !hosts.are_hopeless() && v.rules_ns < MAX_RULES_NS {
+        let .Some(at) = queue.next() else { break }
+        if hosts.is_out(at.url) { continue }
+        let is_first = !v.is_settled
+        let found = ask(client, mut v, mut trail, mut hosts, at.url, .Page, origin(at.url) == origin(start))
+        let name = at.url.text
+        // What robots.txt forbids costs no request, once its rules are known. There can be a lot of it.
+        let is_free = v.is_forbidden && trail.requests.is_empty()
+        if v.is_unread { unread += 1 } else if v.is_forbidden { forbidden += 1 }
+        if !is_free { opened += 1 }
+        let .Some(page) = found.page else {
+            if !is_free || o.verbose { say("$name: ${found.problem}") }
+            continue
+        }
+        v.is_settled = true
+        if found.problem != "" {
+            let hint = if is_first && page.status == 403 && !o.browser_headers { ". Some sites only answer with --browser-headers" } else { "" }
+            say("$name: ${found.problem}$hint")
+            continue
+        }
+        // Once there is an answer, no other form of the address is needed.
+        let is_new = queue.finish(page.url)
+        let _ = queue.finish(at.url)
+        if !is_page_type(page.content_type) { say("$name: not a page but ${page.content_type ?? ""}"); continue }
+        if page.url.text.len() > MAX_ADDRESS { say("$name: it leads to an address of more than $MAX_ADDRESS characters"); continue }
+        if !is_new { say("$name: it leads to ${bare_address(page.url).text}, which was opened before"); continue }
+        let sheet = read_sheet(page, v, at.depth, mut queue)?
+        has_room = has_room && sheet.has_room
+        is_deeper = is_deeper || sheet.is_deeper
+        if sheet.problem != "" { say("$name: ${sheet.problem}") }
+        if sheet.text == "" { continue }
+        let whole = "${sheet.title}\n${sheet.text}"
+        if queue.has_copy(page.url, sheet.named, whole) {
+            say("$name: a copy of a page that is saved, with the same title, text and canonical address")
+            continue
+        }
+        let address = bare_address(page.url).text
+        let file = file_name(page.url)
+        std.sys.Fs.write_atomic(std.path.join(folder, file), std.bytes.of_str("${front_matter(address, sheet.title)}${sheet.text}"))?
+        std.sys.Stdio.write_out("$file $address\n")?
+        queue.keep(page.url, sheet.named, whole)
+        saved += 1
+    }
+    say_why_it_ends(v, hosts)
+    if opened == o.limit && queue.next() is .Some(_) { say("there are more pages than --limit ${o.limit}") }
+    if is_deeper { say("there are more pages than --depth ${o.depth} reaches") }
+    if forbidden > 0 { say("robots.txt forbids ${counted(forbidden, "address", "addresses")}. --verbose names them") }
+    if unread > 1 { say("left out $unread addresses on hosts whose robots.txt cannot be read. --verbose names them") }
+    say_what_is_missing(queue, has_room)
+    say("saved ${counted(saved, "page", "pages")} in $folder")
+    let is_cut = hosts.are_hopeless() || v.rules_ns >= MAX_RULES_NS || v.site is .Some(site) && hosts.is_out(site.home)
+    if saved > 0 && !is_cut { 0 } else { 1 }
+}
+
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Rules and addresses both come from the site, and comparing all of them could take half an hour. A site that means
+/// well needs a few seconds.
+priv const MAX_RULES_NS: u64 = 60_000_000_000
+
+priv fn say_why_it_ends(v: Visit, hosts: Hosts) needs { std.sys.Stdio } {
+    if hosts.are_hopeless() { say("no whole answer from $MAX_STRIKES_IN_ALL addresses in a row, so this ends here") }
+    if v.rules_ns >= MAX_RULES_NS { say("the rules of robots.txt took more than ${MAX_RULES_NS / 1_000_000_000} seconds, so this ends here") }
+}
+
+priv fn say_what_is_missing(queue: Queue, has_room: bool) needs { std.sys.Stdio } {
+    if queue.too_long > 0 { say("left out ${counted(queue.too_long, "address", "addresses")} of more than $MAX_ADDRESS characters") }
+    if !has_room { say("the site has more addresses than fit in memory, so some were left out") }
+}
+
+/// What `crawl` takes from a page.
+priv struct Sheet {
+    title: str = ""
+    /// Markdown, or nothing if the page is not to be saved.
+    text: str = ""
+    problem: str = ""
+    /// The address that the page says is its own, if that is another one.
+    named: Option<std.url.Url> = .None
+    has_room: bool = true
+    /// It has links that are one too deep.
+    is_deeper: bool = false
+}
+
+/// Reads a page and puts its links into the queue.
+priv fn read_sheet(page: Page, v: Visit, depth: u64, mut queue: Queue) -> Sheet needs { std.sys.Random } fails { std.os.Errno } {
+    if !is_html(page.content_type) {
+        let text = plain(encoding.decode_non_html(page.body, page.content_type))
+        if text.trim().is_empty() { return Sheet { problem: "it is empty" } }
+        if !text.ends_with("\n") { text.push("\n") }
+        return Sheet { text }
+    }
+    let (t, _) = html.parse_html_up_to(encoding.decode_response(page.body, page.content_type), std.crypto.SipKey.random()?, MAX_WEIGHT)
+    if is_verification(t) { return Sheet { problem: "the response is a verification page" } }
+    let sheet = Sheet { title: title_of(t) }
+    if t.is_document_incomplete() { sheet.problem = TOO_HEAVY }
+    let base = document_base(t, page.url)
+    if depth < v.options.depth { sheet.has_room = add_links(t, base, v.site, depth + 1, std.u64.MAX, mut queue) } else {
+        each_link(t, base, v.site, { to => sheet.is_deeper = queue.is_new(to); !sheet.is_deeper })
+    }
+    sheet.named = named_address(t, base, page.url, v.site)
+    mark_unshown(mut t)
+    if v.options.main_content { set_hidden(mut t, furniture(t), true) }
+    sheet.text = markdown(t, t.document(), base, MAX_FILE)
+    if sheet.text.trim().is_empty() {
+        sheet.text = ""
+        sheet.problem = match refresh_target(t, base) { .Some(to) => "it has no text and leads to ${first_chars(to.text, 200)}", .None => "it has no text without its scripts" }
+        return sheet
+    }
+    if sheet.text.len() >= MAX_FILE { sheet.problem = "it is very long, so only the first part was saved" }
+    if !sheet.text.ends_with("\n") { sheet.text.push("\n") }
+    sheet
+}
+
+priv const TOO_HEAVY: str = "it has too many elements, so only the first part was read"
+
+/// Visits the links of a page that stay within `site`, until `visit` says that it has enough. A page that sends its
+/// readers on by itself has one more. A page can have very many links, so they are not collected.
+priv fn each_link(t: dom.DomTree, base: std.url.Url, site: Option<Site>, visit: std.url.Url -> bool) {
+    let .Some(within) = site else { return }
+    if refresh_target(t, base) is .Some(to) {
+        if within.holds(to) && !visit(to) { return }
+    }
+    let .Ok(found) = try selectors.query_selector_all(t, LINK) else { return }
+    for id in found {
+        let .Ok(to) = try base.resolve(href_of(t, id)) else { continue }
+        if within.holds(to) && !visit(to) { return }
+    }
+}
+
+/// Puts the links of a page into the queue until it has `limit`. False says that there was no room for all.
+priv fn add_links(t: dom.DomTree, base: std.url.Url, site: Option<Site>, depth: u64, limit: u64, mut queue: Queue) -> bool {
+    let has_room = true
+    each_link(t, base, site, { to =>
+        if queue.len() < limit { has_room = queue.add(to, depth) }
+        has_room && queue.len() < limit
+    })
+    has_room
+}
+
+/// Where `<meta http-equiv=refresh content="0; url=/en/">` leads, as browsers read it.
+priv fn refresh_target(t: dom.DomTree, base: std.url.Url) -> Option<std.url.Url> {
+    let .Ok(.Some(id)) = try selectors.query_selector(t, "meta[http-equiv=refresh i][content]") else { return .None }
+    let .Some(node) = t.node(id) else { return .None }
+    let .Some(given) = node.get_attribute("content") else { return .None }
+    let text: str = given.to_owned()
+    let end = text.find_byte_from(0, { b => b == ';' || b == ',' }) ?? text.len()
+    if end == text.len() { return .None }
+    let target = text[end + 1..].trim()
+    if std.text.ascii_lower_str(first_chars(target, 3)) == "url" {
+        let after = target[3..].trim()
+        if after.starts_with("=") { target = after[1..].trim() }
+    }
+    if target.starts_with("\"") || target.starts_with("'") {
+        let end_quote = target.find_byte_in(1, target.len(), target.byte(0))
+        target = target[1..end_quote].clone()
+    }
+    let .Ok(to) = try base.resolve(target) else { return .None }
+    .Some(to.clone())
+}
+
+/// The address in `<link rel=canonical>` (RFC 6596), if it is another one of the site.
+priv fn named_address(t: dom.DomTree, base: std.url.Url, address: std.url.Url, site: Option<Site>) -> Option<std.url.Url> {
+    let .Some(within) = site else { return .None }
+    let .Ok(.Some(id)) = try selectors.query_selector(t, "link[rel~=canonical i][href]") else { return .None }
+    let .Ok(own) = try base.resolve(href_of(t, id)) else { return .None }
+    if own.text.len() > MAX_ADDRESS || !within.holds(own) || page_key(own) == page_key(address) { return .None }
+    .Some(own.clone())
+}
+
+// ---- map ----
+
+/// The first page and its links, then what the sitemaps have.
+priv fn list_pages(mut v: Visit, mut trail: Trail, start: std.url.Url) -> u8
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Fs }
+    fails { VisitError, std.sys.IoError, std.os.Errno } {
+    let o = v.options.clone()
+    let client = open_client(o)?
+    defer wire.Client.close(move client)
+    let hosts = Hosts.new()?
+    let pages = Queue.new()?
+    let found = ask(client, mut v, mut trail, mut hosts, start, .Page, true)
+    let .Some(page) = found.page else { fail VisitError { message: found.problem } }
+    v.is_settled = true
+    let has_room = true
+    if found.problem != "" { say("${bare_address(page.url).text}: ${found.problem}") } else {
+        has_room = pages.add(page.url, 0)
+        if is_html(page.content_type) {
+            let (t, _) = html.parse_html_up_to(encoding.decode_response(page.body, page.content_type), std.crypto.SipKey.random()?, MAX_WEIGHT)
+            if t.is_document_incomplete() { say("${bare_address(page.url).text}: $TOO_HEAVY") }
+            has_room = add_links(t, document_base(t, page.url), v.site, 1, o.limit, mut pages)
+        }
+    }
+    if pages.len() < o.limit { has_room = read_sitemaps(client, mut v, mut trail, mut hosts, page.url, origin(page.url) == origin(start), mut pages)? && has_room }
+    if pages.len() >= o.limit { say("the list ends at --limit ${o.limit}, so there may be more") }
+    say_what_is_missing(pages, has_room)
+    let list: str = ""
+    let forbidden: u64 = 0
+    while v.rules_ns < MAX_RULES_NS {
+        let .Some(at) = pages.next() else { break }
+        // Only the rules that were read anyway: a list is no reason to ask every host.
+        if o.obey_robots && !robots_allow(mut v, at.url) { forbidden += 1; continue }
+        list.push("${at.url.text}\n")
+    }
+    say_why_it_ends(v, hosts)
+    if forbidden > 0 { say("robots.txt forbids ${counted(forbidden, "address", "addresses")} that would be in the list") }
+    match o.output { .Some(file) => std.sys.Fs.write_atomic(file, std.bytes.of_str(list))?, .None => std.sys.Stdio.write_out(list)? }
+    if list.is_empty() || hosts.is_out(page.url) || hosts.are_hopeless() || v.rules_ns >= MAX_RULES_NS { 1 } else { 0 }
+}
+
+/// Adds the pages in the sitemaps of a site. False says that there was no room for all.
+priv fn read_sitemaps(client: wire.Client, mut v: Visit, mut trail: Trail, mut hosts: Hosts, home: std.url.Url, is_trusted: bool, mut pages: Queue) -> bool
+    needs { wire.Services, wire.Resolver, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random }
+    fails { VisitError, std.sys.IoError } {
+    start_visit(mut v, mut trail)
+    v.patience_ns = PATIENCE_NS
+    let trouble = read_robots(client, mut v, mut trail, home, is_trusted)?
+    let source = "${origin_text(home)}/robots.txt"
+    if trouble.problem != "" { say("$source: ${trouble.problem}, so sitemaps that it names may be missing") }
+    if trouble.pause_ns > MAX_PAUSE_NS {
+        say("${home.host} asks for a pause of ${trouble.pause_ns / 1_000_000_000} seconds, so the rest of it is left out")
+        hosts.leave_out(home)
+        return true
+    }
+    let todo = Queue.with_forms()?
+    // The rules are kept apart when only a half of the file came.
+    for key in ["", "unread:"] { add_sitemaps(v, source, home, v.robots.sitemaps("$key${origin(home)}"), mut todo) }
+    let named = todo.len()
+    // Most sites have it here, but this one did not say so.
+    let .Ok(usual) = try home.resolve("/sitemap.xml") else { return true }
+    let _ = todo.add(usual, 0)
+    let is_guess = todo.len() > named
+    let has_any = false
+    let has_room = true
+    let opened: u64 = 0
+    while pages.len() < v.options.limit && !hosts.are_hopeless() && v.rules_ns < MAX_RULES_NS {
+        let .Some(at) = todo.next() else { break }
+        if hosts.is_out(at.url) { continue }
+        if opened == MAX_SITEMAPS { say("there are more than $MAX_SITEMAPS sitemaps, so the rest is left out"); break }
+        opened += 1
+        let found = ask(client, mut v, mut trail, mut hosts, at.url, .Sitemap, is_trusted && origin(at.url) == origin(home))
+        let is_missing = found.page is .Some(p) && (p.status == 404 || p.status == 410)
+        let is_usual = is_guess && page_key(at.url) == page_key(usual)
+        if found.problem != "" && !(is_usual && is_missing) { say("${at.url.text}: ${found.problem}") }
+        let .Some(file) = found.page else { continue }
+        if file.status >= 300 { continue }
+        let _ = todo.finish(at.url)
+        let _ = todo.finish(file.url)
+        // Sitemaps are UTF-8. What came before a cut or a mistake still counts.
+        let (body, is_whole) = unzipped(file.body)
+        if !is_whole { say("${at.url.text}: it is damaged or has more than ${MAX_SITEMAP / 1_048_576} MiB, so only the first part counts") }
+        let sitemap = net.read_sitemap(std.text.from_utf8_lossy(body), MAX_ENTRIES + 1)
+        if sitemap.addresses.len() > MAX_ENTRIES {
+            let _ = sitemap.addresses.try_pop()
+            say("${at.url.text}: it has more than $MAX_ENTRIES entries, so only the first ones count")
+        }
+        if sitemap.is_index || !sitemap.addresses.is_empty() { has_any = true } else if !is_usual { say("${at.url.text}: it has no entries") }
+        if sitemap.is_index { add_sitemaps(v, at.url.text, file.url, sitemap.addresses, mut todo); continue }
+        let .Some(site) = v.site else { break }
+        let strangers: u64 = 0
+        let first = ""
+        for text in sitemap.addresses {
+            if pages.len() >= v.options.limit { break }
+            let resolved = try file.url.resolve(text)
+            let is_ours = resolved is .Ok(to) && site.holds(to)
+            if !is_ours {
+                if strangers == 0 { first = first_chars(text, 200) }
+                strangers += 1
+                continue
+            }
+            if resolved is .Ok(to) { has_room = pages.add(to, 1) }
+            if !has_room { break }
+        }
+        if strangers > 0 { say("${at.url.text}: left out ${counted(strangers, "entry that is", "entries that are")} not on this site, such as $first") }
+        if !has_room { break }
+    }
+    say_what_is_missing(todo, true)
+    let ended = hosts.are_hopeless() || hosts.is_out(home)
+    if !has_any && !ended && pages.len() < v.options.limit { say("no sitemap was found, so there are only the links of the first page") }
+    has_room
+}
+
+/// The address of a site without a path, as a user would write it.
+priv fn origin_text(url: std.url.Url) -> str { "${url.scheme}://${url.host}${match url.port { .Some(p) => ":$p", .None => "" }}" }
+
+/// Puts the sitemaps that `source` names into a queue. Only what may be asked for gets a place, since the rest would
+/// keep others with the same address out. A site can name very many, so the rest gets one line together.
+priv fn add_sitemaps(v: Visit, source: str, base: std.url.Url, addresses: Vec<str>, mut todo: Queue) needs { std.sys.Stdio } {
+    let broken: u64 = 0
+    let first_broken = ""
+    let refused: u64 = 0
+    let first_refused = ""
+    let has_room = true
+    for text in addresses {
+        let .Ok(to) = try base.resolve(text) else {
+            if broken == 0 { first_broken = first_chars(text, 200) }
+            broken += 1
+            continue
+        }
+        if trusts_sitemap(v, to) { has_room = todo.add(to, 0) && has_room; continue }
+        if refused == 0 { first_refused = first_chars(to.text, 200) }
+        refused += 1
+    }
+    if broken > 0 { say("$source: left out ${counted(broken, "sitemap", "sitemaps")} without a whole address, such as $first_broken") }
+    if refused > 0 { say("$first_refused: a sitemap on another site needs https${if refused > 1 { ". So do ${refused - 1} more" } else { "" }}") }
+    if !has_room { say("$source: it names more sitemaps than fit in memory, so some were left out") }
+}
+
+/// The content of a gzip file, up to the size that a sitemap may have, and whether that is all. Any other file stays
+/// as it is.
+priv fn unzipped(body: Vec<u8>) -> (Vec<u8>, bool) {
+    if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b { return (body.clone(), true) }
+    let out: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_SITEMAP })
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 65_536, body.len())
+        if (try d.push_bounded(body[at..end], 0, mut out)) is .Err(_) { return (out, false) }
+        at = end
+    }
+    let is_whole = (try d.finish(mut out)) is .Ok(_)
+    (out, is_whole)
+}

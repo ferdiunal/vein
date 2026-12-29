@@ -241,3 +241,43 @@ test "asking a site for Markdown" {
     assert refusal(["fetch", "a", "--markdown", "--accept-markdown", "--browser"]).starts_with("--browser cannot use")
     assert refusal(["mcp", "--accept-markdown"]) == "--accept-markdown is not for mcp" && refusal(["parse", "a", "--accept-markdown"]) == "--accept-markdown is only for fetch"
 }
+
+test "crawl takes a folder and how far to go" {
+    let .Crawl(o) = parse_command(["crawl", "a.test", "--output", "pages"])? else { assert false; return }
+    assert o.url == "https://a.test" && o.output == .Some("pages") && o.dump is .Markdown
+    assert o.limit == 100 && o.depth == 3 && o.delay_ms == 1_000 && !o.obey_robots && !o.main_content
+    // A crawler says who it is, unlike fetch with Markdown output.
+    assert o.user_agent == AGENT && !o.browser_headers
+    let .Crawl(p) = parse_command(["crawl", "a.test", "-o", "p", "--limit", "5", "--depth", "0", "--delay", "0.25", "--main-content", "--obey-robots", "--browser-headers", "--cookie", "a=b"])? else { assert false; return }
+    assert p.limit == 5 && p.depth == 0 && p.delay_ms == 250 && p.main_content && p.obey_robots && p.browser_headers
+    assert p.user_agent == net.StealthPlatform.host().user_agent() && p.cookies.len() == 1
+    assert refusal(["crawl", "a.test"]) == "crawl needs a folder with --output"
+    assert refusal(["crawl", "--output", "p"]) == "crawl needs a URL"
+}
+
+test "map lists more and follows nothing" {
+    let .Map(o) = parse_command(["map", "a.test"])? else { assert false; return }
+    assert o.url == "https://a.test" && o.output is .None && o.limit == 5_000 && o.delay_ms == 1_000
+    let .Map(p) = parse_command(["map", "http://a.test/", "--limit", "9", "--delay", "0", "-o", "list.txt"])? else { assert false; return }
+    assert p.limit == 9 && p.delay_ms == 0 && p.output == .Some("list.txt")
+    assert refusal(["map", "a.test", "--depth", "2"]) == "--depth is only for crawl"
+    assert refusal(["map", "a.test", "--main-content"]) == "--main-content is not for map"
+}
+
+test "a walk through a site takes no option for one page" {
+    for command in ["map", "crawl"] {
+        for flag in ["--json", "--markdown", "--dump", "--select", "--require", "--browser", "--show-browser", "--no-browser", "--profile", "--accept-markdown", "--accessibility"] {
+            assert refusal([command.clone(), "a.test", flag.clone(), "x"]) == "$flag is not for $command"
+        }
+    }
+    for flag in ["--limit", "--depth", "--delay"] {
+        for command in ["fetch", "parse", "mcp"] { assert refusal([command.clone(), flag.clone(), "1"]) == "$flag is only for ${if flag == "--depth" { "crawl" } else { "map and crawl" }}" }
+        assert refusal(["crawl", "a.test", "-o", "p", flag.clone()]) == "$flag needs a value"
+    }
+}
+
+test "numbers of a walk have bounds" {
+    for bad in ["0", "-1", "x", "", "1.5", "100001", "99999999999999999999999"] { assert refusal(["crawl", "a.test", "-o", "p", "--limit", bad.clone()]) == "--limit takes 1 to 100000 addresses" }
+    for bad in ["-1", "x", "", "1.5", "100001"] { assert refusal(["crawl", "a.test", "-o", "p", "--depth", bad.clone()]) == "--depth takes 0 to 100000 links" }
+    for bad in ["-1", "x", "", "1e3", "3601", "nan", "99999999999999999999999"] { assert refusal(["crawl", "a.test", "-o", "p", "--delay", bad.clone()]) == "--delay takes 0 to 3600 seconds" }
+}

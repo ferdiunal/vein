@@ -5,17 +5,26 @@ namespace net
 priv const MAX_ROBOTS_ENTRIES: u64 = 4096
 /// How much of a `robots.txt` counts. Google documents the same limit.
 priv const MAX_ROBOTS_BODY_BYTES: u64 = 500 * 1024
+/// How much the files of all origins may have together. Past this the ones stored first go too.
+priv const MAX_ROBOTS_BYTES: u64 = 67_108_864
 
 /// The rules of many origins. Like [[CookieJar]] it has no lock of its own: share it the same way.
 pub struct RobotsCache {
     priv rules: std.SecureMap<str, RobotsRules>
     /// The origins in `rules`, the one stored first in front.
     priv order: std.VecDeque<str> = std.VecDeque.new()
+    /// The size of the files that the rules came from.
+    priv bytes: u64 = 0
 }
 
 priv struct RobotsRules {
     disallowed: Vec<str> = []
     allowed: Vec<str> = []
+    /// The pause between two requests, in milliseconds.
+    delay_ms: Option<u64> = .None
+    sitemaps: Vec<str> = []
+    /// The size of the file.
+    bytes: u64 = 0
 }
 
 /// An empty cache. The random bytes key its hash table, since pages choose the origins.
@@ -25,11 +34,18 @@ pub fn RobotsCache.new() -> RobotsCache needs { std.sys.Random } fails { std.sys
 
 /// Stores the rules in `body` that apply to `our_agent`, a full `User-Agent` value.
 pub fn RobotsCache.parse_and_store(mut cache: RobotsCache, origin: str, body: str, our_agent: str) {
-    if !cache.rules.contains_str(origin) { cache.order.push_back(origin.clone()) }
-    cache.rules.insert(origin.clone(), parse_robots_txt(truncate_body(body), our_agent))
-    while cache.rules.len() > MAX_ROBOTS_ENTRIES {
+    match cache.rules.get_view_str(origin) {
+        .Some(before) => cache.bytes -= before.bytes
+        .None => cache.order.push_back(origin.clone())
+    }
+    let counted = truncate_body(if body.starts_with("\u{feff}") { body[3..] } else { body[..] })
+    let rules = parse_robots_txt(counted, our_agent)
+    rules.bytes = counted.len()
+    cache.bytes += rules.bytes
+    cache.rules.insert(origin.clone(), move rules)
+    while cache.rules.len() > MAX_ROBOTS_ENTRIES || cache.bytes > MAX_ROBOTS_BYTES {
         let .Some(oldest) = cache.order.pop_front() else { return }
-        let _ = cache.rules.remove(oldest)
+        if cache.rules.remove(oldest) is .Some(gone) { cache.bytes -= gone.bytes }
     }
 }
 
@@ -43,6 +59,19 @@ pub fn RobotsCache.is_allowed(cache: RobotsCache, origin: str, path: str) -> boo
     let octets = unescape(path)
     // The most specific rule wins, and `Allow` wins a tie (RFC 9309 2.2.2).
     longest_match(rules.disallowed, octets) <= longest_match(rules.allowed, octets)
+}
+
+/// The pause that `origin` asks for with `Crawl-delay`, in milliseconds. RFC 9309 does not define that line, but
+/// many sites have it. The site picks the number, so the caller needs an upper bound of its own.
+pub fn RobotsCache.crawl_delay_ms(cache: RobotsCache, origin: str) -> Option<u64> {
+    match cache.rules.get_view_str(origin) { .Some(rules) => rules.delay_ms, .None => .None }
+}
+
+/// The addresses after `Sitemap:` in the `robots.txt` of `origin`, as they are written. They belong to no group, so
+/// they count for everyone (sitemaps.org). Nothing says that they lead to the same site, or that they are addresses
+/// at all.
+pub fn RobotsCache.sitemaps(cache: RobotsCache, origin: str) -> Vec<str> {
+    match cache.rules.get_view_str(origin) { .Some(rules) => rules.sitemaps.clone(), .None => [] }
 }
 
 /// The length of the longest pattern that matches `path`, or zero. An escape such as `%2D` counts as the
@@ -103,6 +132,25 @@ priv fn truncate_body(body: str) -> view str {
     if end == 0 { body[..limit] } else { body[..end - 1] }
 }
 
+/// Reads seconds such as `10` or `0.5` as milliseconds. A million seconds stand for anything longer.
+pub fn milliseconds(text: [u8]) -> Option<u64> {
+    let ms: u64 = 0
+    let digits: u64 = 0
+    // What one digit after the point is worth. `.None` before the point.
+    let part: Option<u64> = .None
+    for b in text {
+        if b == '.' && part is .None { part = .Some(100); continue }
+        if !std.text.is_ascii_digit(b) { return .None }
+        digits += 1
+        let digit = (b - '0').to_u64()
+        match part {
+            .None => ms = std.num.min(ms * 10 + digit * 1_000, 1_000_000_000)
+            .Some(worth) => { ms += digit * worth; part = .Some(worth / 10) }
+        }
+    }
+    if digits == 0 { .None } else { .Some(std.num.min(ms, 1_000_000_000)) }
+}
+
 priv fn is_line_end(b: u8) -> bool { b == '\n' || b == '\r' }
 
 /// Collects the rules of the groups that name one of our products, or of the `*` groups when none does
@@ -114,6 +162,7 @@ priv fn parse_robots_txt(body: str, our_agent: str) -> RobotsRules {
     let products = product_names(our_agent)
     let ours = RobotsRules {}
     let star = RobotsRules {}
+    let sitemaps: Vec<str> = []
     let has_ours = false
     let in_agents = false
     let for_us = false
@@ -139,6 +188,17 @@ priv fn parse_robots_txt(body: str, our_agent: str) -> RobotsRules {
             for product in products { if name.eq_ignore_ascii_case(product) { for_us = true; has_ours = true } }
             continue
         }
+        // These two are no rules of RFC 9309, so they end no list of agents (2.2.4).
+        if key.eq_ignore_ascii_case("sitemap") {
+            if !value.is_empty() { sitemaps.push(value.to_owned()) }
+            continue
+        }
+        if key.eq_ignore_ascii_case("crawl-delay") {
+            let .Some(ms) = milliseconds(value) else { continue }
+            if for_us { ours.delay_ms = .Some(std.num.max(ours.delay_ms ?? 0, ms)) }
+            if for_star { star.delay_ms = .Some(std.num.max(star.delay_ms ?? 0, ms)) }
+            continue
+        }
         let allows = key.eq_ignore_ascii_case("allow")
         if !allows && !key.eq_ignore_ascii_case("disallow") { continue }
         in_agents = false
@@ -146,7 +206,9 @@ priv fn parse_robots_txt(body: str, our_agent: str) -> RobotsRules {
         if for_us { if allows { ours.allowed.push(value.to_owned()) } else { ours.disallowed.push(value.to_owned()) } }
         if for_star { if allows { star.allowed.push(value.to_owned()) } else { star.disallowed.push(value.to_owned()) } }
     }
-    if has_ours { ours } else { star }
+    let rules = if has_ours { ours } else { star }
+    rules.sitemaps = sitemaps
+    rules
 }
 
 /// The names of the products in a `User-Agent` value.

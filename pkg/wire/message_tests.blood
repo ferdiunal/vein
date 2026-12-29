@@ -310,3 +310,13 @@ test "no response traps, however its bytes are garbled" (seed: u64) {
         }
     }
 }
+
+test "a value can have bytes outside ASCII, but no control characters" {
+    let h = Headers.new()
+    h.insert_bytes("Cookie", std.bytes.of_str("a=\u{c7}orum"))?
+    assert h.values("cookie")[0] == std.bytes.of_str("a=\u{c7}orum")
+    h.insert_bytes("Cookie", b"b=\xff")?
+    assert h.len() == 1 && h.values("cookie")[0] == b"b=\xff"
+    for bad in ["a\nb", "a\rb", "a\0", "\u{1b}", "\u{7f}"] { assert (try h.insert_bytes("Cookie", std.bytes.of_str(bad))) is .Err(.Value) }
+    assert (try h.insert_bytes("a b", b"c")) is .Err(.Name)
+}

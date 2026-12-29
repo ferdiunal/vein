@@ -1,0 +1,104 @@
+/// Tests of sitemaps, and of what a hostile site can send as one.
+namespace net
+
+priv const NS: str = "xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
+
+priv fn addresses_in(text: str) -> Vec<str> { read_sitemap(text, 50_000).addresses }
+
+test "a sitemap lists pages" {
+    let s = read_sitemap("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset $NS>\n  <url>\n    <loc>https://a.test/</loc>\n    <lastmod>2026-01-01</lastmod>\n  </url>\n  <url><priority>0.5</priority><loc>\n https://a.test/b \n</loc></url>\n</urlset>", 10)
+    assert !s.is_index
+    assert s.addresses == ["https://a.test/", "https://a.test/b"]
+}
+
+test "a sitemap index lists sitemaps" {
+    let s = read_sitemap("<sitemapindex $NS><sitemap><loc>https://a.test/1.xml.gz</loc></sitemap><sitemap><loc>/2.xml</loc></sitemap></sitemapindex>", 10)
+    assert s.is_index
+    assert s.addresses == ["https://a.test/1.xml.gz", "/2.xml"]
+}
+
+test "an entry of the other kind does not count" {
+    assert addresses_in("<urlset><sitemap><loc>/a</loc></sitemap><url><loc>/b</loc></url></urlset>") == ["/b"]
+    assert addresses_in("<sitemapindex><url><loc>/a</loc></url><sitemap><loc>/b</loc></sitemap></sitemapindex>") == ["/b"]
+}
+
+test "the address of a picture is not a page" {
+    assert addresses_in("<urlset $NS xmlns:image=\"i\"><url><image:image><image:loc>/a.jpg</image:loc></image:image><loc>/a</loc></url></urlset>") == ["/a"]
+    // The extension can also be the default namespace of its element.
+    assert addresses_in("<urlset><url><loc>/a</loc><image xmlns=\"i\"><loc>/a.jpg</loc></image></url><url><loc>/b</loc></url></urlset>") == ["/a", "/b"]
+}
+
+test "the whole vocabulary can have a prefix" {
+    assert addresses_in("<sm:urlset xmlns:sm=\"s\"><sm:url><sm:loc>/a</sm:loc></sm:url><url><loc>/no</loc></url></sm:urlset>") == ["/a"]
+}
+
+test "escapes and character data are text" {
+    let cases: Vec<(str, str)> = [
+        ("/?a=1&amp;b=2", "/?a=1&b=2"), ("/&lt;&gt;&quot;&apos;", "/<>\"'"), ("/&#38;&#x26;&#X26;", "/&&&#X26;"), ("/&#x15F;", "/ş")
+        ("<![CDATA[/?a=1&b=<2]]>", "/?a=1&b=<2"), ("/a<![CDATA[&amp;]]>b", "/a&amp;b"), ("/a<!-- no -->b", "/ab"), ("/a<?no?>b", "/ab")
+        // What is no escape stays, as it does in a browser.
+        ("/?a&b", "/?a&b"), ("/&nope;", "/&nope;"), ("/&#xD800;", "/&#xD800;"), ("/&#0;", "/&#0;"), ("/&#99999999999999999999;", "/&#99999999999999999999;"), ("/&#;&#x;&;", "/&#;&#x;&;")
+    ]
+    for (text, wanted) in cases { std.test.assert_msg(addresses_in("<urlset><url><loc>$text</loc></url></urlset>") == [wanted.clone()], text) }
+}
+
+test "entities of a document type are not expanded" {
+    let bomb: str = "<!DOCTYPE urlset [<!ENTITY a \"xxxxxxxxxx\"><!ENTITY b \"&a;&a;&a;\">]><urlset><url><loc>/&b;</loc></url></urlset>"
+    assert addresses_in(bomb) == ["/&b;"]
+}
+
+test "attributes and comments may have markup in them" {
+    assert addresses_in("<!-- <url><loc>/no</loc></url> --><urlset a='>' b=\"/>\"><url c=\"/>\"><loc d='/loc>'>/a</loc></url></urlset>") == ["/a"]
+    assert addresses_in("<urlset><url/><loc>/no</loc><url><loc/></url><url><loc></loc></url><url ><loc >/a</loc ></url ></urlset>") == ["/a"]
+}
+
+test "a stray quote takes no other entry along" {
+    let rest = "<url><loc>/2</loc></url><url><loc>/3</loc></url></urlset>"
+    for damage in ["<x:link href=\"/5\"inch\"/>", "<x a=\"b/>", "<x a='b\">", "<x \">", "<x", "<x a="] {
+        std.test.assert_msg(addresses_in("<urlset><url>$damage<loc>/1</loc></url>$rest") == ["/1", "/2", "/3"], damage)
+    }
+}
+
+test "a damaged sitemap gives what came before the damage" {
+    assert addresses_in("<urlset><url><loc>/a</loc></url><url><loc>/half") == ["/a"]
+    assert addresses_in("<urlset><url><loc>/a</loc></url><url><lo") == ["/a"]
+    assert addresses_in("<urlset><url><loc>/a</loc><url><loc>/b</loc><lastmod></urlset>") == ["/a", "/b"]
+    for text in ["", " ", "<", "<urlset", "<urlset>", "<!--", "<![CDATA[", "<?xml", "</", "<>", "<urlset><url><loc>"] {
+        std.test.assert_msg(addresses_in(text).is_empty(), text)
+    }
+}
+
+test "another document lists nothing" {
+    assert addresses_in("<!DOCTYPE html><html><url><loc>/a</loc></url><p>https://a.test/</html>").is_empty()
+    assert addresses_in("{\"url\": \"https://a.test/\"}").is_empty()
+}
+
+test "a sitemap can be lines of text" {
+    let s = read_sitemap("https://a.test/1\r\n  HTTP://a.test/2  \n\nftp://a.test/\nnotes\nhttps://a.test/ş", 10)
+    assert !s.is_index
+    assert s.addresses == ["https://a.test/1", "HTTP://a.test/2", "https://a.test/ş"]
+}
+
+test "no more addresses than asked for" {
+    let entry: str = "<url><loc>/a</loc></url>"
+    assert read_sitemap("<urlset>${std.text.repeat(entry, 9)}</urlset>", 5).addresses.len() == 5
+    assert read_sitemap(std.text.repeat("https://a.test/\n", 9), 5).addresses.len() == 5
+    assert read_sitemap("<urlset>$entry</urlset>", 0).addresses.is_empty()
+}
+
+test "a hostile sitemap takes linear time" {
+    // Each of these would run for minutes if a search started over at every piece.
+    for piece in ["<", "<!--", "<![CDATA[", "<a '", "<url><loc>", "&", "&#", "<url><loc>&", "</", "<?", "]]>", "<url><loc><![CDATA["] {
+        assert addresses_in("<urlset>${std.text.repeat(piece, 400_000)}").len() <= 1
+    }
+}
+
+test "a byte order mark comes before the markup" {
+    assert addresses_in("\u{feff}<urlset><url><loc>/a</loc></url></urlset>") == ["/a"]
+    assert addresses_in("\u{feff}\n<?xml version='1.0'?><urlset><url><loc>/a</loc></url></urlset>") == ["/a"]
+    assert addresses_in("\u{feff}https://a.test/\n") == ["https://a.test/"]
+}
+
+test "many byte order marks are only odd text" {
+    assert addresses_in("${std.text.repeat("\u{feff}", 1_000_000)}<urlset><url><loc>/a</loc></url></urlset>").is_empty()
+}

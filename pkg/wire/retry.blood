@@ -24,9 +24,11 @@ priv fn rest(mut w: Waiter, pause_ns: u64) needs { std.sys.Poll, std.sys.Clock }
 }
 
 /// What `Retry-After` asks for, in nanoseconds: a number of seconds, or a date.
-priv fn retry_after(headers: Headers) -> Option<u64> needs { std.sys.Clock } {
+pub fn retry_after(headers: Headers) -> Option<u64> needs { std.sys.Clock } {
     let .Some(text) = headers.get("retry-after") else { return .None }
-    if digits(text) is .Some(seconds) { return .Some(std.num.min(seconds, 1_000_000) * 1_000_000_000) }
+    if !text.is_empty() && text.find_byte_from(0, { b => !std.text.is_ascii_digit(b) }) is .None {
+        return .Some(std.num.min(digits(text) ?? std.u64.MAX, 1_000_000) * 1_000_000_000)
+    }
     let .Some(when) = http_date(text) else { return .None }
     let now = std.sys.Clock.wall()
     // Only then can the difference not overflow, whatever year the server names.

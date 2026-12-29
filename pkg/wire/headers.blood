@@ -24,9 +24,23 @@ pub fn Headers.append(mut h: Headers, name: str, value: str) fails { InvalidHead
 /// Replaces the first field with this name and drops the others, or adds one at the end.
 pub fn Headers.insert(mut h: Headers, name: str, value: str) fails { InvalidHeader } {
     check_field(name, value)?
+    replace_field(mut h, name, std.bytes.of_str(value))
+}
+
+/// Like [[Headers.insert]], for a value that may have bytes outside ASCII. Servers set cookies with such values, and
+/// browsers send them back.
+pub fn Headers.insert_bytes(mut h: Headers, name: str, value: [u8]) fails { InvalidHeader } {
+    if !is_token_text(name) { fail .Name }
+    for b in value {
+        if b < 128 && !is_visible(b) { fail .Value }
+    }
+    replace_field(mut h, name, value.to_vec())
+}
+
+priv fn replace_field(mut h: Headers, name: str, move value: Vec<u8>) {
     let at = h.fields.find_index({ f => std.text.eq_ignore_ascii_case(f.name, name) })
-    let .Some(i) = at else { return push_field(mut h, name, std.bytes.of_str(value)) }
-    h.fields[i] = Field { name: name.clone(), value: std.bytes.of_str(value) }
+    let .Some(i) = at else { return push_field(mut h, name, move value) }
+    h.fields[i] = Field { name: name.clone(), value }
     let seen = false
     h.fields.retain { f =>
         let same = std.text.eq_ignore_ascii_case(f.name, name)

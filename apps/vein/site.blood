@@ -1,0 +1,268 @@
+/// What a walk through a site needs to know: which addresses belong to it, when two of them are one page, what
+/// comes next, and how the file of a page is called.
+namespace vein
+
+/// A registered domain with all its hosts, or one host that has no domain.
+pub struct Site {
+    priv domain: str
+    /// The first page. Another port is another service.
+    pub home: std.url.Url
+}
+
+pub fn Site.of(url: std.url.Url) -> Site { Site { domain: site_of(url.host), home: bare_address(url) } }
+
+pub fn Site.holds(s: Site, url: std.url.Url) -> bool {
+    let is_web = url.scheme == "https" || url.scheme == "http"
+    is_web && url.port == s.home.port && site_of(url.host) == s.domain
+}
+
+/// `url` without fragment and credentials. The rest is as the site wrote it, since a server may tell escapes apart.
+priv fn bare_address(url: std.url.Url) -> std.url.Url {
+    let port = match url.port { .Some(p) => ":$p", .None => "" }
+    let query = match url.query { .Some(q) => "?$q", .None => "" }
+    let found: Option<std.url.Url> = try std.url.parse("${url.scheme}://${url.host}$port${url.path}$query")
+    found ?? url.clone()
+}
+
+/// Escapes in capital letters, and none for a letter, a digit, `-`, `.`, `_` or `~`.
+priv fn same_escapes(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.find_byte_in(at, text.len(), '%')
+        out.push(text[at..next])
+        if next == text.len() { break }
+        let is_escape = next + 2 < text.len() && std.text.is_ascii_hexdigit(text.byte(next + 1)) && std.text.is_ascii_hexdigit(text.byte(next + 2))
+        // This one stands for itself.
+        if !is_escape { out.push("%25"); at = next + 1; continue }
+        let b = (std.enc.hex_nibble(text.byte(next + 1)) ?? 0) * 16 + (std.enc.hex_nibble(text.byte(next + 2)) ?? 0)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            for i in next + 1..next + 3 { out.push_scalar(std.text.ascii_upper(text.byte(i)).to_u32()) }
+        }
+        at = next + 3
+    }
+    out
+}
+
+/// The same text for all addresses of one page, with escapes in one form (RFC 3986 6.2.2). Next to nobody shows
+/// different pages with and without `www` or encryption.
+priv fn page_key(url: std.url.Url) -> str {
+    let host = if url.host.starts_with("www.") { url.host[4..].clone() } else { url.host.clone() }
+    let port = match url.port { .Some(p) => ":$p", .None => "" }
+    let query = match url.query { .Some(q) => if q.is_empty() { "" } else { "?${same_escapes(q)}" }, .None => "" }
+    "$host$port${same_escapes(url.path)}$query"
+}
+
+/// How long the part of a file name is that shows the address. File systems take 255 bytes.
+priv const MAX_FILE_NAME: u64 = 120
+
+/// A name such as `example.com_blog_hello.md`. It has only small letters, digits, `.`, `-` and `_`, and starts with
+/// a letter or a digit. What does not fit in there becomes a dash, and part of a hash at the end keeps the names of
+/// different pages apart.
+priv fn file_name(url: std.url.Url) -> str {
+    let own = bare_address(url)
+    let query = match own.query { .Some(q) => if q.is_empty() { "" } else { "?$q" }, .None => "" }
+    let port = match own.port { .Some(p) => ":$p", .None => "" }
+    let whole = "${own.host}$port${if own.path == "/" && query == "" { "" } else { own.path }}$query"
+    let name: str = ""
+    let is_whole = true
+    for b in std.bytes.of_str(whole) {
+        if name.len() == MAX_FILE_NAME { is_whole = false; break }
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '.' {
+            if name.is_empty() && (b == '-' || b == '.') { name.push("x"); is_whole = false }
+            name.push_scalar(b.to_u32())
+            continue
+        }
+        if b == '/' { name.push("_"); continue }
+        is_whole = false
+        if name.is_empty() { name.push("x") }
+        if std.text.is_ascii_upper(b) { name.push_scalar(std.text.ascii_lower(b).to_u32()) } else if !name.ends_with("-") { name.push("-") }
+    }
+    if !is_whole { name.push("-${std.enc.hex_str(std.crypto.sha256(page_key(url)))[..12]}") }
+    "$name.md"
+}
+
+/// The addresses that wait, and what became of every one that was ever added.
+///
+/// A site chooses the addresses, so they are known by a hash of one length.
+pub struct Queue {
+    priv waiting: std.VecDeque<Waiting> = std.VecDeque.new()
+    /// Every address that was added, and every page that is done.
+    priv known: std.SecureMap<str, bool>
+    /// What was saved, together with the addresses that it stands for.
+    priv kept: std.SecureMap<str, bool>
+    /// Whether a page may wait under all its addresses.
+    priv has_forms: bool = false
+    priv bytes: u64 = 0
+    /// How many addresses were left out for their length.
+    pub too_long: u64 = 0
+}
+
+pub struct Waiting {
+    pub url: std.url.Url
+    /// How many links lead there from the first page.
+    pub depth: u64
+}
+
+/// A site can have more links than there is memory.
+priv const MAX_QUEUE: u64 = 67_108_864
+/// What an address takes besides its text, or more.
+priv const WAITING_SIZE: u64 = 400
+
+/// A queue that takes each page once, under the first address it gets.
+pub fn Queue.new() -> Queue needs { std.sys.Random } fails { std.sys.IoError } {
+    Queue { known: std.SecureMap.new()?, kept: std.SecureMap.new()? }
+}
+
+/// A queue where a page also waits under its addresses with and without `www` and encryption. They are the same page,
+/// but only one of them may work. Once one is done, the others do not come up any more.
+pub fn Queue.with_forms() -> Queue needs { std.sys.Random } fails { std.sys.IoError } {
+    let q = Queue.new()?
+    q.has_forms = true
+    q
+}
+
+pub fn Queue.len(q: Queue) -> u64 { q.waiting.len() }
+
+/// Whether an address was never added.
+pub fn Queue.is_new(q: Queue, url: std.url.Url) -> bool {
+    url.text.len() <= MAX_ADDRESS && !q.is_done(url) && !q.known.contains_str(short_hash(if q.has_forms { bare_address(url).text } else { page_key(url) }))
+}
+
+priv fn Queue.is_done(q: Queue, url: std.url.Url) -> bool { q.known.get_cloned_str(short_hash(page_key(url))) ?? false }
+
+/// Puts a page at the end unless it was added before. False says that there is no room for it.
+pub fn Queue.add(mut q: Queue, url: std.url.Url, depth: u64) -> bool {
+    if url.text.len() > MAX_ADDRESS { q.too_long += 1; return true }
+    let own = bare_address(url)
+    let id = short_hash(if q.has_forms { own.text } else { page_key(url) })
+    if q.known.contains_str(id) || q.is_done(url) { return true }
+    let size = WAITING_SIZE + 2 * own.text.len()
+    if q.bytes + size > MAX_QUEUE { return false }
+    q.bytes += size
+    q.known.insert(id, false)
+    q.waiting.push_back(Waiting { url: own, depth })
+    true
+}
+
+/// The next page that is not done.
+pub fn Queue.next(mut q: Queue) -> Option<Waiting> {
+    while q.waiting.pop_front() is .Some(w) { if !q.is_done(w.url) { return .Some(w) } }
+    .None
+}
+
+/// Notes that a page is done. False says that it was before.
+pub fn Queue.finish(mut q: Queue, url: std.url.Url) -> bool {
+    if q.is_done(url) { return false }
+    q.known.insert(short_hash(page_key(url)), true)
+    true
+}
+
+/// Whether the `text` of the page at `url` was saved, for the same page. `named` is the address that the page says is
+/// its own, if that is another one.
+///
+/// Many sites name one address on all their pages by mistake, so the word of the site alone is not enough.
+pub fn Queue.has_copy(q: Queue, url: std.url.Url, named: Option<std.url.Url>, text: str) -> bool {
+    q.kept.contains_str(text_key(named ?? url, text))
+}
+
+/// Notes what was saved of a page.
+pub fn Queue.keep(mut q: Queue, url: std.url.Url, named: Option<std.url.Url>, text: str) {
+    q.kept.insert(text_key(url, text), true)
+    if named is .Some(other) { q.kept.insert(text_key(other, text), true) }
+}
+
+priv fn text_key(url: std.url.Url, text: str) -> str { short_hash("${short_hash(text)} ${page_key(url)}") }
+
+/// Enough of a hash that nobody finds two texts with the same one by chance.
+priv fn short_hash(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)[..11]) }
+
+/// Which hosts of a site still answer.
+pub struct Hosts {
+    /// How many addresses in a row gave no whole answer.
+    priv strikes: std.SecureMap<str, u64>
+    /// The same for all hosts together.
+    priv in_a_row: u64 = 0
+}
+
+/// After this many addresses of a host in a row without a whole answer, the rest of it is left out.
+priv const MAX_STRIKES: u64 = 5
+/// After this many of any host, there is no point in going on.
+priv const MAX_STRIKES_IN_ALL: u64 = 25
+
+pub fn Hosts.new() -> Hosts needs { std.sys.Random } fails { std.sys.IoError } { Hosts { strikes: std.SecureMap.new()? } }
+
+priv fn host_key(url: std.url.Url) -> str { "${url.host}:${url.port ?? 0}" }
+
+pub fn Hosts.is_out(h: Hosts, url: std.url.Url) -> bool { (h.strikes.get_cloned_str(host_key(url)) ?? 0) >= MAX_STRIKES }
+
+pub fn Hosts.are_hopeless(h: Hosts) -> bool { h.in_a_row >= MAX_STRIKES_IN_ALL }
+
+/// Notes how an address answered, and says whether that was the last chance of its host.
+pub fn Hosts.note(mut h: Hosts, url: std.url.Url, answered: bool) -> bool {
+    let key = host_key(url)
+    let before = h.strikes.get_cloned_str(key) ?? 0
+    h.in_a_row = if answered { 0 } else { h.in_a_row + 1 }
+    let now: u64 = if answered { 0 } else { before + 1 }
+    if now != before { h.strikes.insert(key, now) }
+    now == MAX_STRIKES
+}
+
+pub fn Hosts.leave_out(mut h: Hosts, url: std.url.Url) { h.strikes.insert(host_key(url), MAX_STRIKES) }
+
+/// Keeps requests to one site apart.
+@derive(Copy)
+pub struct Pace {
+    /// From the end of an answer to the next request.
+    pub gap_ns: u64
+    priv next: u64 = 0
+}
+
+/// Waits until the next request may go out, and says for how long.
+pub fn Pace.wait(mut p: Pace) -> u64 needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let now = start
+    while now < p.next {
+        std.sys.Clock.sleep(std.time.Duration { ns: (p.next - now).to_i64() })
+        now = std.sys.Clock.now()
+    }
+    now - start
+}
+
+/// Lets nothing out for that long.
+pub fn Pace.hold(mut p: Pace, ns: u64) needs { std.sys.Clock } { p.next = std.num.max(p.next, std.sys.Clock.now() + ns) }
+
+/// The longest pause that a site gets by asking for it.
+priv const MAX_PAUSE_NS: u64 = 30_000_000_000
+
+/// Takes the pause that a site asks for if it is longer, within bounds.
+pub fn Pace.slow_down(mut p: Pace, ms: u64) { p.gap_ns = std.num.max(p.gap_ns, std.num.min(ms * 1_000_000, MAX_PAUSE_NS)) }
+
+/// Call it when an answer is there, or when there will be none.
+pub fn Pace.finish(mut p: Pace) needs { std.sys.Clock } { p.hold(p.gap_ns) }
+
+/// How much of a title counts.
+priv const MAX_TITLE: u64 = 1_000
+
+/// What a file says about its page, as YAML. JSON writes a text the way YAML reads it between double quotes.
+priv fn front_matter(address: str, title: str) -> str {
+    let name = first_chars(one_plain_line(title), MAX_TITLE)
+    let more = if name.is_empty() { "" } else { "title: ${quoted(name)}\n" }
+    "---\nurl: ${quoted(address)}\n$more---\n\n"
+}
+
+priv fn one_plain_line(text: str) -> str { single_line(in_one_line(text)) }
+
+/// `text` with a space for everything that starts a line, moves the cursor or turns the direction of the text around.
+priv fn in_one_line(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        let is_odd = c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+            || c == 0xfeff || c == 0xfffe || c == 0xffff
+        out.push_scalar(if is_odd { 0x20 } else { c })
+    }
+    out
+}

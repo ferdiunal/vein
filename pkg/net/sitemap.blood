@@ -1,0 +1,163 @@
+/// Sitemaps: the pages of a site as the site itself lists them (sitemaps.org).
+namespace net
+
+pub struct Sitemap {
+    /// The addresses lead to more sitemaps, and not to pages.
+    pub is_index: bool = false
+    /// As they are written. Nothing says that they are addresses at all, or that they lead to the same site.
+    pub addresses: Vec<str> = []
+}
+
+/// Where the reader is in an entry, which is a `<url>` or a `<sitemap>`.
+@derive(Copy, Eq)
+priv enum Place { Outside, Entry, Address, AfterAddress }
+
+/// Reads a sitemap, a sitemap index or lines of text, up to `limit` addresses. Any other document has none.
+///
+/// It is no judge of XML: a damaged sitemap gives every whole entry that it still has. Entities that a document
+/// type defines are not expanded, since a few of them can stand for gigabytes.
+pub fn read_sitemap(text: str, limit: u64) -> Sitemap {
+    // A byte order mark is no part of the text.
+    if text.starts_with("\u{feff}") { read_without_mark(text[3..], limit) } else { read_without_mark(text, limit) }
+}
+
+priv fn read_without_mark(text: str, limit: u64) -> Sitemap {
+    if !trim_space(text).starts_with("<") { return Sitemap { addresses: lines_with_addresses(text, limit) } }
+    let found = Sitemap {}
+    // The full names of an entry and of its address. Both have the prefix of the root, unlike the names of an
+    // extension such as `image:loc`.
+    let entry: str = ""
+    let address: str = ""
+    let place: Place = .Outside
+    let words: str = ""
+    let at: u64 = 0
+    while found.addresses.len() < limit {
+        let open = text.find_byte_in(at, text.len(), '<')
+        if place is .Address { push_unescaped(mut words, text[at..open]) }
+        if open == text.len() { break }
+        let rest: view str = text[open..]
+        if rest.starts_with("<!--") { at = end_of(text, open + 4, "-->"); continue }
+        if rest.starts_with("<![CDATA[") {
+            at = end_of(text, open + 9, "]]>")
+            if place is .Address && text[..at].ends_with("]]>") { words.push(text[open + 9..at - 3]) }
+            continue
+        }
+        if rest.starts_with("<?") { at = end_of(text, open + 2, "?>"); continue }
+        if rest.starts_with("<!") { at = end_of(text, open + 2, ">"); continue }
+        let closes = rest.starts_with("</")
+        let from = if closes { open + 2 } else { open + 1 }
+        at = end_of_tag(text, from)
+        let name: view str = text[from..text.find_byte_from(from, ends_tag_name) ?? text.len()]
+        if closes {
+            if name == address && place is .Address {
+                let whole = trim_space(words)
+                if !whole.is_empty() { found.addresses.push(whole.to_owned()) }
+                place = .AfterAddress
+            }
+            if name == entry { place = .Outside }
+            continue
+        }
+        if entry.is_empty() {
+            let colon = name.find_byte_in(0, name.len(), ':')
+            let start = if colon == name.len() { 0 } else { colon + 1 }
+            let prefix: view str = name[..start]
+            let local: view str = name[start..]
+            if local != "urlset" && local != "sitemapindex" { break }
+            found.is_index = local == "sitemapindex"
+            entry = if found.is_index { "${prefix}sitemap" } else { "${prefix}url" }
+            address = "${prefix}loc"
+            continue
+        }
+        if text[..at].ends_with("/>") { continue }
+        if name == entry { place = .Entry }
+        // Only the first one counts. An extension may have an element of the same name after it.
+        if name == address && place is .Entry { place = .Address; words = "" }
+    }
+    found
+}
+
+/// Where the text goes on after the next `mark`, or its end.
+priv fn end_of(text: [u8], from: u64, mark: [u8]) -> u64 { std.num.min(text.find(from, text.len(), mark) + mark.len(), text.len()) }
+
+/// Where the text goes on after the tag that `from` is in. A `>` in a quoted value does not end it. XML has no `<`
+/// within a tag, not even there, so one says that a quote or the end of the tag is missing.
+priv fn end_of_tag(text: [u8], from: u64) -> u64 {
+    let quote: Option<u8> = .None
+    // The last byte that is not a space. A quote starts a value only after `=`.
+    let last: u8 = ' '
+    for i in from..text.len() {
+        let b = text[i]
+        if b == '<' { return i }
+        if quote is .Some(q) {
+            if b == q { quote = .None }
+        } else {
+            if b == '>' { return i + 1 }
+            if last == '=' && (b == '"' || b == '\'') { quote = .Some(b) }
+        }
+        if !std.text.is_ascii_space(b) { last = b }
+    }
+    text.len()
+}
+
+priv fn ends_tag_name(b: u8) -> bool { std.text.is_ascii_space(b) || b == '/' || b == '>' || b == '<' }
+
+/// No escape that means something is longer, unless somebody fills it up with zeros.
+priv const MAX_ESCAPE: u64 = 16
+
+/// Adds `text` with its escapes resolved. An ampersand that starts none is one that somebody forgot to escape.
+priv fn push_unescaped(mut out: str, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_byte_in(at, text.len(), '&')
+        out.push(text[at..start])
+        if start == text.len() { return }
+        let limit = std.num.min(start + MAX_ESCAPE, text.len())
+        let end = text.find_byte_in(start, limit, ';')
+        let meant: Option<u32> = if end == limit { .None } else { escaped_char(text[start + 1..end]) }
+        match meant {
+            .Some(c) => { out.push_scalar(c); at = end + 1 }
+            .None => { out.push("&"); at = start + 1 }
+        }
+    }
+}
+
+/// The character that `&name;` stands for. `.None` for one that XML does not know or allow, such as a NUL.
+priv fn escaped_char(name: str) -> Option<u32> {
+    let named: u32 = match name { "amp" => 0x26, "lt" => 0x3C, "gt" => 0x3E, "quot" => 0x22, "apos" => 0x27, _ => 0 }
+    if named != 0 { return .Some(named) }
+    if !name.starts_with("#") { return .None }
+    let raw: [u8] = name
+    let is_hex = raw.starts_with("#x")
+    let skipped: u64 = if is_hex { 2 } else { 1 }
+    let base: u64 = if is_hex { 16 } else { 10 }
+    let digits: [u8] = raw[skipped..]
+    if digits.is_empty() { return .None }
+    let c: u64 = 0
+    for d in digits {
+        if !(if is_hex { std.text.is_ascii_hexdigit(d) } else { std.text.is_ascii_digit(d) }) { return .None }
+        // At most 14 digits, so this cannot overflow.
+        c = c * base + hex_value(d).to_u64()
+    }
+    let is_allowed = c == 9 || c == 10 || c == 13 || (c >= 0x20 && c < 0xD800) || (c >= 0xE000 && c < 0xFFFE) || (c >= 0x10000 && c <= 0x10FFFF)
+    if is_allowed { .Some(c.to_u32()) } else { .None }
+}
+
+/// A sitemap can also be a file with one whole address a line.
+priv fn lines_with_addresses(text: str, limit: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() && found.len() < limit {
+        let end = text.find_byte_from(at, is_line_end) ?? text.len()
+        let line = trim_space(text[at..end])
+        at = end + 1
+        if has_web_scheme(line) { found.push(line.to_owned()) }
+    }
+    found
+}
+
+priv fn has_web_scheme(line: [u8]) -> bool {
+    for scheme in ["http://", "https://"] {
+        if line.len() > scheme.len() && std.bytes.eq_ignore_ascii_case(line, 0, scheme.len(), scheme) { return true }
+    }
+    false
+}
