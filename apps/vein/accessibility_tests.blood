@@ -159,16 +159,16 @@ test "what is closed or switched off" {
 
 test "a label hides no text" {
     provide { std.sys.Host } {
-        assert tree_of("<table><tr><td><span aria-label=Price>223 TL</span></table><a href=/t><h3>Tea</h3><span aria-label=Price>5 TL</span></a><button aria-label=Add>7 TL</button><div role=img aria-label=Chart>9 TL</div><div role=button>Card <a href=/c>More</a></div>")? == """
+        assert tree_of("<table><tr><td><span aria-label=Time>3 min</span></table><a href=/t><h3>Tea</h3><span aria-label=Time>5 min</span></a><button aria-label=Add>7 TL</button><div role=img aria-label=Chart>9 TL</div><div role=button>Card <a href=/c>More</a></div>")? == """
   - table
     - row
-      - cell "Price"
-        - generic "Price"
-          - text "223 TL"
-  - link "Tea Price" url="https://site.example/t"
+      - cell "Time"
+        - generic "Time"
+          - text "3 min"
+  - link "Tea Time" url="https://site.example/t"
     - heading "Tea" level=3
-    - generic "Price"
-      - text "5 TL"
+    - generic "Time"
+      - text "5 min"
   - button "Add"
     - text "7 TL"
   - img "Chart"
