@@ -1,5 +1,5 @@
 /// Safe chunk stepping, command and meta-block decoding, and public decompress entry points.
-namespace brotli
+namespace vein_brotli
 
 /// Safe single-command step handling block switches, end-of-stream tail, and chunk refills.
 @cold

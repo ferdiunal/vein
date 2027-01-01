@@ -2,7 +2,7 @@
 
 *written in Blood, flows like a vein*
 
-A headless browser in [Blood](https://github.com/anomalyco/blood) v0.0.22: its own HTML parser, DOM, CSS
+A headless browser in [Blood](https://github.com/anomalyco/blood) v0.0.30: its own HTML parser, DOM, CSS
 selectors, network stack and renderer, with V8 for JavaScript.
 
 ## Rules
@@ -300,7 +300,7 @@ The deadline on the whole process has to cover the first two.
 ## Working on it
 
 ```sh
-export PATH="$PWD/.toolchain/blood-0.0.22:$PATH"
+export PATH="$PWD/.toolchain/blood-0.0.30:$PATH"
 blood check && blood test && blood lint       # the tests of pkg/wire need node, python3 and cc
 blood build e2e.main --release -o out/e2e && pkg/e2e/run.sh out/e2e 12 1 4 16
 blood build vein.main --release -o out/vein && node apps/vein/check.mjs out/vein && node apps/vein/check_mcp.mjs out/vein && node apps/vein/check_crawl.mjs out/vein

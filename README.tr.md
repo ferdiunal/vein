@@ -28,12 +28,12 @@ sistemlerde çalışır. Çıplak bir konteynerde `ca-certificates` paketi de ge
 Komut satırı veya MCP sunucusu için ayrıca V8 ya da Node.js kurmanız gerekmez.
 
 ```sh
-sha256sum -c vein-0.7.0-linux-x86_64.tar.gz.sha256
-tar xzf vein-0.7.0-linux-x86_64.tar.gz
-./vein-0.7.0/vein --version
+sha256sum -c vein-0.8.0-linux-x86_64.tar.gz.sha256
+tar xzf vein-0.8.0-linux-x86_64.tar.gz
+./vein-0.8.0/vein --version
 ```
 
-Kendiniz derlemek isterseniz [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
+Kendiniz derlemek isterseniz [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30),
 Clang 16 veya üzeri ve OpenSSL 3 başlık dosyaları (`openssl-devel` veya `libssl-dev`) gerekir:
 
 ```sh
@@ -332,7 +332,7 @@ ayrı bir sunucu sürecine bağlayın.
 
 ## Bilmekte fayda var
 
-- **Varsayılan kullanıcı aracısı `Vein/0.7.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
+- **Varsayılan kullanıcı aracısı `Vein/0.8.0 (+https://github.com/ferdiunal/vein)`.** Bazı siteler, istek
   başlıklarına göre farklı sayfa verir. `--browser-headers` yalnızca HTTP başlıklarını değiştirir. Vein
   kendi TLS katmanını kullanmayı sürdürür ve 403 aldığında yeniden denemeden bildirir.
 - **`robots.txt` size kalmış.** Bağlantıları kendi başına izleyen programlarda ve `vein crawl` ile `--obey-robots` kullanın.

@@ -1,6 +1,7 @@
-# brotli
+# vein_brotli
 
-Pure-Blood RFC 7932 Brotli decoder with no capabilities and no FFI.
+Pure-Blood RFC 7932 Brotli decoder with no capabilities and no FFI. The package is named `vein_brotli`, so
+that a program can link it together with Blood's own `brotli`.
 
 ## Key exports
 

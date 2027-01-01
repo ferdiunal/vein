@@ -3,7 +3,7 @@
 /// prose that exercise the static dictionary and its transforms, both window extremes, an
 /// uncompressed meta-block, multi-meta-block streams, a zip bomb cap, and every
 /// refusal (truncation, corrupt tables, trailing garbage, bad padding).
-namespace brotli
+namespace vein_brotli
 
 priv const EMPTY_Q11_BR: [u8; 1] = b";"
 

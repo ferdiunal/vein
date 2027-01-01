@@ -16,7 +16,7 @@ priv const MAX_PAGE: u64 = 64 << 20
 priv fn plain_body(r: Response) -> Option<Vec<u8>> {
     match r.coding {
         "" | "identity" => .Some(r.body.clone())
-        "br" => try brotli.decompress(r.body, MAX_PAGE)
+        "br" => try vein_brotli.decompress(r.body, MAX_PAGE)
         "gzip" => try std.compress.gzip.decompress(r.body, MAX_PAGE)
         _ => .None
     }

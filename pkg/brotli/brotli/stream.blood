@@ -3,7 +3,7 @@
 /// and a stream that is cut off still yields everything that came before the cut.
 ///
 /// Not in Blood's own package: this copy adds it.
-namespace brotli
+namespace vein_brotli
 
 /// How often short tables are tried again as soon as anything comes.
 priv const MAX_VAIN: u64 = 100

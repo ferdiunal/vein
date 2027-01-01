@@ -10,8 +10,8 @@ RUN dnf -y --setopt=install_weak_deps=False install \
     && dnf clean all \
     && ln -s /usr/bin/node-24 /usr/local/bin/node
 WORKDIR /opt/blood
-RUN curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o blood.tar.gz \
-    && echo 'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz' | sha256sum -c - \
+RUN curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o blood.tar.gz \
+    && echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood.tar.gz' | sha256sum -c - \
     && tar xzf blood.tar.gz && rm blood.tar.gz
 # The HTTP/2 tests need several concurrent requests even on small machines.
 ENV PATH="/opt/blood:$PATH" BLOOD_WORKERS=12 BLOOD_THREADS=12

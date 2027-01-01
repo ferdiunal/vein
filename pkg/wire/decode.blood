@@ -41,7 +41,7 @@ priv struct Decoder {
     /// The one that `coding` needs, if any. A decoder inside an `Option` could not be used in place.
     gzip: Vec<std.compress.gzip.Decoder>
     zstd: Vec<std.compress.zstd.Decoder>
-    brotli: Vec<brotli.Stream>
+    brotli: Vec<vein_brotli.Stream>
     deflate: Vec<Inflater>
     /// Input that the decoder has not taken yet. The ones for Brotli and deflate take all of it at once.
     input: Vec<u8>
@@ -99,7 +99,7 @@ priv fn new_layer(coding: Coding, limit: u64, left: u64) -> Decoder {
         let options = std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_WINDOW)
         d.zstd.push(std.compress.zstd.Decoder.with_options(options))
     }
-    if coding is .Brotli { d.brotli.push(brotli.Stream.new()) }
+    if coding is .Brotli { d.brotli.push(vein_brotli.Stream.new()) }
     if coding is .Deflate { d.deflate.push(new_inflater()) }
     d
 }

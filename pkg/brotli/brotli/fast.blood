@@ -1,5 +1,5 @@
 /// Chunk cursor state and specialized slack-guarded fast decode loops.
-namespace brotli
+namespace vein_brotli
 
 /// Why [[decode_chunk]] returned from a chunked output slice.
 @derive(Eq, Copy)

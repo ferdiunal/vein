@@ -1,9 +1,9 @@
 /// The command line.
 namespace vein
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 /// What a site sees by default. It says who is calling and where to read about it.
-priv const AGENT: str = "Vein/0.7.0 (+https://github.com/ferdiunal/vein)"
+priv const AGENT: str = "Vein/0.8.0 (+https://github.com/ferdiunal/vein)"
 
 priv const USAGE: str = """
 vein - written in Blood, flows like a vein
@@ -58,7 +58,7 @@ fetch, map, crawl and mcp:
   --timeout SECONDS         For everything a page takes together. Default: 30
   --browser-headers         Send browser headers (automatic for JSON, Markdown and accessibility, but not for
                             map and crawl)
-  --user-agent TEXT         Say something else than Vein/0.7.0
+  --user-agent TEXT         Say something else than Vein/0.8.0
   --proxy URL               http, https, socks4, socks4a, socks5 or socks5h. Who looks a name up here also
                             decides whether it may be on a private network
   --obey-robots             Do not fetch what the site's robots.txt forbids. map and crawl then also take the pause

@@ -12,7 +12,7 @@
 /// decoded output plus the prefix-code tables, never to a length claimed inside the input.
 ///
 /// [[Stream]] decodes input as it comes, in steps that a caller can stop between.
-namespace brotli
+namespace vein_brotli
 
 /// Aggregate output cap used when a caller names none (64 MiB, like std.compress.gzip and zstd).
 pub const DEFAULT_MAX_OUT: u64 = 67_108_864
