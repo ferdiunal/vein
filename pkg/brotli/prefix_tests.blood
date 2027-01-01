@@ -1,5 +1,5 @@
 /// Tests of [[Stream]], which this copy adds. The lengths are what the C library gives for the same cut.
-namespace brotli
+namespace vein_brotli
 
 priv const PAGE: [u8; 165] = [
     27, 58, 2, 0, 28, 169, 81, 95, 204, 238, 140, 182, 153, 234, 95, 119, 239, 210, 140, 128, 123, 246, 44, 130,

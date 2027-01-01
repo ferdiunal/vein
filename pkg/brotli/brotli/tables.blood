@@ -1,5 +1,5 @@
 /// RFC 7932 transform specs, lookup tables, and the static dictionary.
-namespace brotli
+namespace vein_brotli
 
 /// One RFC 7932 word transform: its elementary kind and its prefix/suffix slice of TR_STR.
 @derive(Copy)

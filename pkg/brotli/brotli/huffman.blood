@@ -1,5 +1,5 @@
 /// Canonical prefix-code tables, decoding helpers, and simple/complex code readers.
-namespace brotli
+namespace vein_brotli
 
 /// A canonical prefix code: an eight-bit root table with per-prefix subtables, and `single >= 0`
 /// when the code has one symbol and consumes no bits at all.

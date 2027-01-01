@@ -12,7 +12,7 @@ pub struct Cancel {
     priv event: Shared<std.os.Fd>
 }
 
-pub fn Cancel.new() -> Cancel needs { Native } fails { Error } {
+pub fn Cancel.new() -> Cancel needs { Native, std.os.Libc } fails { Error } {
     let event = new_bell()?
     Cancel { raised: Shared.new_atomic(false), event: Shared.new(move event) }
 }
@@ -35,7 +35,7 @@ pub fn Cancel.close(move c: Cancel) needs { std.sys.Net } {
 }
 
 /// An event that wakes one task.
-priv fn new_bell() -> std.os.Fd needs { Native } fails { Error } {
+priv fn new_bell() -> std.os.Fd needs { Native, std.os.Libc } fails { Error } {
     let event = Native.event_new()
     if event < 0 { fail error(.Invalid, "no file descriptor is left") }
     std.os.from_raw(event)

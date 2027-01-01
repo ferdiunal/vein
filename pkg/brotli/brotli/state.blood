@@ -1,5 +1,5 @@
 /// Block switching, meta-block and decoder state, context/distance helpers, and dictionary words.
-namespace brotli
+namespace vein_brotli
 
 /// One block category's switching state: how many block types exist, which is current, the type
 /// before it (a block type symbol of 0 returns to it), the items left in the block, and the two
